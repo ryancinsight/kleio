@@ -1,0 +1,7 @@
+# Logical migration corpus v1
+
+Disposable source databases only: PostgreSQL 17 and MariaDB 11.4 (InnoDB, strict SQL mode, UTF-8). Execute common source setup and the engine-specific projection separately in each fresh, empty database. The projection emits stable, ordered TSV, with actual source NULL explicitly tagged; text is encoded as uppercase UTF-8 hex so blank, whitespace, and literal NULL are unambiguous. Run verify.py after exporting one source projection using the engine's no-header, tab-delimited batch mode. No server binaries were available for the first static validation. Do not label the corpus an executed differential check until both engines have produced output.
+
+expected.json is a hand-written oracle, not an exporter output. Decimal strings preserve exact scale; bigint strings preserve all bits across JSON implementations. diagnostics.json is an explicit preflight contract: deterministic stable error codes, reject unsupported objects rather than stripping them, and no destination mutation. The unsupported inventory is synthetic and states object classes; it is not a claim that either source or Kleio has executed the probes. No production data, credentials, executable migration or physical format readers.
+
+Proposed CI: pinned clean source engines; export each projection and run verify.py; then run identical assertions against the Kleio import/export path after that path exists. Use new databases for optional unsupported-object catalog probes.

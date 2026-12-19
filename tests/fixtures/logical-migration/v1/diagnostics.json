@@ -1,0 +1,1 @@
+{"format_version":1,"phase":"preflight","destination_mutation":false,"cases":[{"source":"postgresql","object":"public.audit_notify","kind":"trigger","code":"unsupported_object.trigger","action":"reject"},{"source":"mariadb","object":"app.rollup_daily","kind":"event","code":"unsupported_object.event","action":"reject"}]}
