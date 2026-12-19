@@ -1,3 +1,4 @@
+use super::planner::ScanShape;
 use super::utils::datatype_to_ast_literal;
 use super::{ExecutionResult, QueryExecutor};
 use crate::core::common::OxidbError; // Changed
@@ -44,6 +45,15 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
         let committed_ids_u64_set =
             Arc::new(committed_ids_vec.into_iter().map(|id| id.0).collect::<HashSet<u64>>());
 
+        let schema = self
+            .get_table_schema(&source_table_name)?
+            .ok_or_else(|| OxidbError::TableNotFound(source_table_name.clone()))?;
+        let columns: Vec<String> = match &select_columns_spec {
+            SelectColumnSpec::All => {
+                schema.columns.iter().map(|column| column.name.clone()).collect()
+            }
+            SelectColumnSpec::Specific(columns) => columns.clone(),
+        };
         let ast_select_items = match select_columns_spec {
             SelectColumnSpec::All => vec![SelectColumn::Asterisk],
             SelectColumnSpec::Specific(cols) => {
@@ -78,22 +88,29 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
         let optimized_plan =
             self.optimizer.optimize_with_indexes(initial_plan, &self.index_manager)?;
 
-        let mut execution_tree_root =
-            self.build_execution_tree(optimized_plan, snapshot_id.0, committed_ids_u64_set)?; // Pass snapshot_id.0 (u64)
+        let mut execution_tree_root = self.build_tree(
+            optimized_plan,
+            snapshot_id.0,
+            committed_ids_u64_set,
+            ScanShape::SqlRow,
+        )?; // Pass snapshot_id.0 (u64)
 
         let results_iter = execution_tree_root.execute()?;
         let mut rows: Vec<Vec<DataType>> = Vec::new();
 
         for tuple_result in results_iter {
             let tuple = tuple_result?;
+            if tuple.len() != columns.len() {
+                return Err(OxidbError::Internal(format!(
+                    "SQL projection produced {} cells for {} columns",
+                    tuple.len(),
+                    columns.len()
+                )));
+            }
             rows.push(tuple);
         }
 
-        // Convert to RankedResults format with distance 0.0 for all rows
-        let ranked_results: Vec<(f32, Vec<DataType>)> =
-            rows.into_iter().map(|row| (0.0, row)).collect();
-
-        Ok(ExecutionResult::RankedResults(ranked_results))
+        Ok(ExecutionResult::Query { columns, rows })
     }
 }
 
