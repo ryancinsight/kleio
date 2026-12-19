@@ -1,4 +1,5 @@
 import csv
+from decimal import Decimal
 import json
 from pathlib import Path
 import re
@@ -36,8 +37,14 @@ def self_test():
                for c in DIAG['cases'])
     fixture = ['1\t-0.0100\tN\n', '2\t9999999999999999.9999\tT\n',
                '9007199254740993\t0.0000\tT4E554C4C\n',
-               '9007199254740994\t1234.5678\tTCEB2\n']
-    assert typed_rows(fixture) == EXPECTED['rows']
+               '9007199254740994\t1234.5678\tTCEB2\n',
+               '9007199254740995\t9999999999999999.9998\tTF09F9A80\n']
+    rows = typed_rows(fixture)
+    assert rows == EXPECTED['rows']
+    boundary = {key: amount for key, amount, _ in rows}
+    high, adjacent = boundary['2'], boundary['9007199254740995']
+    assert Decimal(high) - Decimal(adjacent) == Decimal('0.0001')
+    assert float(high) == float(adjacent), 'fixture must detect a binary64 round trip'
     for damaged in ['9223372036854775808\t0.0000\tN', '1\t1\tN', '1\t1.0000\tTFF']:
         try:
             typed_rows([damaged])
