@@ -93,16 +93,41 @@ impl<T: PoolableConnection> PooledConnection<T> {
 
 impl<T: PoolableConnection> Drop for PooledConnection<T> {
     fn drop(&mut self) {
-        if let Some(connection) = self.connection.take() {
-            if let Some(pool_inner) = self.pool_inner.upgrade() {
-                if let Ok(mut inner) = pool_inner.lock() {
-                    inner.return_connection(connection);
-                }
+        let Some(connection) = self.connection.take() else { return };
+        let Some(pool_inner) = self.pool_inner.upgrade() else { return };
+
+        // Keep the slot reserved while user code resets the connection outside the lock.
+        let mut returned = ReturningSlot {
+            inner: &pool_inner,
+            available: self.connection_available.upgrade(),
+            connection: None,
+        };
+        // On failure or unwind, dispose of the connection before releasing its slot.
+        let mut connection = connection;
+        if connection.reset().is_ok() && connection.is_valid() {
+            connection.mark_used();
+            returned.connection = Some(connection);
+        }
+    }
+}
+
+struct ReturningSlot<'a, T: PoolableConnection> {
+    inner: &'a Mutex<PoolInner<T>>,
+    available: Option<Arc<Condvar>>,
+    connection: Option<T>,
+}
+
+impl<T: PoolableConnection> Drop for ReturningSlot<'_, T> {
+    fn drop(&mut self) {
+        if let Ok(mut inner) = self.inner.lock() {
+            debug_assert!(inner.in_use > 0);
+            inner.in_use = inner.in_use.saturating_sub(1);
+            if let Some(connection) = self.connection.take() {
+                inner.available.push_back(connection);
             }
-            // Notify waiting threads that a connection is available
-            if let Some(condvar) = self.connection_available.upgrade() {
-                condvar.notify_one();
-            }
+        }
+        if let Some(available) = &self.available {
+            available.notify_one();
         }
     }
 }
@@ -127,20 +152,6 @@ impl<T: PoolableConnection> PoolInner<T> {
 
     fn total_connections(&self) -> usize {
         self.available.len().saturating_add(self.in_use)
-    }
-
-    fn return_connection(&mut self, mut connection: T) {
-        // Reset the connection state
-        if connection.reset().is_ok() && connection.is_valid() {
-            connection.mark_used();
-            self.available.push_back(connection);
-        }
-
-        // Debug assertion to catch logic errors in development
-        debug_assert!(self.in_use > 0, "in_use should always be > 0 when returning a connection");
-        self.in_use = self.in_use.saturating_sub(1);
-
-        // This will be notified by the pool when the connection is returned
     }
 
     fn cleanup_idle_connections(&mut self) {
@@ -338,6 +349,7 @@ mod tests {
         last_used: Instant,
         valid: AtomicBool,
         reset_count: AtomicUsize,
+        on_reset: Option<Box<dyn FnOnce() + Send + Sync>>,
     }
 
     impl MockConnection {
@@ -347,6 +359,7 @@ mod tests {
                 last_used: Instant::now(),
                 valid: AtomicBool::new(true),
                 reset_count: AtomicUsize::new(0),
+                on_reset: None,
             }
         }
 
@@ -363,6 +376,9 @@ mod tests {
 
         fn reset(&mut self) -> Result<(), OxidbError> {
             self.reset_count.fetch_add(1, Ordering::SeqCst);
+            if let Some(callback) = self.on_reset.take() {
+                callback();
+            }
             Ok(())
         }
 
@@ -377,6 +393,56 @@ mod tests {
         fn mark_used(&mut self) {
             self.last_used = Instant::now();
         }
+    }
+
+    fn test_pool_without_cleanup() -> ConnectionPool<MockConnection> {
+        ConnectionPool {
+            inner: Arc::new(Mutex::new(PoolInner::new(PoolConfig {
+                max_connections: 1,
+                ..PoolConfig::default()
+            }))),
+            connection_available: Arc::new(Condvar::new()),
+            cleanup_handle: None,
+            shutdown: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[test]
+    fn return_resets_without_holding_pool_mutex() {
+        let pool = test_pool_without_cleanup();
+        let inner = Arc::downgrade(&pool.inner);
+        let checked = Arc::new(AtomicBool::new(false));
+        let checked_during_reset = Arc::clone(&checked);
+        let mut connection = MockConnection::new();
+        connection.on_reset = Some(Box::new(move || {
+            let inner = inner.upgrade().unwrap();
+            let state = inner.try_lock().expect("reset must not hold the pool mutex");
+            assert_eq!(state.total_connections(), 1);
+            assert_eq!(state.in_use, 1);
+            assert!(state.available.is_empty());
+            checked_during_reset.store(true, Ordering::Relaxed);
+        }));
+        pool.add_connection(connection).unwrap();
+        drop(pool.get_connection().unwrap());
+        assert!(checked.load(Ordering::Relaxed));
+        let stats = pool.stats().unwrap();
+        assert_eq!((stats.available, stats.in_use), (1, 0));
+    }
+
+    #[test]
+    #[allow(clippy::panic)] // Inject a failure in external reset code.
+    fn reset_panic_releases_the_slot_without_poisoning_the_pool() {
+        let pool = test_pool_without_cleanup();
+        let mut connection = MockConnection::new();
+        connection.on_reset = Some(Box::new(|| panic!("simulated reset panic")));
+        pool.add_connection(connection).unwrap();
+        let checked_out = pool.get_connection().unwrap();
+        assert!(
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(checked_out))).is_err()
+        );
+        assert_eq!(pool.stats().unwrap().total, 0);
+        pool.add_connection(MockConnection::new()).unwrap();
+        assert!(pool.get_connection().is_ok());
     }
 
     #[test]
