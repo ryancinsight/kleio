@@ -763,6 +763,76 @@ fn test_wal_recovery_multiple_interleaved_transactions() {
 }
 
 #[test]
+fn wal_replay_keeps_later_autocommit_put_and_delete_in_append_order() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("append.db");
+    let writer = WalWriter::new(&path);
+    let keep = b"keep".to_vec();
+    let deleted = b"deleted".to_vec();
+
+    // Physical order, not the transaction IDs or legacy LSNs, determines which update is newest.
+    for (lsn, tx, key, value) in [
+        (10, 0, &keep, b"seed".as_slice()),
+        (11, 1, &keep, b"explicit".as_slice()),
+        (11, 1, &deleted, b"explicit".as_slice()),
+    ] {
+        writer
+            .log_entry(&WalEntry::Put {
+                lsn,
+                transaction_id: tx,
+                key: key.clone(),
+                value: value.to_vec(),
+            })
+            .unwrap();
+    }
+    writer.log_entry(&WalEntry::TransactionCommit { lsn: 12, transaction_id: 1 }).unwrap();
+    writer
+        .log_entry(&WalEntry::Put {
+            lsn: 0,
+            transaction_id: 0,
+            key: keep.clone(),
+            value: b"later-auto".to_vec(),
+        })
+        .unwrap();
+    writer
+        .log_entry(&WalEntry::Delete { lsn: 0, transaction_id: 0, key: deleted.clone() })
+        .unwrap();
+
+    let store = SimpleFileKvStore::new(&path).unwrap();
+    let committed = HashSet::from([1]);
+    assert_eq!(store.get(&keep, 0, &committed).unwrap(), Some(b"later-auto".to_vec()));
+    assert_eq!(store.get(&deleted, 0, &committed).unwrap(), None);
+}
+
+#[test]
+fn wal_replay_does_not_accept_a_truncated_commit_decision() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("partial.db");
+    let writer = WalWriter::new(&path);
+    let key = b"existing".to_vec();
+    for (lsn, tx, value) in [(10, 0, b"safe".as_slice()), (11, 1, b"not-committed".as_slice())] {
+        writer
+            .log_entry(&WalEntry::Put {
+                lsn,
+                transaction_id: tx,
+                key: key.clone(),
+                value: value.to_vec(),
+            })
+            .unwrap();
+    }
+
+    let mut commit = Vec::new();
+    WalEntry::serialize(&WalEntry::TransactionCommit { lsn: 12, transaction_id: 1 }, &mut commit)
+        .unwrap();
+    let mut file = OpenOptions::new().append(true).open(derive_wal_path(&path)).unwrap();
+    file.write_all(&commit[..commit.len() - 1]).unwrap();
+    drop(file);
+
+    let store = SimpleFileKvStore::new(&path).unwrap();
+    assert_eq!(store.get(&key, 0, &HashSet::from([1])).unwrap(), Some(b"safe".to_vec()));
+}
+
+#[test]
 fn test_wal_truncation_after_save_to_disk() {
     let db_file = NamedTempFile::new().unwrap();
     let db_path = db_file.path();
