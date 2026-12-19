@@ -195,34 +195,26 @@ impl<T: PoolableConnection + 'static> ConnectionPool<T> {
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_weak = Arc::downgrade(&shutdown);
 
-        // Start cleanup thread
+        // Park until work is due. An unpark permit cannot be lost if shutdown races with parking.
         let cleanup_handle = thread::spawn(move || {
-            // Use small sleep quanta to be responsive to shutdown
-            let quantum = std::cmp::max(config.cleanup_interval / 20, Duration::from_millis(5));
-            let mut elapsed = Duration::from_millis(0);
+            let interval = config.cleanup_interval.max(Duration::from_millis(5));
+            let mut last_cleanup = Instant::now();
             loop {
-                if let Some(sh) = shutdown_weak.upgrade() {
-                    if sh.load(Ordering::SeqCst) {
-                        break;
-                    }
-                } else {
+                if shutdown_weak.upgrade().is_none_or(|flag| flag.load(Ordering::Acquire)) {
                     break;
                 }
 
-                if elapsed >= config.cleanup_interval {
-                    if let Some(pool) = cleanup_inner.upgrade() {
-                        if let Ok(mut inner) = pool.lock() {
-                            inner.cleanup_idle_connections();
-                        }
-                    } else {
-                        // Pool has been dropped, exit cleanup thread
-                        break;
-                    }
-                    elapsed = Duration::from_millis(0);
+                let remaining = interval.saturating_sub(last_cleanup.elapsed());
+                if !remaining.is_zero() {
+                    thread::park_timeout(remaining);
+                    continue;
                 }
 
-                thread::sleep(quantum);
-                elapsed = elapsed.saturating_add(quantum);
+                let Some(pool) = cleanup_inner.upgrade() else { break };
+                if let Ok(mut inner) = pool.lock() {
+                    inner.cleanup_idle_connections();
+                }
+                last_cleanup = Instant::now();
             }
         });
 
@@ -317,8 +309,9 @@ impl<T: PoolableConnection + 'static> ConnectionPool<T> {
 impl<T: PoolableConnection> Drop for ConnectionPool<T> {
     fn drop(&mut self) {
         // Signal shutdown and join the background thread promptly
-        self.shutdown.store(true, Ordering::SeqCst);
+        self.shutdown.store(true, Ordering::Release);
         if let Some(handle) = self.cleanup_handle.take() {
+            handle.thread().unpark();
             // Join with a best-effort; if join panics, ignore to avoid test hangs
             let _ = handle.join();
         }
@@ -443,6 +436,25 @@ mod tests {
         assert_eq!(pool.stats().unwrap().total, 0);
         pool.add_connection(MockConnection::new()).unwrap();
         assert!(pool.get_connection().is_ok());
+    }
+
+    #[test]
+    fn shutdown_wakes_cleanup_before_its_next_interval() {
+        let (stopped_tx, stopped_rx) = std::sync::mpsc::channel();
+        let worker = thread::spawn(move || {
+            let pool = ConnectionPool::<MockConnection>::new(PoolConfig {
+                cleanup_interval: Duration::from_secs(60),
+                ..PoolConfig::default()
+            });
+            // Give the cleanup thread a chance to park before dropping the pool.
+            thread::sleep(Duration::from_millis(40));
+            drop(pool);
+            stopped_tx.send(()).unwrap();
+        });
+        stopped_rx
+            .recv_timeout(Duration::from_secs(1))
+            .expect("shutdown must wake the sleeping cleanup thread");
+        worker.join().unwrap();
     }
 
     #[test]
