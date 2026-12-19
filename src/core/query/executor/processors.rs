@@ -176,18 +176,14 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> CommandProcesso
                         format!("{}_{}", table_name, uuid::Uuid::new_v4()).into_bytes()
                     };
 
-                    let row_data_type =
-                        DataType::Map(crate::core::types::JsonSafeMap(row_map_data.clone())); // Clone row_map_data for handle_insert
-
-                    // --- Start: Per-column index updates ---
+                    // Use the owned row for indexing before moving it to storage.
                     for col_def in &schema.columns {
                         if col_def.is_primary_key || col_def.is_unique {
                             let value_for_column = row_map_data
                                 .get(col_def.name.as_bytes())
-                                .cloned()
-                                .unwrap_or(DataType::Null);
+                                .unwrap_or(&DataType::Null);
 
-                            if value_for_column == DataType::Null && !col_def.is_primary_key {
+                            if *value_for_column == DataType::Null && !col_def.is_primary_key {
                                 // Skip indexing NULLs for non-primary key unique columns
                                 continue;
                             }
@@ -195,7 +191,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> CommandProcesso
                             let index_name = format!("idx_{}_{}", table_name, col_def.name);
                             let serialized_column_value =
                                 crate::core::common::serialization::serialize_data_type(
-                                    &value_for_column,
+                                    value_for_column,
                                 )?;
 
                             // Insert into the specific column index
@@ -226,10 +222,9 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> CommandProcesso
                             }
                         }
                     }
-                    // --- End: Per-column index updates ---
-
-                    // Use helper method for storage operation (DRY principle)
-                    executor.store_row_data(kv_key.clone(), &row_data_type)?;
+                    let row_data_type =
+                        DataType::Map(crate::core::types::JsonSafeMap(row_map_data));
+                    executor.store_row_data(kv_key, &row_data_type)?;
                 }
                 Ok(ExecutionResult::Updated { count: values.len() }) // Return rows affected
             }
