@@ -223,16 +223,11 @@ impl<T: PoolableConnection + 'static> ConnectionPool<T> {
 
     /// Get a connection from the pool
     pub fn get_connection(&self) -> Result<PooledConnection<T>, OxidbError> {
-        let timeout = {
-            let inner = self.inner.lock().with_static_context("Failed to acquire pool lock")?;
-            inner.config.connection_timeout
-        };
-
         let start_time = Instant::now();
+        let mut inner = self.inner.lock().with_static_context("Failed to acquire pool lock")?;
+        let timeout = inner.config.connection_timeout;
 
         loop {
-            let mut inner = self.inner.lock().with_static_context("Failed to acquire pool lock")?;
-
             // Try to get an available connection
             while let Some(mut connection) = inner.available.pop_front() {
                 if connection.is_valid() {
@@ -254,29 +249,20 @@ impl<T: PoolableConnection + 'static> ConnectionPool<T> {
                 return Err(OxidbError::Other("Connection factory not implemented".to_string()));
             }
 
-            // Check timeout
-            if start_time.elapsed() >= timeout {
+            let remaining = timeout.saturating_sub(start_time.elapsed());
+            if remaining.is_zero() {
                 return Err(OxidbError::Other("Timeout waiting for connection".to_string()));
             }
 
-            // Wait for a connection to become available using proper condvar pattern
-            // This implements the expected connection pool behavior
+            // Reuse the returned guard when checking availability after a notification.
             let (guard, timeout_result) = self
                 .connection_available
-                .wait_timeout(inner, timeout - start_time.elapsed())
+                .wait_timeout(inner, remaining)
                 .with_static_context("Failed to wait for connection")?;
-
-            // Update inner with the guard returned from wait_timeout
-            #[allow(unused_assignments)]
-            {
-                inner = guard;
-            }
-
             if timeout_result.timed_out() {
                 return Err(OxidbError::Other("Timeout waiting for connection".to_string()));
             }
-
-            // After waking up, try again to get a connection
+            inner = guard;
         }
     }
 
@@ -455,6 +441,42 @@ mod tests {
             .recv_timeout(Duration::from_secs(1))
             .expect("shutdown must wake the sleeping cleanup thread");
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn expired_checkout_does_not_mutate_pool_or_block_immediate_grants() {
+        let pool = test_pool_without_cleanup();
+        pool.inner.lock().unwrap().config.connection_timeout = Duration::ZERO;
+        pool.add_connection(MockConnection::new()).unwrap();
+        let first = pool.get_connection().unwrap();
+        assert!(matches!(
+            pool.get_connection(),
+            Err(OxidbError::Other(message)) if message == "Timeout waiting for connection"
+        ));
+        let busy = pool.stats().unwrap();
+        assert_eq!((busy.available, busy.in_use), (0, 1));
+
+        drop(first);
+        assert!(pool.get_connection().is_ok());
+    }
+
+    #[test]
+    fn concurrent_checkout_can_take_returned_connection() {
+        let pool = test_pool_without_cleanup();
+        pool.inner.lock().unwrap().config.connection_timeout = Duration::from_secs(2);
+        pool.add_connection(MockConnection::new()).unwrap();
+        let first = pool.get_connection().unwrap();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                ready_tx.send(()).unwrap();
+                assert!(pool.get_connection().is_ok());
+            });
+            ready_rx.recv().unwrap();
+            drop(first);
+        });
+        let after = pool.stats().unwrap();
+        assert_eq!((after.available, after.in_use), (1, 0));
     }
 
     #[test]
