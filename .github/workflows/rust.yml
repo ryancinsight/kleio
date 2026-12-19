@@ -2,7 +2,7 @@ name: Rust CI
 
 on:
   push:
-    branches: [ "*" ] # Triggers on pushes to all branches
+    branches: [ "**" ] # Include branch names containing a slash.
   pull_request:
     branches: [ "main" ] # Triggers on pull requests to the main branch
 
