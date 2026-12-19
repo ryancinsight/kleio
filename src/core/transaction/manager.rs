@@ -154,24 +154,15 @@ impl TransactionManager {
     /// - Transaction not found in active transactions
     /// - Writing the COMMIT record to the WAL fails
     pub fn commit_transaction(&mut self) -> Result<(), IoError> {
-        let current_tx_id = match self.current_active_transaction_id.take() {
-            Some(id) => id,
-            None => return Ok(()), // Or an error like NoActiveTransaction
-        };
+        self.current_active_transaction_id
+            .map_or(Ok(()), |tx_id| self.commit_transaction_by_id(tx_id))
+    }
 
-        let mut transaction = match self.active_transactions.remove(&current_tx_id) {
-            Some(txn) => txn,
-            None => {
-                // This case should ideally not happen if current_active_transaction_id was Some.
-                // Indicates an inconsistent state.
-                return Err(IoError::new(
-                    std::io::ErrorKind::NotFound,
-                    format!(
-                        "Transaction {current_tx_id} not found in active transactions during commit."
-                    ),
-                ));
-            }
-        };
+    pub(crate) fn commit_transaction_by_id(
+        &mut self,
+        tx_id: CommonTransactionId,
+    ) -> Result<(), IoError> {
+        let mut transaction = self.take_for_completion(tx_id, "commit")?;
 
         let lsn = self.log_manager.next_lsn();
         // Note: The LogRecord::CommitTransaction's prev_lsn is the LSN of the *previous*
@@ -188,7 +179,7 @@ impl TransactionManager {
         // If WAL write is successful, then proceed to update transaction state
         transaction.prev_lsn = lsn; // Update transaction's prev_lsn to this commit record's LSN
         transaction.set_state(TransactionState::Committed);
-        self.committed_tx_ids.push(current_tx_id);
+        self.add_committed_tx_id(tx_id);
 
         Ok(())
     }
@@ -204,22 +195,15 @@ impl TransactionManager {
     /// - Transaction not found in active transactions
     /// - Writing the ABORT record to the WAL fails
     pub fn abort_transaction(&mut self) -> Result<(), IoError> {
-        let current_tx_id = match self.current_active_transaction_id.take() {
-            Some(id) => id,
-            None => return Ok(()), // Or an error
-        };
+        self.current_active_transaction_id
+            .map_or(Ok(()), |tx_id| self.abort_transaction_by_id(tx_id))
+    }
 
-        let mut transaction = match self.active_transactions.remove(&current_tx_id) {
-            Some(txn) => txn,
-            None => {
-                return Err(IoError::new(
-                    std::io::ErrorKind::NotFound,
-                    format!(
-                        "Transaction {current_tx_id} not found in active transactions during abort."
-                    ),
-                ));
-            }
-        };
+    pub(crate) fn abort_transaction_by_id(
+        &mut self,
+        tx_id: CommonTransactionId,
+    ) -> Result<(), IoError> {
+        let mut transaction = self.take_for_completion(tx_id, "abort")?;
 
         let lsn = self.log_manager.next_lsn();
         let abort_log_record = LogRecord::AbortTransaction {
@@ -241,6 +225,23 @@ impl TransactionManager {
         Ok(())
     }
 
+    fn take_for_completion(
+        &mut self,
+        tx_id: CommonTransactionId,
+        operation: &str,
+    ) -> Result<Transaction, IoError> {
+        // Finishing a non-selected transaction leaves the legacy current pointer unchanged.
+        if self.current_active_transaction_id == Some(tx_id) {
+            self.current_active_transaction_id = None;
+        }
+        self.active_transactions.remove(&tx_id).ok_or_else(|| {
+            IoError::new(
+                std::io::ErrorKind::NotFound,
+                format!("Transaction {tx_id} not found in active transactions during {operation}."),
+            )
+        })
+    }
+
     #[must_use]
     pub fn is_committed(&self, tx_id: CommonTransactionId) -> bool {
         // Use CommonTransactionId
@@ -255,8 +256,8 @@ impl TransactionManager {
 
     pub fn add_committed_tx_id(&mut self, tx_id: CommonTransactionId) {
         // Use CommonTransactionId
-        if !self.committed_tx_ids.contains(&tx_id) {
-            self.committed_tx_ids.push(tx_id);
+        if let Err(position) = self.committed_tx_ids.binary_search(&tx_id) {
+            self.committed_tx_ids.insert(position, tx_id);
         }
     }
 
