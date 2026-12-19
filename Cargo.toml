@@ -1,16 +1,18 @@
 [package]
-name = "oxidb"
+name = "kleio-db"
 version = "0.1.0"
+publish = false
 edition = "2021"
-description = "A high-performance Rust database with advanced vector similarity search, RAG capabilities, and SQL compatibility"
+description = "Experimental Rust relational database engine"
 license = "MIT"
-repository = "https://github.com/ryancinsight/OxiDB"
+repository = "https://github.com/ryancinsight/kleio"
 keywords = ["database", "vector", "rag", "sql", "search"]
 categories = ["database-implementations"]
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [lib]
+name = "kleio"
 crate-type = ["lib", "cdylib"]
 
 [dependencies]

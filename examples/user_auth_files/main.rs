@@ -1,6 +1,6 @@
 use anyhow::Result;
 use clap::Parser;
-use oxidb::{Connection, OxidbError, QueryResult};
+use kleio::{Connection, OxidbError, QueryResult};
 use serde::{Deserialize, Serialize};
 // use sha2::{Digest, Sha256}; // Removed to minimize dependencies
 use std::path::Path;
@@ -117,7 +117,7 @@ fn hash_password(password: &str) -> String {
     for byte in password.bytes() {
         hash = hash.wrapping_mul(31).wrapping_add(u64::from(byte));
     }
-    oxidb::core::common::hex::encode(hash.to_le_bytes())
+    kleio::core::common::hex::encode(hash.to_le_bytes())
 }
 
 // --- User Management Functions ---
@@ -160,7 +160,7 @@ fn login_user(db: &mut Connection, username: &str, password: &str) -> Result<Opt
             if let (Some(id_val), Some(username_val), Some(password_hash_val)) =
                 (row.get(0), row.get(1), row.get(2))
             {
-                use oxidb::Value;
+                use kleio::Value;
                 let id = match id_val {
                     Value::Integer(i) => *i as u64,
                     _ => return Err(anyhow::anyhow!("Invalid id type")),
@@ -195,7 +195,7 @@ fn add_file(db: &mut Connection, user_id: u64, file_name: &str, content: &str) -
     ensure_tables_exist(db)?;
     let escaped_file_name = file_name.replace("'", "''");
     let content_bytes = content.as_bytes();
-    let hex_content = oxidb::core::common::hex::encode(content_bytes); // Content is stored as hex string for X'' literal
+    let hex_content = kleio::core::common::hex::encode(content_bytes); // Content is stored as hex string for X'' literal
 
     // Using X'' for blob literal, assuming Oxidb SQL parser handles this for BLOB columns
     let query = format!(
@@ -222,7 +222,7 @@ fn list_files(db: &mut Connection, user_id: u64) -> Result<()> {
     let data = db.execute(&query)?;
     {
         let rows: Vec<_> = match data {
-            oxidb::QueryResult::Data(ds) => ds.rows,
+            kleio::QueryResult::Data(ds) => ds.rows,
             _ => Vec::new(),
         };
         if rows.is_empty() {
@@ -235,7 +235,7 @@ fn list_files(db: &mut Connection, user_id: u64) -> Result<()> {
             if let (Some(id_val), Some(_user_id_val), Some(name_val), Some(content_val)) =
                 (row.get(0), row.get(1), row.get(2), row.get(3))
             {
-                use oxidb::Value;
+                use kleio::Value;
                 let file_id = match id_val {
                     Value::Integer(i) => *i,
                     _ => continue,
@@ -274,7 +274,7 @@ fn get_file(db: &mut Connection, user_id: u64, file_id: u64) -> Result<Option<Us
 
     let result = db.execute(&query)?;
     let ds = match result {
-        oxidb::QueryResult::Data(ds) => ds,
+        kleio::QueryResult::Data(ds) => ds,
         _ => return Ok(None),
     };
     if ds.rows.is_empty() {
@@ -285,7 +285,7 @@ fn get_file(db: &mut Connection, user_id: u64, file_id: u64) -> Result<Option<Us
     if let (Some(id_val), Some(user_id_val), Some(name_val), Some(content_val)) =
         (row.get(0), row.get(1), row.get(2), row.get(3))
     {
-        use oxidb::Value;
+        use kleio::Value;
         let id = match id_val {
             Value::Integer(i) => *i as u64,
             _ => return Err(anyhow::anyhow!("Invalid file id type")),

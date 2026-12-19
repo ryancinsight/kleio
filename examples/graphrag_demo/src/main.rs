@@ -1,8 +1,8 @@
-use oxidb::core::graph::{GraphData, GraphFactory, Relationship};
-use oxidb::core::rag::graphrag::GraphRAGEngineImpl;
-use oxidb::core::rag::retriever::InMemoryRetriever;
-use oxidb::core::rag::{Document, GraphRAGContext, GraphRAGEngine, KnowledgeEdge, KnowledgeNode};
-use oxidb::Value;
+use kleio::core::graph::{GraphData, GraphFactory, Relationship};
+use kleio::core::rag::graphrag::GraphRAGEngineImpl;
+use kleio::core::rag::retriever::InMemoryRetriever;
+use kleio::core::rag::{Document, GraphRAGContext, GraphRAGEngine, KnowledgeEdge, KnowledgeNode};
+use kleio::Value;
 use std::collections::HashMap;
 
 #[tokio::main]
@@ -119,7 +119,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     // Test GraphOperations capabilities
     let neighbors =
-        graph.get_neighbors(node1_id, oxidb::core::graph::traversal::TraversalDirection::Both)?;
+        graph.get_neighbors(node1_id, kleio::core::graph::traversal::TraversalDirection::Both)?;
     println!("  ✅ GraphOperations - Charlie's neighbors: {:?}", neighbors);
 
     // Test GraphQuery capabilities (now accessible!)
@@ -128,7 +128,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("  ✅ GraphQuery - Shortest path from Charlie to Diana: {:?}", path);
 
     let traversal =
-        graph.traverse(node1_id, oxidb::core::graph::TraversalStrategy::BreadthFirst, Some(2))?;
+        graph.traverse(node1_id, kleio::core::graph::TraversalStrategy::BreadthFirst, Some(2))?;
     println!("  ✅ GraphQuery - BFS traversal from Charlie (max depth 2): {:?}", traversal);
 
     // Test GraphTransaction capabilities (now accessible!)
@@ -180,8 +180,8 @@ fn create_sample_documents() -> Vec<Document> {
             embedding: Some(vec![0.1, 0.2, 0.3].into()),
             metadata: Some({
                 let mut meta = HashMap::new();
-                meta.insert("source".to_string(), oxidb::core::common::types::Value::Text("hr_system".to_string()));
-                meta.insert("department".to_string(), oxidb::core::common::types::Value::Text("engineering".to_string()));
+                meta.insert("source".to_string(), kleio::core::common::types::Value::Text("hr_system".to_string()));
+                meta.insert("department".to_string(), kleio::core::common::types::Value::Text("engineering".to_string()));
                 meta
             }),
         },
@@ -191,8 +191,8 @@ fn create_sample_documents() -> Vec<Document> {
             embedding: Some(vec![0.2, 0.3, 0.4].into()),
             metadata: Some({
                 let mut meta = HashMap::new();
-                meta.insert("source".to_string(), oxidb::core::common::types::Value::Text("hr_system".to_string()));
-                meta.insert("department".to_string(), oxidb::core::common::types::Value::Text("data_science".to_string()));
+                meta.insert("source".to_string(), kleio::core::common::types::Value::Text("hr_system".to_string()));
+                meta.insert("department".to_string(), kleio::core::common::types::Value::Text("data_science".to_string()));
                 meta
             }),
         },
@@ -202,8 +202,8 @@ fn create_sample_documents() -> Vec<Document> {
             embedding: Some(vec![0.15, 0.25, 0.35].into()),
             metadata: Some({
                 let mut meta = HashMap::new();
-                meta.insert("source".to_string(), oxidb::core::common::types::Value::Text("company_info".to_string()));
-                meta.insert("type".to_string(), oxidb::core::common::types::Value::Text("organization".to_string()));
+                meta.insert("source".to_string(), kleio::core::common::types::Value::Text("company_info".to_string()));
+                meta.insert("type".to_string(), kleio::core::common::types::Value::Text("organization".to_string()));
                 meta
             }),
         },
@@ -260,9 +260,9 @@ fn create_relationship(
 }
 
 async fn demonstrate_clustering_coefficient() -> Result<(), Box<dyn std::error::Error>> {
-    use oxidb::core::graph::algorithms::GraphMetrics;
-    use oxidb::core::graph::storage::InMemoryGraphStore;
-    use oxidb::core::graph::GraphOperations;
+    use kleio::core::graph::algorithms::GraphMetrics;
+    use kleio::core::graph::storage::InMemoryGraphStore;
+    use kleio::core::graph::GraphOperations;
 
     println!("  🔧 Creating test graph with known clustering properties...");
 
@@ -303,11 +303,11 @@ async fn demonstrate_clustering_coefficient() -> Result<(), Box<dyn std::error::
     println!("  📈 Calculating clustering coefficients with optimized O(k×k_avg) algorithm...");
 
     // Define get_neighbors function for the algorithm
-    let get_neighbors = |node_id: oxidb::core::graph::NodeId| -> Result<
-        Vec<oxidb::core::graph::NodeId>,
-        oxidb::core::common::error::OxidbError,
+    let get_neighbors = |node_id: kleio::core::graph::NodeId| -> Result<
+        Vec<kleio::core::graph::NodeId>,
+        kleio::core::common::error::OxidbError,
     > {
-        graph.get_neighbors(node_id, oxidb::core::graph::traversal::TraversalDirection::Both)
+        graph.get_neighbors(node_id, kleio::core::graph::traversal::TraversalDirection::Both)
     };
 
     // Calculate clustering coefficients
@@ -339,8 +339,8 @@ async fn demonstrate_clustering_coefficient() -> Result<(), Box<dyn std::error::
 }
 
 async fn demonstrate_comprehensive_persistence() -> Result<(), Box<dyn std::error::Error>> {
-    use oxidb::core::graph::storage::PersistentGraphStore;
-    use oxidb::core::graph::GraphFactory;
+    use kleio::core::graph::storage::PersistentGraphStore;
+    use kleio::core::graph::GraphFactory;
 
     let temp_dir = std::env::temp_dir();
     let storage_path = temp_dir.join("demo_comprehensive_graph.db");
@@ -401,7 +401,7 @@ async fn demonstrate_comprehensive_persistence() -> Result<(), Box<dyn std::erro
 
     let traversal = factory_store.traverse(
         node1_id,
-        oxidb::core::graph::TraversalStrategy::BreadthFirst,
+        kleio::core::graph::TraversalStrategy::BreadthFirst,
         Some(2),
     )?;
     println!("    ✅ traverse: BFS traversal from company (depth 2): {} nodes", traversal.len());
@@ -433,7 +433,7 @@ async fn demonstrate_comprehensive_persistence() -> Result<(), Box<dyn std::erro
 
     // Find all nodes connected to the database
     let db_neighbors = factory_store
-        .get_neighbors(node2_id, oxidb::core::graph::traversal::TraversalDirection::Both)?;
+        .get_neighbors(node2_id, kleio::core::graph::traversal::TraversalDirection::Both)?;
     println!("    📊 Database has {} connections", db_neighbors.len());
 
     // Use transaction to safely update multiple nodes

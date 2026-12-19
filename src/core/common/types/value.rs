@@ -30,8 +30,8 @@ impl Value {
     /// # Examples
     ///
     /// ```
-    /// use oxidb::Value;
-    /// use oxidb::core::common::types::ColumnType;
+    /// use kleio::Value;
+    /// use kleio::core::common::types::ColumnType;
     ///
     /// let val = Value::Integer(42);
     /// assert_eq!(val.get_type(), ColumnType::Integer);

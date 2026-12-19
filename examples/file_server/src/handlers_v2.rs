@@ -8,8 +8,8 @@ use axum::{
     Json, Router,
 };
 use chrono::{DateTime, Utc};
-use oxidb::api::QueryResult;
-use oxidb::core::common::types::Value;
+use kleio::api::QueryResult;
+use kleio::core::common::types::Value;
 use serde::Deserialize;
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -54,8 +54,8 @@ impl From<anyhow::Error> for AppError {
     }
 }
 
-impl From<oxidb::OxidbError> for AppError {
-    fn from(err: oxidb::OxidbError) -> Self {
+impl From<kleio::OxidbError> for AppError {
+    fn from(err: kleio::OxidbError) -> Self {
         AppError::Internal(anyhow::anyhow!("Database error: {:?}", err))
     }
 }

@@ -129,8 +129,8 @@ impl Connection {
     /// # Examples
     ///
     /// ```no_run
-    /// # use oxidb::Connection;
-    /// # use oxidb::Config;
+    /// # use kleio::Connection;
+    /// # use kleio::Config;
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// let mut conn = Connection::new(Config::default())?;
     /// let result = conn.query("SELECT * FROM users WHERE age > 18")?;
@@ -208,8 +208,8 @@ impl Connection {
     /// # Examples
     ///
     /// ```no_run
-    /// # use oxidb::Connection;
-    /// # use oxidb::Config;
+    /// # use kleio::Connection;
+    /// # use kleio::Config;
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// let mut conn = Connection::new(Config::default())?;
     /// let affected = conn.execute("INSERT INTO users (name, age) VALUES ('Alice', 25)")?;
@@ -345,7 +345,7 @@ impl Connection {
     ///
     /// # Example
     /// ```rust
-    /// use oxidb::Connection;
+    /// use kleio::Connection;
     ///
     /// fn main() -> Result<(), Box<dyn std::error::Error>> {
     ///     let mut conn = Connection::open_in_memory()?;
@@ -397,7 +397,7 @@ impl Connection {
     ///
     /// # Example
     /// ```rust
-    /// use oxidb::{Connection, Value, QueryResult};
+    /// use kleio::{Connection, Value, QueryResult};
     ///
     /// fn main() -> Result<(), Box<dyn std::error::Error>> {
     ///     let mut conn = Connection::open_in_memory()?;
@@ -479,8 +479,8 @@ impl Connection {
     /// # Examples
     ///
     /// ```no_run
-    /// # use oxidb::Connection;
-    /// # use oxidb::Config;
+    /// # use kleio::Connection;
+    /// # use kleio::Config;
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// let mut conn = Connection::new(Config::default())?;
     /// if let Some(row) = conn.query_first("SELECT * FROM users WHERE id = 1")? {
@@ -502,8 +502,8 @@ impl Connection {
     /// # Examples
     ///
     /// ```no_run
-    /// # use oxidb::Connection;
-    /// # use oxidb::Config;
+    /// # use kleio::Connection;
+    /// # use kleio::Config;
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
     /// let mut conn = Connection::new(Config::default())?;
     /// let rows = conn.query_all("SELECT * FROM users")?;

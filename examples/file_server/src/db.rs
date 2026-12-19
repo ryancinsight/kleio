@@ -1,5 +1,5 @@
 use anyhow::Result;
-use oxidb::Connection;
+use kleio::Connection;
 use std::sync::Arc;
 use std::sync::OnceLock;
 use tokio::sync::Mutex;

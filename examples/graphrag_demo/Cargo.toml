@@ -4,12 +4,12 @@ version = "0.1.0"
 edition = "2021"
 description = "GraphRAG demonstration using OxiDB"
 license = "MIT"
-repository = "https://github.com/ryancinsight/OxiDB"
+repository = "https://github.com/ryancinsight/kleio"
 keywords = ["database", "rag", "graph", "example"]
 categories = ["database-implementations"]
 
 [dependencies]
-oxidb = { path = "../../" }
+kleio = { path = "../../", package = "kleio-db" }
 tokio = { version = "1", features = ["full"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

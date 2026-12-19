@@ -1,12 +1,12 @@
 use clap::Parser;
-use oxidb::{Oxidb, OxidbError};
+use kleio::{Oxidb, OxidbError};
 use serde::{Deserialize, Serialize};
 use std::error::Error;
 
 // For parsing results from oxidb
-use oxidb::core::query::executor::ExecutionResult;
+use kleio::core::query::executor::ExecutionResult;
 // Use the DataType that holds values, from core::types
-// use oxidb::core::types::DataType; // This was unused
+// use kleio::core::types::DataType; // This was unused
 
 #[derive(Parser, Debug)]
 #[clap(author, version, about, long_about = None)]
@@ -145,7 +145,7 @@ fn list_items(db: &mut Oxidb) -> Result<(), Box<dyn Error>> {
                 }
 
                 let id = match &row_data[0] {
-                    oxidb::core::types::DataType::Integer(i) => *i as u64,
+                    kleio::core::types::DataType::Integer(i) => *i as u64,
                     _ => {
                         return Err(Box::new(OxidbError::Internal(
                             "Expected id column to be an integer".into(),
@@ -153,7 +153,7 @@ fn list_items(db: &mut Oxidb) -> Result<(), Box<dyn Error>> {
                     }
                 };
                 let description = match &row_data[1] {
-                    oxidb::core::types::DataType::String(s) => s.clone(),
+                    kleio::core::types::DataType::String(s) => s.clone(),
                     _ => {
                         return Err(Box::new(OxidbError::Internal(
                             "Expected description column to be a string".into(),
@@ -161,7 +161,7 @@ fn list_items(db: &mut Oxidb) -> Result<(), Box<dyn Error>> {
                     }
                 };
                 let done = match &row_data[2] {
-                    oxidb::core::types::DataType::Boolean(b) => *b,
+                    kleio::core::types::DataType::Boolean(b) => *b,
                     _ => {
                         return Err(Box::new(OxidbError::Internal(
                             "Expected done column to be a boolean".into(),
@@ -209,7 +209,7 @@ fn list_items(db: &mut Oxidb) -> Result<(), Box<dyn Error>> {
                 // chunk[0] is the kv_key (e.g., Uuid based, or DataType::String/Blob)
                 // chunk[1] should be the DataType::Map
                 let item_map = match &chunk[1] {
-                    oxidb::core::types::DataType::Map(map_data) => &map_data.0, // .0 to get the inner HashMap
+                    kleio::core::types::DataType::Map(map_data) => &map_data.0, // .0 to get the inner HashMap
                     _ => {
                         return Err(Box::new(OxidbError::Internal(
                             "Expected item data to be a Map".into(),
@@ -223,7 +223,7 @@ fn list_items(db: &mut Oxidb) -> Result<(), Box<dyn Error>> {
                 let done_key = "done".as_bytes().to_vec();
 
                 let id = match item_map.get(&id_key) {
-                    Some(oxidb::core::types::DataType::Integer(i)) => *i as u64,
+                    Some(kleio::core::types::DataType::Integer(i)) => *i as u64,
                     _ => {
                         return Err(Box::new(OxidbError::Internal(
                             "Map missing 'id' or not an integer".into(),
@@ -231,7 +231,7 @@ fn list_items(db: &mut Oxidb) -> Result<(), Box<dyn Error>> {
                     }
                 };
                 let description = match item_map.get(&description_key) {
-                    Some(oxidb::core::types::DataType::String(s)) => s.clone(),
+                    Some(kleio::core::types::DataType::String(s)) => s.clone(),
                     _ => {
                         return Err(Box::new(OxidbError::Internal(
                             "Map missing 'description' or not a string".into(),
@@ -239,7 +239,7 @@ fn list_items(db: &mut Oxidb) -> Result<(), Box<dyn Error>> {
                     }
                 };
                 let done = match item_map.get(&done_key) {
-                    Some(oxidb::core::types::DataType::Boolean(b)) => *b,
+                    Some(kleio::core::types::DataType::Boolean(b)) => *b,
                     _ => {
                         return Err(Box::new(OxidbError::Internal(
                             "Map missing 'done' or not a boolean".into(),

@@ -4,14 +4,14 @@ version = "0.1.0"
 edition = "2021"
 description = "User authentication and file management example using OxiDB"
 license = "MIT"
-repository = "https://github.com/ryancinsight/OxiDB"
+repository = "https://github.com/ryancinsight/kleio"
 keywords = ["database", "auth", "files", "example"]
 categories = ["database-implementations"]
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [dependencies]
-oxidb = { path = "../../", package = "oxidb" } # Assuming oxidb is the root of the workspace
+kleio = { path = "../../", package = "kleio-db" }
 anyhow = "1.0"
 clap = { version = "4.0", features = ["derive"] }
 serde = { version = "1.0", features = ["derive"] }

@@ -24,8 +24,8 @@ impl<'a> ProjectionView<'a> {
     ///
     /// # Examples
     /// ```
-    /// use oxidb::core::zero_cost::views::ProjectionView;
-    /// use oxidb::core::common::types::{Row, Value};
+    /// use kleio::core::zero_cost::views::ProjectionView;
+    /// use kleio::core::common::types::{Row, Value};
     ///
     /// let row = Row::new(vec![
     ///     Value::Integer(1),

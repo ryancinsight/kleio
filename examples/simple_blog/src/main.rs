@@ -1,7 +1,7 @@
 use anyhow::Result;
 use chrono::{DateTime, Utc};
 use clap::Parser;
-use oxidb::{core::query::executor::ExecutionResult, Oxidb, OxidbError};
+use kleio::{core::query::executor::ExecutionResult, Oxidb, OxidbError};
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 // Removed: use uuid::Uuid;
@@ -81,13 +81,13 @@ struct Post {
 
 // Helper function to extract string value from DataType Map
 fn get_string_from_map(
-    item_map: &std::collections::HashMap<Vec<u8>, oxidb::core::types::DataType>,
+    item_map: &std::collections::HashMap<Vec<u8>, kleio::core::types::DataType>,
     key: &str,
 ) -> Result<String> {
     item_map
         .get(key.as_bytes())
         .and_then(|data_type| match data_type {
-            oxidb::core::types::DataType::String(s) => Some(s.clone()),
+            kleio::core::types::DataType::String(s) => Some(s.clone()),
             _ => None,
         })
         .ok_or_else(|| anyhow::anyhow!("Map missing string key '{}' or not a String", key))
@@ -95,26 +95,26 @@ fn get_string_from_map(
 
 // Helper function to extract u64 value from DataType Map
 fn get_u64_from_map(
-    item_map: &std::collections::HashMap<Vec<u8>, oxidb::core::types::DataType>,
+    item_map: &std::collections::HashMap<Vec<u8>, kleio::core::types::DataType>,
     key: &str,
 ) -> Result<u64> {
     item_map
         .get(key.as_bytes())
         .and_then(|data_type| match data_type {
-            oxidb::core::types::DataType::Integer(i) => Some(*i as u64),
-            oxidb::core::types::DataType::String(s) => s.parse::<u64>().ok(),
+            kleio::core::types::DataType::Integer(i) => Some(*i as u64),
+            kleio::core::types::DataType::String(s) => s.parse::<u64>().ok(),
             _ => None,
         })
         .ok_or_else(|| anyhow::anyhow!("Map missing key '{}' or not a u64 compatible type", key))
 }
 
 fn get_optional_string_from_map(
-    item_map: &std::collections::HashMap<Vec<u8>, oxidb::core::types::DataType>,
+    item_map: &std::collections::HashMap<Vec<u8>, kleio::core::types::DataType>,
     key: &str,
 ) -> Result<Option<String>> {
     match item_map.get(key.as_bytes()) {
-        Some(oxidb::core::types::DataType::String(s)) => Ok(Some(s.clone())),
-        Some(oxidb::core::types::DataType::Null) => Ok(None), // Handle SQL NULL as Option::None
+        Some(kleio::core::types::DataType::String(s)) => Ok(Some(s.clone())),
+        Some(kleio::core::types::DataType::Null) => Ok(None), // Handle SQL NULL as Option::None
         None => Ok(None), // Key not present means None for optional fields
         some_other_type => {
             Err(anyhow::anyhow!("Map key '{}' is not a String or Null: {:?}", key, some_other_type))
@@ -123,7 +123,7 @@ fn get_optional_string_from_map(
 }
 
 // Helper to parse ExecutionResult::Values into Vec<Author>
-fn parse_authors_from_result(values: Vec<oxidb::core::types::DataType>) -> Result<Vec<Author>> {
+fn parse_authors_from_result(values: Vec<kleio::core::types::DataType>) -> Result<Vec<Author>> {
     let mut authors = Vec::new();
     if values.is_empty() {
         return Ok(authors);
@@ -135,7 +135,7 @@ fn parse_authors_from_result(values: Vec<oxidb::core::types::DataType>) -> Resul
     for chunk in values.chunks_exact(2) {
         // Assuming chunk[0] is the KV store key, chunk[1] is the map of columns.
         // For AUTOINCREMENT INTEGER PRIMARY KEY, oxidb *should* ideally include 'id' in the map.
-        if let oxidb::core::types::DataType::Map(map_data) = &chunk[1] {
+        if let kleio::core::types::DataType::Map(map_data) = &chunk[1] {
             let item_map = &map_data.0;
             authors.push(Author {
                 id: get_u64_from_map(item_map, "id")?, // Expect 'id' in the map.
@@ -149,7 +149,7 @@ fn parse_authors_from_result(values: Vec<oxidb::core::types::DataType>) -> Resul
 }
 
 // Helper to parse ExecutionResult::Values into Vec<Post>
-fn parse_posts_from_result(values: Vec<oxidb::core::types::DataType>) -> Result<Vec<Post>> {
+fn parse_posts_from_result(values: Vec<kleio::core::types::DataType>) -> Result<Vec<Post>> {
     let mut posts = Vec::new();
     if values.is_empty() {
         return Ok(posts);
@@ -160,7 +160,7 @@ fn parse_posts_from_result(values: Vec<oxidb::core::types::DataType>) -> Result<
 
     for chunk in values.chunks_exact(2) {
         // Assuming chunk[0] is the KV store key, chunk[1] is the map of columns.
-        if let oxidb::core::types::DataType::Map(map_data) = &chunk[1] {
+        if let kleio::core::types::DataType::Map(map_data) = &chunk[1] {
             let item_map = &map_data.0;
             let published_date_str = get_optional_string_from_map(item_map, "published_date")?;
             let published_date = published_date_str

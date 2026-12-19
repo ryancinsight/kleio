@@ -102,7 +102,7 @@
 //! ## Quick Start
 //!
 //! ```no_run
-//! use oxidb::api::Connection;
+//! use kleio::api::Connection;
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
 //! // Open a database connection

@@ -1,5 +1,5 @@
 use anyhow::{Context, Result};
-use oxidb::{core::query::executor::ExecutionResult, Oxidb}; // Removed OxidbError, DataType
+use kleio::{core::query::executor::ExecutionResult, Oxidb}; // Removed OxidbError, DataType
 
 const DB_PATH: &str = "test_datatypes.db";
 

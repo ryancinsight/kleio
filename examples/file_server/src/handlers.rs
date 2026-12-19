@@ -12,8 +12,8 @@ use axum::{
     Json, Router,
 };
 use chrono::{DateTime, Utc};
-use oxidb::api::QueryResult;
-use oxidb::core::common::types::Value;
+use kleio::api::QueryResult;
+use kleio::core::common::types::Value;
 use serde::Deserialize;
 use std::path::PathBuf;
 use uuid::Uuid;
@@ -222,18 +222,18 @@ async fn upload_file(
         let query = "INSERT INTO files (id, user_id, filename, original_name, mime_type, size, path, uploaded_at, is_public) \
              VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0)";
         let mime_type_value = match &content_type {
-            Some(ct) => oxidb::Value::Text(ct.clone()),
-            None => oxidb::Value::Null,
+            Some(ct) => kleio::Value::Text(ct.clone()),
+            None => kleio::Value::Null,
         };
         let params = vec![
-            oxidb::Value::Text(file_id.clone()),
-            oxidb::Value::Text(auth_user.user_id.clone()),
-            oxidb::Value::Text(stored_filename.clone()),
-            oxidb::Value::Text(filename.clone()),
+            kleio::Value::Text(file_id.clone()),
+            kleio::Value::Text(auth_user.user_id.clone()),
+            kleio::Value::Text(stored_filename.clone()),
+            kleio::Value::Text(filename.clone()),
             mime_type_value,
-            oxidb::Value::Integer(size as i64),
-            oxidb::Value::Text(file_path.clone()),
-            oxidb::Value::Text(now.to_rfc3339()),
+            kleio::Value::Integer(size as i64),
+            kleio::Value::Text(file_path.clone()),
+            kleio::Value::Text(now.to_rfc3339()),
         ];
         conn.execute_with_params(query, &params)?;
 
@@ -602,8 +602,8 @@ impl From<anyhow::Error> for AppError {
     }
 }
 
-impl From<oxidb::OxidbError> for AppError {
-    fn from(err: oxidb::OxidbError) -> Self {
+impl From<kleio::OxidbError> for AppError {
+    fn from(err: kleio::OxidbError) -> Self {
         AppError::Internal(err.into())
     }
 }

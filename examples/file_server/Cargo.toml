@@ -4,12 +4,12 @@ version = "0.1.0"
 edition = "2021"
 description = "File server application example using OxiDB"
 license = "MIT"
-repository = "https://github.com/ryancinsight/OxiDB"
+repository = "https://github.com/ryancinsight/kleio"
 keywords = ["database", "server", "files", "example"]
 categories = ["database-implementations"]
 
 [dependencies]
-oxidb = { path = "../.." }
+kleio = { path = "../..", package = "kleio-db" }
 tokio = { version = "1", features = ["full"] }
 axum = { version = "0.7", features = ["multipart", "tokio", "macros"] }
 tower = { version = "0.4", features = ["full"] }

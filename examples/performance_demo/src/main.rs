@@ -4,7 +4,7 @@
 //! of Oxidb, showing how to track query performance, analyze bottlenecks, and
 //! get optimization recommendations.
 
-use oxidb::{Connection, Value};
+use kleio::{Connection, Value};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("🚀 Oxidb Performance Monitoring Demonstration");
@@ -140,10 +140,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         let duration = start.elapsed();
 
         match result {
-            oxidb::QueryResult::Data(data) => {
+            kleio::QueryResult::Data(data) => {
                 println!("  Query {}: {:?} - {} rows returned", i + 1, duration, data.row_count());
             }
-            oxidb::QueryResult::RowsAffected(count) => {
+            kleio::QueryResult::RowsAffected(count) => {
                 println!("  Query {}: {:?} - {} rows affected", i + 1, duration, count);
             }
             _ => {

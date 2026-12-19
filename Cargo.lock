@@ -629,7 +629,7 @@ dependencies = [
  "futures",
  "jsonwebtoken",
  "mime_guess",
- "oxidb",
+ "kleio-db",
  "serde",
  "serde_json",
  "tokio",
@@ -789,7 +789,7 @@ checksum = "07e28edb80900c19c28f1072f2e8aeca7fa06b23cd4169cefe1af5aa3260783f"
 name = "graphrag_demo"
 version = "0.1.0"
 dependencies = [
- "oxidb",
+ "kleio-db",
  "serde",
  "serde_json",
  "tokio",
@@ -1424,7 +1424,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b15813163c1d831bf4a13c3610c05c0d03b39feb07f7e09fa234dac9b15aaf39"
 
 [[package]]
-name = "oxidb"
+name = "kleio-db"
 version = "0.1.0"
 dependencies = [
  "anyhow",
@@ -1455,7 +1455,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "clap",
- "oxidb",
+ "kleio-db",
  "serde",
 ]
 
@@ -1502,7 +1502,7 @@ checksum = "e3148f5046208a5d56bcfc03053e3ca6334e51da8dfb19b6cdc8b306fae3283e"
 name = "performance_demo"
 version = "0.1.0"
 dependencies = [
- "oxidb",
+ "kleio-db",
 ]
 
 [[package]]
@@ -1988,7 +1988,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "clap",
- "oxidb",
+ "kleio-db",
  "serde",
  "uuid",
 ]
@@ -2192,7 +2192,7 @@ name = "todo_app"
 version = "0.1.0"
 dependencies = [
  "clap",
- "oxidb",
+ "kleio-db",
  "serde",
  "tokio",
 ]
@@ -2471,7 +2471,7 @@ dependencies = [
  "chrono",
  "clap",
  "hex",
- "oxidb",
+ "kleio-db",
  "serde",
  "sha2",
 ]

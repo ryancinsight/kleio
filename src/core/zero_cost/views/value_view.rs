@@ -38,8 +38,8 @@ impl<'a> ValueView<'a> {
     ///
     /// # Examples
     /// ```
-    /// use oxidb::core::zero_cost::views::ValueView;
-    /// use oxidb::core::common::types::Value;
+    /// use kleio::core::zero_cost::views::ValueView;
+    /// use kleio::core::common::types::Value;
     ///
     /// let value = Value::Integer(42);
     /// let view = ValueView::from_value(&value);
