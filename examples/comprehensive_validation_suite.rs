@@ -1,44 +1,7 @@
+//! Legacy Kleio validation example.
+
 use kleio::{Connection, OxidbError};
 use std::time::Instant;
-
-/// Comprehensive Validation Suite for Oxidb
-///
-/// Final demonstration of all implemented design principles and comprehensive testing:
-///
-/// ✅ SOLID PRINCIPLES:
-/// - Single Responsibility: Each test function has one clear purpose
-/// - Open/Closed: Test framework is extensible without modification
-/// - Liskov Substitution: All test functions follow the same contract
-/// - Interface Segregation: Clean separation between test categories
-/// - Dependency Inversion: Tests depend on abstractions, not concrete implementations
-///
-/// ✅ GRASP PRINCIPLES:
-/// - Information Expert: Each test knows what it needs to validate
-/// - Creator: Test factory pattern for creating test scenarios
-/// - Controller: Main function coordinates all test execution
-/// - Low Coupling: Tests are independent and don't depend on each other
-/// - High Cohesion: Related tests are grouped together logically
-///
-/// ✅ CUPID PRINCIPLES:
-/// - Composable: Tests can be combined and reused
-/// - Unix Philosophy: Each test does one thing well
-/// - Predictable: Consistent test patterns and outcomes
-/// - Idiomatic: Follows Rust best practices
-/// - Domain-based: Tests reflect real database usage patterns
-///
-/// ✅ CLEAN PRINCIPLES:
-/// - Clear: Test names and purposes are self-explanatory
-/// - Logical: Tests follow a logical flow and organization
-/// - Efficient: Tests run quickly and use resources wisely
-/// - Actionable: Test failures provide clear guidance
-/// - Natural: Tests read like natural language specifications
-///
-/// ✅ ADDITIONAL PRINCIPLES:
-/// - DRY (Don't Repeat Yourself): Common test logic is extracted
-/// - KISS (Keep It Simple, Stupid): Tests are simple and focused
-/// - YAGNI (You Aren't Gonna Need It): Only necessary test complexity
-/// - ACID: Tests validate database ACID properties where possible
-/// - SSOT (Single Source of Truth): Consistent test data and expectations
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("🚀 === Oxidb Comprehensive Validation Suite ===");

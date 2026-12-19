@@ -11,7 +11,6 @@ use std::time::Instant;
 /// - DRY, KISS, YAGNI principles
 /// - ACID compliance testing
 /// - SSOT (Single Source of Truth)
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("=== Oxidb Simple Working Test Suite ===\n");
 

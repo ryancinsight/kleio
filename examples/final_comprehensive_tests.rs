@@ -1,17 +1,8 @@
+//! Legacy Kleio end-to-end example.
+
 use kleio::{Connection, OxidbError};
 use std::fs;
 use std::time::Instant;
-
-/// Final Comprehensive Test Suite for Oxidb
-///
-/// Demonstrates all design principles while working with current API:
-/// - SOLID: Single Responsibility, Open/Closed, Liskov Substitution, Interface Segregation, Dependency Inversion
-/// - GRASP: Information Expert, Creator, Controller, Low Coupling, High Cohesion  
-/// - CUPID: Composable, Unix Philosophy, Predictable, Idiomatic, Domain-based
-/// - CLEAN: Clear, Logical, Efficient, Actionable, Natural
-/// - DRY, KISS, YAGNI principles applied throughout
-/// - ACID compliance testing where possible
-/// - SSOT (Single Source of Truth) validation
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("=== Oxidb Final Comprehensive Test Suite ===\n");
