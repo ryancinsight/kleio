@@ -10,16 +10,15 @@ use std::sync::{Arc, RwLock}; // Added RwLock
 pub struct TableScanOperator<S: KeyValueStore<Key, Vec<u8>>> {
     /// The underlying key-value store instance, wrapped for thread-safe access.
     store: Arc<RwLock<S>>,
+    snapshot_visibility: bool,
     /// The name of the table to scan. Currently unused in execute but kept for context.
     #[allow(dead_code)]
     table_name: String,
     /// The table schema to extract columns in the correct order
     schema: Schema,
     /// Transaction snapshot ID
-    #[allow(dead_code)]
     snapshot_id: u64,
     /// Set of committed transaction IDs for visibility check
-    #[allow(dead_code)]
     committed_ids: Arc<HashSet<u64>>,
 }
 
@@ -31,7 +30,11 @@ impl<S: KeyValueStore<Key, Vec<u8>>> TableScanOperator<S> {
         snapshot_id: u64,
         committed_ids: Arc<HashSet<u64>>,
     ) -> Self {
-        Self { store, table_name, schema, snapshot_id, committed_ids }
+        Self { store, table_name, schema, snapshot_id, committed_ids, snapshot_visibility: false }
+    }
+    pub(crate) fn with_snapshot_visibility(mut self) -> Self {
+        self.snapshot_visibility = true;
+        self
     }
 }
 
@@ -44,10 +47,11 @@ impl<S: KeyValueStore<Key, Vec<u8>> + 'static> ExecutionOperator for TableScanOp
             OxidbError::LockTimeout(format!("Failed to acquire read lock on store: {e}"))
         })?;
 
-        let all_kvs = store_guard.scan()?; // This can return OxidbError
-                                           // Drop the guard explicitly after scan is done if possible, though iterator might hold it implicitly.
-                                           // For filter_map, the guard might be held longer. This needs careful thought in real async scenarios.
-                                           // For now, this synchronous version should be okay.
+        let all_kvs = if self.snapshot_visibility {
+            store_guard.scan_visible(self.snapshot_id, &self.committed_ids)?
+        } else {
+            store_guard.scan()?
+        };
 
         let table_name = self.table_name.clone();
         let schema = self.schema.clone();

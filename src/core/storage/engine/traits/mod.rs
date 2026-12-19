@@ -13,6 +13,23 @@ pub struct VersionedValue<V> {
                             // None means it's currently the latest/valid for its creation cohort
 }
 
+/// Resolve the newest version visible to this reader. Transaction zero denotes
+/// legacy/autocommitted writes and always participates in the visible state.
+pub(crate) fn visible_version<'a, V>(
+    versions: &'a [VersionedValue<V>],
+    snapshot_id: u64,
+    committed_ids: &HashSet<u64>,
+) -> Option<&'a V> {
+    let visible = |id| id == 0 || id == snapshot_id || committed_ids.contains(&id);
+    versions
+        .iter()
+        .rev()
+        .find(|version| {
+            visible(version.created_tx_id) && !version.expired_tx_id.is_some_and(visible)
+        })
+        .map(|version| &version.value)
+}
+
 /// Trait for basic key-value store operations.
 // Added Send + Sync + 'static bounds for broader usability (e.g. with Arc<RwLock<T>>)
 pub trait KeyValueStore<K, V>: Send + Sync + 'static {
@@ -83,6 +100,19 @@ pub trait KeyValueStore<K, V>: Send + Sync + 'static {
     where
         K: Clone,
         V: Clone;
+
+    /// Scan values with the same snapshot and visibility rules as point lookup.
+    /// Implementations may not substitute the non-MVCC physical scan, which
+    /// can omit keys that are still visible to the reader. Custom stores must
+    /// implement this method for table scans in typed SQL; the default fails
+    /// explicitly rather than returning an incomplete snapshot.
+    fn scan_visible(
+        &self,
+        _snapshot_id: u64,
+        _committed_ids: &HashSet<u64>,
+    ) -> Result<Vec<(K, V)>, OxidbError> {
+        Err(OxidbError::NotImplemented { feature: "Transaction-visible storage scan".into() })
+    }
 
     /// Retrieves the schema for a given table.
     /// The key provided should be the specific key under which the schema is stored.

@@ -1,3 +1,4 @@
+use crate::core::storage::engine::traits::visible_version;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 // Required by QueryExecutor for the store it holds.
@@ -158,94 +159,10 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
         snapshot_id: u64,
         committed_ids: &HashSet<u64>,
     ) -> Result<Option<Vec<u8>>, OxidbError> {
-        eprintln!(
-            "[SFKvStore::get] Attempting to get key: '{}', snapshot_id: {}",
-            String::from_utf8_lossy(key),
-            snapshot_id
-        );
-
-        if snapshot_id == 0 {
-            // Non-transactional read (snapshot_id 0): Read latest committed and not expired by a committed transaction.
-            if let Some(versions) = self.cache.get(key) {
-                eprintln!(
-                    "[SFKvStore::get] Key: '{}', snapshot_id: 0. Cache versions: {:?}",
-                    String::from_utf8_lossy(key),
-                    versions
-                );
-                for version in versions.iter().rev() {
-                    // Check if creator is committed (or primordial tx 0)
-                    let creator_is_committed = committed_ids.contains(&version.created_tx_id)
-                        || version.created_tx_id == 0;
-
-                    if creator_is_committed {
-                        if let Some(expired_tx_id_val) = version.expired_tx_id {
-                            // If expired, the expirer must NOT be committed for this version to be visible
-                            let expirer_is_committed = committed_ids.contains(&expired_tx_id_val)
-                                || expired_tx_id_val == 0;
-                            if !expirer_is_committed {
-                                eprintln!("[SFKvStore::get] Key: '{}', snapshot_id: 0. Chosen version (creator committed, expirer not committed): {{ value_len: {}, created_tx: {}, expired_tx: {:?} }}", String::from_utf8_lossy(key), version.value.len(), version.created_tx_id, version.expired_tx_id);
-                                return Ok(Some(version.value.clone()));
-                            }
-                        } else {
-                            // Not expired, and creator is committed
-                            eprintln!("[SFKvStore::get] Key: '{}', snapshot_id: 0. Chosen version (creator committed, not expired): {{ value_len: {}, created_tx: {}, expired_tx: None }}", String::from_utf8_lossy(key), version.value.len(), version.created_tx_id);
-                            return Ok(Some(version.value.clone()));
-                        }
-                    }
-                }
-                eprintln!("[SFKvStore::get] Key: '{}', snapshot_id: 0. No committed and visible version found in cache.", String::from_utf8_lossy(key));
-                Ok(None::<Vec<u8>>)
-            } else {
-                eprintln!(
-                    "[SFKvStore::get] Key: '{}', snapshot_id: 0. Key not found in cache.",
-                    String::from_utf8_lossy(key)
-                );
-                Ok(None::<Vec<u8>>)
-            }
-        } else {
-            // Transactional read (snapshot_id != 0)
-            if let Some(versions) = self.cache.get(key) {
-                eprintln!(
-                    "[SFKvStore::get] Key: '{}', snapshot_id: {}. Cache versions: {:?}",
-                    String::from_utf8_lossy(key),
-                    snapshot_id,
-                    versions
-                );
-                for version in versions.iter().rev() {
-                    let creator_is_visible = (version.created_tx_id == snapshot_id) || // Own transaction's write
-                        committed_ids.contains(&version.created_tx_id) || // Other committed transaction
-                        (version.created_tx_id == 0); // Primordial data
-
-                    if creator_is_visible {
-                        if let Some(expired_tx_id_val) = version.expired_tx_id {
-                            let expirer_is_visible = (expired_tx_id_val == snapshot_id) || // Expired by own transaction
-                                committed_ids.contains(&expired_tx_id_val) || // Expired by other committed transaction
-                                (expired_tx_id_val == 0); // Expired by primordial (unlikely for user data)
-
-                            if !expirer_is_visible {
-                                eprintln!("[SFKvStore::get] Key: '{}', snapshot_id: {}. Chosen version (transactional): {{ value_len: {}, created_tx: {}, expired_tx: {:?} }}", String::from_utf8_lossy(key), snapshot_id, version.value.len(), version.created_tx_id, version.expired_tx_id);
-                                return Ok(Some(version.value.clone()));
-                            }
-                        } else {
-                            // Not expired, and creator is visible
-                            eprintln!("[SFKvStore::get] Key: '{}', snapshot_id: {}. Chosen version (transactional, not expired): {{ value_len: {}, created_tx: {}, expired_tx: None }}", String::from_utf8_lossy(key), snapshot_id, version.value.len(), version.created_tx_id);
-                            return Ok(Some(version.value.clone()));
-                        }
-                    }
-                }
-                eprintln!("[SFKvStore::get] Key: '{}', snapshot_id: {}. No visible version found for this transaction.", String::from_utf8_lossy(key), snapshot_id);
-                Ok(None::<Vec<u8>>)
-            } else {
-                eprintln!(
-                    "[SFKvStore::get] Key: '{}', snapshot_id: {}. Key not found in cache.",
-                    String::from_utf8_lossy(key),
-                    snapshot_id
-                );
-                Ok(None::<Vec<u8>>)
-            }
-        }
-        // Note: The final eprintln! that was here is removed as each branch now returns directly.
-        // If it was intended to log every exit path, it would need to be part of each return Ok(...).
+        Ok(self
+            .cache
+            .get(key)
+            .and_then(|versions| visible_version(versions, snapshot_id, committed_ids).cloned()))
     }
 
     fn delete(
@@ -371,6 +288,21 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
             }
         }
         Ok(results)
+    }
+
+    fn scan_visible(
+        &self,
+        snapshot_id: u64,
+        committed_ids: &HashSet<u64>,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, OxidbError> {
+        Ok(self
+            .cache
+            .iter()
+            .filter_map(|(key, versions)| {
+                visible_version(versions, snapshot_id, committed_ids)
+                    .map(|value| (key.clone(), value.clone()))
+            })
+            .collect())
     }
 
     fn get_schema(

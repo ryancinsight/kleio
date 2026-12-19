@@ -198,6 +198,20 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for InMemoryKvStore {
         Ok(results)
     }
 
+    fn scan_visible(
+        &self,
+        snapshot_id: u64,
+        committed_ids: &HashSet<u64>,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, OxidbError> {
+        let mut results = Vec::new();
+        for key in self.data.keys() {
+            if let Some(value) = self.get(key, snapshot_id, committed_ids)? {
+                results.push((key.clone(), value));
+            }
+        }
+        Ok(results)
+    }
+
     fn get_schema(
         &self,
         schema_key: &Vec<u8>,
