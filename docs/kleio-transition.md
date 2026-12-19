@@ -5,6 +5,8 @@ Kleio is the continuation of OxiDB. The repository was renamed in place with
 its Git history intact. The old package and on-disk names describe the legacy
 prototype, not the intended identity of the new engine.
 
+See the [compatibility roadmap](kleio-compatibility.md) for versioned profiles and migration gates.
+
 ## Owner and boundary
 
 Kleio owns the relational contract: schema and constraints, SQL parsing and
