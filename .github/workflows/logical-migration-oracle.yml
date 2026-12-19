@@ -49,16 +49,18 @@ jobs:
         run: |
           set -euo pipefail
           python3 verify.py --self-test
-          docker inspect --format '{{.Image}}' "$DATABASE"
+          image_id=$(docker inspect --format '{{.Image}}' "$DATABASE")
+          docker image inspect --format '{{.Id}} {{json .RepoDigests}}' "$image_id"
           case "$VENDOR" in
             postgresql)
-              client=(docker exec -i "$DATABASE" psql -X -q -v ON_ERROR_STOP=1 -U postgres -d kleio_migration)
+              client=(docker exec -i -e PGPASSWORD=synthetic-fixture-only "$DATABASE" psql -X -q -v ON_ERROR_STOP=1 -h 127.0.0.1 -U postgres -d kleio_migration)
               ;;
             mariadb)
-              client=(docker exec -i -e MYSQL_PWD=synthetic-fixture-only "$DATABASE" mariadb --default-character-set=utf8mb4 --batch --raw --skip-column-names -uroot kleio_migration)
+              client=(docker exec -i -e MYSQL_PWD=synthetic-fixture-only "$DATABASE" mariadb --protocol=TCP -h 127.0.0.1 --default-character-set=utf8mb4 --batch --raw --skip-column-names -uroot kleio_migration)
               ;;
             *) printf 'Unexpected vendor: %s\n' "$VENDOR" >&2; exit 1 ;;
           esac
+          # The entrypoint uses a temporary local socket during initialization.
           ready=false
           for attempt in {1..30}; do
             if printf 'SELECT 1;\n' | "${client[@]}" >/dev/null 2>&1; then
