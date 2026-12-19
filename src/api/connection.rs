@@ -804,18 +804,46 @@ mod tests {
             other => return Err(OxidbError::Execution(format!("Unexpected result: {:?}", other))),
         }
 
-        // Test execute_update equivalent
-        let result =
-            conn.execute(&format!("UPDATE {} SET name = 'Charlie' WHERE id = 1", table_name))?;
-        // Note: Due to global hash indexes, this may affect rows in multiple tables
-        // that have the same values. This is a known limitation of the current system.
-        assert!(
-            result.row_count() >= 1,
-            "Expected at least 1 row to be affected, got: {}",
-            result.row_count()
+        let rows =
+            conn.execute_update(&format!("UPDATE {table_name} SET name = 'Charlie' WHERE id = 1"))?;
+        assert_eq!(rows, 1);
+        assert_eq!(
+            conn.query_first(&format!("SELECT name FROM {table_name} WHERE id = 1"))?
+                .map(|row| row.values),
+            Some(vec![Value::Text("Charlie".into())])
         );
-        println!("UPDATE affected {} rows (expected >= 1)", result.row_count());
+        Ok(())
+    }
 
+    #[test]
+    fn test_indexed_update_uses_exact_table_storage_key() -> Result<(), OxidbError> {
+        let mut conn = Connection::open_in_memory()?;
+        conn.execute("CREATE TABLE indexed_update (note TEXT, code TEXT PRIMARY KEY)")?;
+        conn.execute("CREATE TABLE indexed_update_archive (note TEXT, code TEXT PRIMARY KEY)")?;
+        conn.execute("INSERT INTO indexed_update VALUES ('live', 'sample(key)')")?;
+        conn.execute("INSERT INTO indexed_update_archive VALUES ('archive', 'sample(key)')")?;
+
+        assert_eq!(
+            conn.execute_update(
+                "UPDATE indexed_update SET note = 'updated' WHERE code = 'sample(key)'"
+            )?,
+            1
+        );
+        assert_eq!(
+            conn.execute_update(
+                "UPDATE indexed_update SET note = 'incorrect' WHERE code = 'absent'"
+            )?,
+            0
+        );
+        for (table, expected) in
+            [("indexed_update", "updated"), ("indexed_update_archive", "archive")]
+        {
+            assert_eq!(
+                conn.query_first(&format!("SELECT note FROM {table} WHERE code = 'sample(key)'"))?
+                    .map(|row| row.values),
+                Some(vec![Value::Text(expected.into())])
+            );
+        }
         Ok(())
     }
 

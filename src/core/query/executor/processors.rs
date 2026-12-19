@@ -138,39 +138,10 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> CommandProcesso
 
                     // Determine KV store key
                     // TODO: Handle composite PKs. For now, assume single PK or use UUID.
-                    let kv_key = if let (Some(DataType::String(pk_str_val)), Some(ref pk_c_name)) =
+                    let kv_key = if let (Some(pk_value), Some(pk_column)) =
                         (&pk_value_opt, &pk_col_name_opt)
                     {
-                        if pk_c_name == "_kv_key" {
-                            // Special convention: if PK column is named _kv_key and is String, use its value directly.
-                            pk_str_val.as_bytes().to_vec()
-                        } else {
-                            // Standard PK-based key generation
-                            format!(
-                                "{}_pk_{}_{:?}",
-                                table_name,
-                                pk_c_name,
-                                pk_value_opt.as_ref().ok_or_else(|| OxidbError::Internal(
-                                    "PK value expected but not found for key generation"
-                                        .to_string()
-                                ))?
-                            )
-                            .replace("Integer(", "")
-                            .replace("String(\"", "")
-                            .replace("\")", "")
-                            .replace(')', "")
-                            .into_bytes()
-                        }
-                    } else if let (Some(pk_val), Some(pk_c_name)) =
-                        (&pk_value_opt, &pk_col_name_opt)
-                    {
-                        // Standard PK-based key generation for non-string PKs or different PK col name
-                        format!("{table_name}_pk_{pk_c_name}_{pk_val:?}")
-                            .replace("Integer(", "")
-                            .replace("String(\"", "")
-                            .replace("\")", "")
-                            .replace(')', "")
-                            .into_bytes()
+                        super::utils::legacy_sql_primary_key(table_name, pk_column, pk_value)
                     } else {
                         // Fallback to UUID if no PK or complex PK (not yet supported for keying)
                         format!("{}_{}", table_name, uuid::Uuid::new_v4()).into_bytes()

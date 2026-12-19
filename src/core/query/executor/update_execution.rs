@@ -91,6 +91,24 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
         let optimized_select_plan =
             self.optimizer.optimize_with_indexes(initial_select_plan, &self.index_manager)?;
 
+        // SELECT * preserves the source tuple shape. An indexed mutation source
+        // already carries its exact storage key; it is not a projected SQL row.
+        let mut row_source = &optimized_select_plan;
+        while let crate::core::optimizer::QueryPlanNode::Project { input, .. } = row_source {
+            row_source = input;
+        }
+        let index_predicate = match row_source {
+            crate::core::optimizer::QueryPlanNode::IndexScan {
+                table_name,
+                scan_condition: Some(predicate),
+                ..
+            } if table_name == &source_table_name => Some(predicate.clone()),
+            crate::core::optimizer::QueryPlanNode::IndexScan { .. } => {
+                return Err(OxidbError::Internal("Indexed UPDATE has no target predicate".into()));
+            }
+            _ => None,
+        };
+
         let mut select_execution_tree = self.build_execution_tree(
             optimized_select_plan,
             plan_snapshot_id.0, // Pass u64
@@ -115,6 +133,27 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
             Vec::new(),
             |mut acc, tuple_result| -> Result<Vec<Key>, OxidbError> {
                 let tuple = tuple_result?;
+
+                if let Some(predicate) = &index_predicate {
+                    let [DataType::RawBytes(key), DataType::Map(row)] = <[_; 2]>::try_from(tuple)
+                        .map_err(|_| {
+                        OxidbError::Internal("Indexed UPDATE yielded an invalid locator".into())
+                    })?
+                    else {
+                        return Err(OxidbError::Internal(
+                            "Indexed UPDATE did not yield a storage key and row".into(),
+                        ));
+                    };
+                    let primary = &schema.columns[pk_index];
+                    acc.push(super::utils::checked_indexed_update_key(
+                        &source_table_name,
+                        primary,
+                        predicate,
+                        key,
+                        &row,
+                    )?);
+                    return Ok(acc);
+                }
 
                 if tuple.is_empty() {
                     return Err(OxidbError::Internal(
