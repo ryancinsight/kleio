@@ -125,39 +125,33 @@ impl BufferPoolManager {
 
         let mut victim_frame = self.frames[victim_frame_idx].lock().unwrap();
 
-        // 3. If victim frame is dirty and occupied, write its content to disk
-        if victim_frame.is_dirty {
-            if let Some(old_page_id) = victim_frame.page_id {
-                {
-                    // Scope for data_guard
-                    let data_guard = victim_frame.data.read().unwrap(); // Read lock for page data
-                                                                        // It's important to unlock disk_manager after use.
-                    self.disk_manager.lock().unwrap().write_page(old_page_id, &*data_guard)?;
-                } // data_guard is dropped here
-                victim_frame.is_dirty = false;
-            } else {
-                // This case (dirty but no page_id) should ideally not happen with correct logic.
-                // If it does, it might indicate an issue. For now, we can ignore or log.
+        // Stage the incoming bytes before changing the victim or publishing its mapping.
+        // Reading directly into the old buffer would lose its contents on a partial read.
+        let mut incoming = [0u8; PAGE_SIZE];
+        let io_result = (|| {
+            self.disk_manager.lock().unwrap().read_page(page_id, &mut incoming)?;
+            if let (true, Some(old_page_id)) = (victim_frame.is_dirty, victim_frame.page_id) {
+                let data_guard = victim_frame.data.read().unwrap();
+                self.disk_manager.lock().unwrap().write_page(old_page_id, &*data_guard)?;
             }
+            Ok::<(), OxidbError>(())
+        })();
+        if let Err(error) = io_result {
+            if victim_frame.page_id.is_some() {
+                self.replacer_queue.push_front(victim_frame_idx);
+            } else {
+                self.free_list.push_front(victim_frame_idx);
+            }
+            return Err(error);
         }
 
-        // 4. If the victim frame was previously occupied, remove its old page_id from page_table
         if let Some(old_page_id) = victim_frame.page_id {
             self.page_table.remove(&old_page_id);
         }
-
-        // 5. Update victim frame metadata for the new page
+        *victim_frame.data.write().unwrap() = incoming;
         victim_frame.page_id = Some(page_id);
         victim_frame.pin_count = 1;
-        victim_frame.is_dirty = false; // New page is not dirty yet
-
-        // 6. Read page data from disk into the frame's data buffer
-        // Need a write lock on the frame's data to modify it.
-        {
-            // Scope for data_guard to release lock quickly
-            let mut data_guard = victim_frame.data.write().unwrap();
-            self.disk_manager.lock().unwrap().read_page(page_id, &mut *data_guard)?;
-        }
+        victim_frame.is_dirty = false;
 
         // 7. Add new page_id to page_table and return the data Arc
         self.page_table.insert(page_id, victim_frame_idx);
@@ -312,6 +306,30 @@ mod tests {
         let disk_manager = Arc::new(Mutex::new(DiskManager::open(db_path).unwrap()));
         let bpm = BufferPoolManager::new(pool_size, Arc::clone(&disk_manager));
         (bpm, disk_manager, temp_file)
+    }
+
+    #[test]
+    fn failed_fetch_preserves_free_frame_and_dirty_victim() {
+        let (mut pool, disk, _db) = setup_bpm(1);
+        assert!(pool.fetch_page(CommonPageId(99)).is_err());
+
+        let (page, data) = pool.new_page().expect("free frame survives failed read");
+        data.write().unwrap()[0] = 42;
+        pool.unpin_page(page, true).expect("dirty and eligible");
+        drop(data);
+
+        assert!(pool.fetch_page(CommonPageId(99)).is_err());
+        let mut disk_page = [0u8; PAGE_SIZE];
+        disk.lock().unwrap().read_page(page, &mut disk_page).unwrap();
+        assert_eq!(disk_page[0], 0, "a failed fetch need not write an unrelated page");
+
+        let existing = pool.fetch_page(page).expect("dirty victim stays mapped");
+        assert_eq!(existing.read().unwrap()[0], 42);
+        drop(existing);
+        pool.unpin_page(page, false).expect("victim remains replaceable");
+        pool.new_page().expect("replacement still works");
+        disk.lock().unwrap().read_page(page, &mut disk_page).unwrap();
+        assert_eq!(disk_page[0], 42, "successful eviction still flushes dirty data");
     }
 
     #[test]
