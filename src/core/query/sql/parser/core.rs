@@ -14,6 +14,10 @@ impl SqlParser {
         Self { tokens, current: 0, parameter_count: 0 }
     }
 
+    pub(crate) const fn parameter_count(&self) -> usize {
+        self.parameter_count as usize
+    }
+
     pub(super) const fn current_token_pos(&self) -> usize {
         self.current
     }

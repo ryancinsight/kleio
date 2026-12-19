@@ -5,9 +5,7 @@ use crate::core::common::OxidbError;
 use crate::core::config::Config;
 use crate::core::performance::{PerformanceAnalyzer, PerformanceContext};
 use crate::core::query::executor::QueryExecutor;
-use crate::core::query::parser::parse_query;
-use crate::core::query::sql::parser::SqlParser;
-use crate::core::query::sql::tokenizer::Tokenizer;
+use crate::core::query::parser::{parse_query, parse_query_with_params};
 
 use crate::core::storage::engine::SimpleFileKvStore;
 use crate::core::wal::log_manager::LogManager;
@@ -141,8 +139,13 @@ impl Connection {
     /// # }
     /// ```
     pub fn query(&mut self, sql: &str) -> Result<QueryResult, OxidbError> {
-        // Parse SQL to Command
-        let command = parse_query(sql)?;
+        self.query_command(parse_query(sql)?)
+    }
+
+    fn query_command(
+        &mut self,
+        command: crate::core::query::commands::Command,
+    ) -> Result<QueryResult, OxidbError> {
         let result = self.executor.execute_command(command)?;
 
         // Convert ExecutionResult to QueryResult
@@ -382,6 +385,9 @@ impl Connection {
     /// attacks. Parameters in the SQL string are represented as `?` placeholders and
     /// are passed separately to the execution engine, never mixed with the SQL string.
     ///
+    /// Bound equality predicates currently accept integers, text, and booleans. Unimplemented
+    /// query shapes and predicate types return errors rather than changing the query.
+    ///
     /// # Arguments
     /// * `sql` - The SQL query string with `?` placeholders
     /// * `params` - The parameter values to substitute
@@ -393,7 +399,7 @@ impl Connection {
     /// This method is designed to prevent SQL injection attacks by:
     /// - Never interpolating parameter values into the SQL string
     /// - Passing parameters separately to the execution engine
-    /// - Resolving parameters only during expression evaluation
+    /// - Binding values to typed expressions without reparsing them
     ///
     /// # Example
     /// ```rust
@@ -412,13 +418,10 @@ impl Connection {
     ///         &format!("SELECT * FROM {} WHERE id = ?", table_name),
     ///         &[Value::Integer(1)]
     ///     )?;
-    ///     if let Some(rows) = result.rows {
-    ///         assert_eq!(rows.rows.len(), 1);
-    ///         // Check the row data
-    ///         let row = &rows.rows[0];
-    ///         // The actual data structure may vary based on internal storage
-    ///         assert!(row.len() >= 2); // At least 2 columns
-    ///     }
+    ///     let QueryResult::Data(rows) = result else {
+    ///         return Err("expected query rows".into());
+    ///     };
+    ///     assert_eq!(rows.rows[0].values, vec![Value::Integer(1), Value::Text("Alice".into())]);
     ///     Ok(())
     /// }
     /// ```
@@ -433,45 +436,7 @@ impl Connection {
         sql: &str,
         params: &[Value],
     ) -> Result<QueryResult, OxidbError> {
-        // Parse SQL directly to AST for parameterized queries
-        let mut tokenizer = Tokenizer::new(sql);
-        let tokens = tokenizer
-            .tokenize()
-            .map_err(|e| OxidbError::SqlParsing(format!("SQL tokenizer error: {e}")))?;
-
-        let mut parser = SqlParser::new(tokens);
-        let statement =
-            parser.parse().map_err(|e| OxidbError::SqlParsing(format!("SQL parse error: {e}")))?;
-
-        // Create a parameterized command
-        let parameterized_command = crate::core::query::commands::Command::ParameterizedSql {
-            statement,
-            parameters: params.to_vec(),
-        };
-
-        // Execute the parameterized command
-        let result = self.executor.execute_command(parameterized_command)?;
-
-        // Convert ExecutionResult to QueryResult
-        use crate::core::query::executor::ExecutionResult;
-
-        let query_result = match result {
-            ExecutionResult::Query { columns, rows } => {
-                // Convert Vec<Vec<DataType>> rows to Value rows
-                let converted_rows = rows
-                    .into_iter()
-                    .map(|row_values| Row {
-                        values: row_values.into_iter().map(data_type_to_value).collect(),
-                    })
-                    .collect();
-
-                QueryResult::Data(DataSet::new(columns, converted_rows))
-            }
-            ExecutionResult::Updated { count } => QueryResult::RowsAffected(count as u64),
-            _ => QueryResult::Success,
-        };
-
-        Ok(query_result)
+        self.query_command(parse_query_with_params(sql, params)?)
     }
 
     /// Execute a query and return only the first row, if any.
@@ -599,18 +564,167 @@ mod tests {
         let insert_sql = format!("INSERT INTO {} (id, name, age) VALUES (?, ?, ?)", table_name);
         let result = conn.execute_with_params(
             &insert_sql,
-            &[Value::Integer(1), Value::Text("Bob".to_string()), Value::Integer(25)],
+            &[
+                Value::Integer(9_007_199_254_740_993),
+                Value::Text("O’Neil ?".into()),
+                Value::Integer(25),
+            ],
         )?;
         assert_eq!(result.row_count(), 1);
 
         // Test parameterized select
-        let select_sql = format!("SELECT * FROM {table_name} WHERE id = ?");
-        let result = conn.execute_with_params(&select_sql, &[Value::Integer(1)])?;
+        let select_sql = format!("SELECT name, id FROM {table_name} WHERE id = ?");
+        let result =
+            conn.execute_with_params(&select_sql, &[Value::Integer(9_007_199_254_740_993)])?;
         match result {
-            QueryResult::Data(ds) => assert_eq!(ds.rows.len(), 1),
+            QueryResult::Data(ds) => {
+                assert_eq!(ds.columns, ["name", "id"]);
+                assert_eq!(ds.rows.len(), 1);
+                assert_eq!(
+                    ds.rows[0].values,
+                    [Value::Text("O’Neil ?".into()), Value::Integer(9_007_199_254_740_993)]
+                );
+            }
             other => return Err(OxidbError::Execution(format!("Unexpected result: {:?}", other))),
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_parameterized_unsupported_select_fails_closed() -> Result<(), OxidbError> {
+        let mut conn = Connection::open_in_memory()?;
+        conn.execute("CREATE TABLE bound_limits (id INTEGER)")?;
+        conn.execute("INSERT INTO bound_limits VALUES (NULL)")?;
+        let result = conn.execute_with_params(
+            "SELECT id FROM bound_limits WHERE id = ? LIMIT 0",
+            &[Value::Integer(1)],
+        );
+        assert!(matches!(result, Err(OxidbError::NotImplemented { .. })));
+        let result = conn
+            .execute_with_params("SELECT id FROM bound_limits WHERE id = ?", &[Value::Float(1.0)]);
+        assert!(matches!(result, Err(OxidbError::NotImplemented { .. })));
+        let result = conn
+            .execute_with_params("SELECT id FROM bound_limits WHERE id != ?", &[Value::Integer(1)]);
+        assert!(matches!(result, Err(OxidbError::NotImplemented { .. })));
+        assert_eq!(
+            conn.execute_with_params(
+                "SELECT id FROM bound_limits WHERE id = ?",
+                &[Value::Integer(1)],
+            )?
+            .row_count(),
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_parameterized_legacy_executor_uses_typed_values() -> Result<(), OxidbError> {
+        use crate::core::query::executor::ExecutionResult;
+        use crate::core::types::DataType;
+
+        let mut conn = Connection::open_in_memory()?;
+        conn.execute("CREATE TABLE bound_legacy (id INTEGER, name TEXT)")?;
+        let exact = 9_007_199_254_740_993;
+        assert_eq!(
+            conn.executor.execute_parameterized_statement(
+                "INSERT INTO bound_legacy VALUES (?, ?)",
+                &[DataType::Integer(exact), DataType::Null],
+            )?,
+            ExecutionResult::Updated { count: 1 }
+        );
+        assert_eq!(
+            conn.executor.execute_parameterized_statement(
+                "SELECT id, name FROM bound_legacy WHERE id = ?",
+                &[DataType::Integer(exact)],
+            )?,
+            ExecutionResult::Query {
+                columns: vec!["id".into(), "name".into()],
+                rows: vec![vec![DataType::Integer(exact), DataType::Null]],
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_parameterized_negation_rejected_without_writes() -> Result<(), OxidbError> {
+        let mut conn = Connection::open_in_memory()?;
+        conn.execute("CREATE TABLE bound_not (id INTEGER PRIMARY KEY, note TEXT)")?;
+        conn.execute("INSERT INTO bound_not VALUES (1, NULL)")?;
+        for (sql, value) in [
+            ("SELECT id FROM bound_not WHERE NOT (note = ?)", Value::Text("old".into())),
+            ("UPDATE bound_not SET note = ? WHERE NOT (note = 'old')", Value::Text("new".into())),
+            ("DELETE FROM bound_not WHERE id = ? OR NOT (note = 'old')", Value::Integer(2)),
+        ] {
+            let result = conn.execute_with_params(sql, &[value]);
+            assert!(
+                matches!(result, Err(OxidbError::NotImplemented { ref feature }) if feature == "Complex condition trees (AND, OR, NOT) in optimizer"),
+                "{result:?}"
+            );
+        }
+        let row = conn.query_first("SELECT * FROM bound_not")?;
+        assert_eq!(row.map(|row| row.values), Some(vec![Value::Integer(1), Value::Null]));
+        Ok(())
+    }
+
+    #[test]
+    fn test_parameterized_mixed_wildcard_rejected() -> Result<(), OxidbError> {
+        let mut conn = Connection::open_in_memory()?;
+        conn.execute("CREATE TABLE bound_star (id INTEGER, name TEXT)")?;
+        conn.execute("INSERT INTO bound_star VALUES (1, 'one')")?;
+        let mixed = conn
+            .execute_with_params("SELECT id, * FROM bound_star WHERE id = ?", &[Value::Integer(1)]);
+        assert!(matches!(mixed, Err(OxidbError::NotImplemented { .. })), "{mixed:?}");
+        assert!(conn
+            .execute_with_params("SELECT *, * FROM bound_star WHERE id = ?", &[Value::Integer(1)],)
+            .is_err());
+        assert_eq!(
+            conn.execute_with_params(
+                "SELECT * FROM bound_star WHERE id = ?",
+                &[Value::Integer(1)],
+            )?
+            .row_count(),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_parameterized_ast_transaction_uses_one_boundary() -> Result<(), OxidbError> {
+        use crate::core::query::commands::Command;
+        use crate::core::query::executor::ExecutionResult;
+        use crate::core::query::sql::ast::Statement;
+
+        let mut conn = Connection::open_in_memory()?;
+        for statement in [Statement::TransactionCommit, Statement::TransactionRollback] {
+            assert_eq!(
+                conn.executor.execute_command(Command::ParameterizedSql {
+                    statement: Statement::TransactionBegin,
+                    parameters: Vec::new(),
+                })?,
+                ExecutionResult::Success,
+            );
+            let current = conn.executor.transaction_manager.current_active_transaction_id();
+            assert!(matches!(current, Some(id) if id.0 != 0));
+
+            assert!(conn
+                .executor
+                .execute_command(Command::ParameterizedSql {
+                    statement: Statement::TransactionBegin,
+                    parameters: vec![Value::Integer(1)],
+                })
+                .is_err());
+            assert_eq!(conn.executor.transaction_manager.current_active_transaction_id(), current);
+
+            assert_eq!(
+                conn.executor.execute_command(Command::ParameterizedSql {
+                    statement,
+                    parameters: Vec::new(),
+                })?,
+                ExecutionResult::Success,
+            );
+            assert!(conn.executor.transaction_manager.current_active_transaction_id().is_none());
+        }
         Ok(())
     }
 
@@ -718,14 +832,19 @@ mod tests {
             &format!("INSERT INTO {} (id) VALUES (?)", table_name),
             &[Value::Integer(1), Value::Integer(2)],
         );
-        assert!(result.is_err());
+        assert!(
+            matches!(result, Err(OxidbError::InvalidInput { message }) if message == "Expected 1 SQL parameters, received 2")
+        );
 
         // Test too few parameters
         let result = conn.execute_with_params(
             &format!("INSERT INTO {} (id) VALUES (?, ?)", table_name),
             &[Value::Integer(1)],
         );
-        assert!(result.is_err());
+        assert!(
+            matches!(result, Err(OxidbError::InvalidInput { message }) if message == "Expected 2 SQL parameters, received 1")
+        );
+        assert!(conn.query_all(&format!("SELECT * FROM {table_name}"))?.is_empty());
 
         Ok(())
     }

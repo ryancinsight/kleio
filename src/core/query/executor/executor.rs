@@ -249,16 +249,14 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         self.handle_delete(table_name, condition)
     }
 
-    /// Execute parameterized SQL statement
+    /// Parse and bind a SQL statement, then execute the resulting typed command.
     pub fn execute_parameterized_statement(
         &mut self,
-        _statement: &str,
-        _parameters: &[crate::core::types::DataType],
+        statement: &str,
+        parameters: &[crate::core::types::DataType],
     ) -> Result<crate::core::query::executor::types::ExecutionResult, OxidbError> {
-        // Implementation placeholder for parameterized queries
-        // Would involve parsing statement, binding parameters, and executing
-        use crate::core::query::executor::types::ExecutionResult;
-        Ok(ExecutionResult::Updated { count: 0 })
+        let command = crate::core::query::parser::parse_query_with_params(statement, parameters)?;
+        self.execute_command(command)
     }
 
     /// Check uniqueness constraint for column values

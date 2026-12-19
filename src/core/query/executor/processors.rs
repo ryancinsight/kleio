@@ -253,19 +253,11 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> CommandProcesso
                 executor.handle_drop_table(table_name.clone(), *if_exists)
             }
             Self::ParameterizedSql { statement, parameters } => {
-                // Handle parameterized SQL execution
-                // Convert Statement to string representation and parameters to DataType slice
-                let statement_str = format!("{:?}", statement); // Placeholder - should be proper SQL string
-                let param_datatypes: Vec<DataType> = parameters
-                    .iter()
-                    .map(|param| {
-                        // Convert ParamValue to DataType - this is a simplification
-                        // In a real implementation, there would be proper conversion logic
-                        DataType::String(format!("{:?}", param))
-                    })
-                    .collect();
-
-                executor.execute_parameterized_statement(&statement_str, &param_datatypes)
+                crate::core::query::sql::translator::translate_bound_ast(
+                    statement.clone(),
+                    parameters,
+                )?
+                .process(executor)
             }
         }
     }

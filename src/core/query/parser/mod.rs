@@ -4,9 +4,12 @@
 
 use crate::core::common::OxidbError;
 use crate::core::query::commands::Command;
+use crate::core::query::sql::ast::Statement;
 use crate::core::query::sql::parser::SqlParser;
 use crate::core::query::sql::tokenizer::Tokenizer;
-use crate::core::query::sql::translator::translate_ast_to_command;
+use crate::core::query::sql::translator::{
+    translate_ast_to_command, translate_bound_ast, BindValue,
+};
 
 /// Parse a query string into a Command.
 ///
@@ -27,6 +30,24 @@ use crate::core::query::sql::translator::translate_ast_to_command;
 /// - SQL tokenization fails
 /// - SQL parsing fails due to invalid syntax
 pub fn parse_query(query_str: &str) -> Result<Command, OxidbError> {
+    let (statement, _) = parse_statement(query_str)?;
+    translate_ast_to_command(statement)
+}
+
+pub(crate) fn parse_query_with_params(
+    query_str: &str,
+    params: &[impl BindValue],
+) -> Result<Command, OxidbError> {
+    let (statement, expected) = parse_statement(query_str)?;
+    if expected != params.len() {
+        return Err(OxidbError::InvalidInput {
+            message: format!("Expected {expected} SQL parameters, received {}", params.len()),
+        });
+    }
+    translate_bound_ast(statement, params)
+}
+
+fn parse_statement(query_str: &str) -> Result<(Statement, usize), OxidbError> {
     // Tokenize the query
     let mut tokenizer = Tokenizer::new(query_str);
     let tokens = tokenizer
@@ -38,8 +59,7 @@ pub fn parse_query(query_str: &str) -> Result<Command, OxidbError> {
     let statement =
         parser.parse().map_err(|e| OxidbError::SqlParsing(format!("SQL parse error: {e}")))?;
 
-    // Translate AST to Command
-    translate_ast_to_command(statement)
+    Ok((statement, parser.parameter_count()))
 }
 
 #[cfg(test)]

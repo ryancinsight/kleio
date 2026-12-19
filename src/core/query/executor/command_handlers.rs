@@ -4,10 +4,18 @@ use crate::core::common::types::TransactionId;
 use crate::core::common::OxidbError;
 use crate::core::query::commands::Command;
 use crate::core::query::executor::processors::CommandProcessor;
+use crate::core::query::sql::translator::translate_bound_ast;
 use crate::core::storage::engine::traits::KeyValueStore; // Required for TransactionId(0)
 
 impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S> {
     pub fn execute_command(&mut self, command: Command) -> Result<ExecutionResult, OxidbError> {
+        // Classify the bound command before starting an implicit transaction.
+        let command = match command {
+            Command::ParameterizedSql { statement, parameters } => {
+                translate_bound_ast(statement, &parameters)?
+            }
+            command => command,
+        };
         let mut requires_auto_commit = false;
         let is_transaction_management_command = matches!(
             command,
