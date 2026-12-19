@@ -29,9 +29,9 @@ pub struct LockRequest {
 /// Manages locks for transactions.
 #[derive(Debug)]
 pub struct LockManager {
-    /// Stores the lock queue for each resource.
+    /// Stores granted locks for each resource, not waiting requests.
     /// Key: `LockTableKey` (e.g., table name, row ID)
-    /// Value: Vec<LockRequest> (queue of lock requests for that resource)
+    /// Value: Vec<LockRequest> (live grants for that resource)
     lock_table: HashMap<LockTableKey, Vec<LockRequest>>,
     /// Stores the set of locks held by each transaction.
     /// Key: Transaction ID (u64)
@@ -58,66 +58,39 @@ impl LockManager {
         key: &LockTableKey,
         requested_mode: LockType,
     ) -> Result<(), OxidbError> {
-        // Changed
-        let key_specific_locks = self.lock_table.entry(key.clone()).or_default();
-
-        if let Some(blocker) = Self::conflict_in(key_specific_locks, transaction_id, requested_mode)
-        {
-            let message = match blocker.mode {
-                LockType::Exclusive => format!(
-                    "Lock conflict on key {key:?}: transaction {transaction_id} conflicts with exclusive lock by transaction {}",
-                    blocker.transaction_id
-                ),
-                LockType::Shared => format!(
-                    "Lock conflict on key {key:?}: transaction {transaction_id} requesting exclusive conflicts with shared lock by transaction {}",
-                    blocker.transaction_id
-                ),
-            };
-            return Err(OxidbError::LockConflict { message });
-        }
-
-        // If we reach here, no conflicting locks from *other* transactions.
-        // Now, manage locks for the *current* transaction.
-
-        let mut tx_already_had_exclusive = false;
-        let mut tx_had_shared_only = false; // Not strictly needed by the provided logic, but kept for clarity if logic evolves
-
-        // Check existing locks for *this* transaction and remove them.
-        // We will re-add the appropriate lock (potentially upgraded).
-        key_specific_locks.retain(|lock| {
-            if lock.transaction_id == transaction_id {
-                match lock.mode {
-                    LockType::Exclusive => tx_already_had_exclusive = true,
-                    LockType::Shared => tx_had_shared_only = true,
-                }
-                false // Remove current transaction's existing lock(s) on this key
-            } else {
-                true // Keep locks from other transactions
+        if let Some(locks) = self.lock_table.get_mut(key.as_slice()) {
+            if let Some(blocker) = Self::conflict_in(locks, transaction_id, requested_mode) {
+                let message = match blocker.mode {
+                    LockType::Exclusive => format!(
+                        "Lock conflict on key {key:?}: transaction {transaction_id} conflicts with exclusive lock by transaction {}",
+                        blocker.transaction_id
+                    ),
+                    LockType::Shared => format!(
+                        "Lock conflict on key {key:?}: transaction {transaction_id} requesting exclusive conflicts with shared lock by transaction {}",
+                        blocker.transaction_id
+                    ),
+                };
+                return Err(OxidbError::LockConflict { message });
             }
-        });
 
-        let final_mode_to_add: LockType;
-
-        if tx_already_had_exclusive {
-            // If TX already held Exclusive, it can continue to hold Exclusive.
-            // Or if it's requesting Shared, it still holds Exclusive (strongest lock prevails).
-            final_mode_to_add = LockType::Exclusive;
-        } else if requested_mode == LockType::Exclusive {
-            // Requesting Exclusive. It might have held Shared or nothing.
-            // Since no *other* TX conflicts, it can acquire Exclusive.
-            final_mode_to_add = LockType::Exclusive;
+            if let Some(index) = locks.iter().position(|lock| lock.transaction_id == transaction_id)
+            {
+                // Retain the existing holder order semantics and never downgrade a grant.
+                let mut grant = locks.remove(index);
+                if requested_mode == LockType::Exclusive {
+                    grant.mode = requested_mode;
+                }
+                locks.push(grant);
+                return Ok(());
+            }
+            locks.push(LockRequest { transaction_id, mode: requested_mode });
         } else {
-            // Requested Shared
-            // Requesting Shared. It might have held Shared or nothing.
-            // No conflict from others. Can acquire Shared.
-            final_mode_to_add = LockType::Shared;
+            self.lock_table
+                .entry(key.clone())
+                .or_default()
+                .push(LockRequest { transaction_id, mode: requested_mode });
         }
-
-        key_specific_locks.push(LockRequest { transaction_id, mode: final_mode_to_add }); // LockType is Copy
-
-        // Update transaction_locks map to reflect that this transaction holds a lock on this key.
         self.transaction_locks.entry(transaction_id).or_default().insert(key.clone());
-
         Ok(())
     }
 
