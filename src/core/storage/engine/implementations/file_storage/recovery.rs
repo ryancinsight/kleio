@@ -61,12 +61,9 @@ pub(super) fn replay_wal_into_cache(
     }
 
     // Second Pass: Apply committed operations
-    println!("[replay_wal] Committed transactions for replay: {committed_transactions:?}");
-    println!("[replay_wal] Rolled back transactions for replay: {rolled_back_transactions:?}");
 
     let mut tx_ids: Vec<u64> = transaction_operations.keys().copied().collect();
     tx_ids.sort_unstable();
-    println!("[replay_wal] Processing tx_ids in order: {tx_ids:?}");
 
     for tx_id in tx_ids {
         // If tx_id is 0 (auto-commit/non-transactional in store WAL) or explicitly committed,
@@ -74,10 +71,8 @@ pub(super) fn replay_wal_into_cache(
         if (tx_id == 0 || committed_transactions.contains(&tx_id))
             && !rolled_back_transactions.contains(&tx_id)
         {
-            println!("[replay_wal] Applying operations for tx_id: {tx_id} (implicit or committed)");
             if let Some(operations) = transaction_operations.get(&tx_id) {
                 for entry in operations {
-                    println!("[replay_wal] Applying entry: {entry:?}");
                     match entry {
                         WalEntry::Put { lsn: _, key, value, transaction_id } => {
                             let versions = cache.entry(key.clone()).or_default();
@@ -97,11 +92,6 @@ pub(super) fn replay_wal_into_cache(
                                 expired_tx_id: None,
                             };
                             versions.push(new_version);
-                            if key == b"key_a_wal_restart".as_slice() {
-                                println!(
-                                    "[replay_wal] Cache for key_a after Put({tx_id}): {versions:?}"
-                                );
-                            }
                         }
                         WalEntry::Delete { lsn: _, key, transaction_id } => {
                             if let Some(versions) = cache.get_mut(key) {
@@ -117,22 +107,11 @@ pub(super) fn replay_wal_into_cache(
                                     }
                                 }
                             }
-                            if key == b"key_a_wal_restart".as_slice() {
-                                println!(
-                                    "[replay_wal] Cache for key_a after Delete({}): {:?}",
-                                    tx_id,
-                                    cache.get(key)
-                                );
-                            }
                         }
                         _ => {} // TransactionCommit/Rollback entries handled by sets
                     }
                 }
             }
-        } else {
-            println!(
-                "[replay_wal] Skipping operations for tx_id: {tx_id} (not committed or was rolled back)"
-            );
         }
     }
     Ok(())

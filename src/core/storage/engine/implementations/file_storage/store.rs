@@ -86,26 +86,6 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
         transaction: &Transaction,
         lsn: Lsn, // Added lsn parameter
     ) -> Result<(), OxidbError> {
-        eprintln!(
-            "[SimpleFileKvStore::put] Method entered for key: {:?}",
-            String::from_utf8_lossy(&key)
-        ); // ADDED THIS LINE
-        if key == b"tx_delete_rollback_key".as_slice()
-            || key == b"idx_del_key_tx_rollback".as_slice()
-        {
-            println!(
-                "[store.put] Called for key: {:?}, value_bytes_len: {}, tx_id: {}",
-                String::from_utf8_lossy(&key),
-                value.len(),
-                transaction.id.0
-            );
-            println!(
-                "[store.put] Cache BEFORE for key {:?}: {:?}",
-                String::from_utf8_lossy(&key),
-                self.cache.get(&key)
-            );
-        }
-
         let wal_entry = crate::core::storage::engine::wal::WalEntry::Put {
             lsn,
             transaction_id: transaction.id.0, // Ensure .0 is used for u64 WalEntry field
@@ -141,15 +121,6 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
         // Removed the TransactionCommit logging for auto-commit from here.
         // That should be handled by QueryExecutor/TransactionManager.
 
-        if key == b"tx_delete_rollback_key".as_slice()
-            || key == b"idx_del_key_tx_rollback".as_slice()
-        {
-            println!(
-                "[store.put] Cache AFTER for key {:?}: {:?}",
-                String::from_utf8_lossy(&key),
-                self.cache.get(&key)
-            );
-        }
         Ok(())
     }
 
@@ -172,8 +143,6 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
         lsn: Lsn,
         committed_ids: &HashSet<u64>, // Added committed_ids
     ) -> Result<bool, OxidbError> {
-        eprintln!("[SFKvStore::delete] Attempting to delete key: '{}', by transaction_id: {}, with committed_ids: {:?}", String::from_utf8_lossy(key), transaction.id.0, committed_ids);
-
         let wal_entry = crate::core::storage::engine::wal::WalEntry::Delete {
             lsn,
             transaction_id: transaction.id.0,
@@ -183,12 +152,6 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
 
         let mut deleted_a_version = false;
         if let Some(versions) = self.cache.get_mut(key) {
-            eprintln!(
-                "[SFKvStore::delete] Key: '{}', tx_id: {}. Cache versions BEFORE delete op: {:?}",
-                String::from_utf8_lossy(key),
-                transaction.id.0,
-                versions
-            );
             for version in versions.iter_mut().rev() {
                 let creator_is_committed_or_own_tx = (version.created_tx_id == transaction.id.0)
                     || committed_ids.contains(&version.created_tx_id)
@@ -197,29 +160,15 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
                 if creator_is_committed_or_own_tx && version.expired_tx_id.is_none() {
                     // This version is visible to the current transaction and not yet expired.
                     // Or it's an uncommitted write by the current transaction.
-                    eprintln!("[SFKvStore::delete] Key: '{}', tx_id: {}. Found version to mark expired: {{ value_len: {}, created_tx: {}, current_expired_tx: None }}. Marking expired with tx_id: {}",
-                        String::from_utf8_lossy(key), transaction.id.0, version.value.len(), version.created_tx_id, transaction.id.0);
                     version.expired_tx_id = Some(transaction.id.0);
                     deleted_a_version = true;
                     break;
                 }
             }
-            if deleted_a_version {
-                eprintln!("[SFKvStore::delete] Key: '{}', tx_id: {}. Cache versions AFTER delete op: {:?}", String::from_utf8_lossy(key), transaction.id.0, versions);
-            } else {
-                eprintln!("[SFKvStore::delete] Key: '{}', tx_id: {}. No effectively live version found to mark expired by this transaction.", String::from_utf8_lossy(key), transaction.id.0);
-            }
-        } else {
-            eprintln!(
-                "[SFKvStore::delete] Key: '{}', tx_id: {}. Key not found in cache.",
-                String::from_utf8_lossy(key),
-                transaction.id.0
-            );
         }
 
         // Removed the TransactionCommit logging for auto-commit from here.
 
-        eprintln!("[SFKvStore::delete] Key: '{}', tx_id: {}. Delete operation outcome (deleted_a_version): {}", String::from_utf8_lossy(key), transaction.id.0, deleted_a_version);
         Ok(deleted_a_version)
     }
 
