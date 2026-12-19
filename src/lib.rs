@@ -61,7 +61,6 @@
     clippy::explicit_deref_methods,
     clippy::explicit_iter_loop,
     clippy::explicit_into_iter_loop,
-    clippy::from_iter_instead_of_collect,
     clippy::if_not_else,
     clippy::equatable_if_let,
     clippy::or_fun_call,

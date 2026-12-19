@@ -630,14 +630,10 @@ mod tests {
         let optimized_plan =
             optimizer.optimize_with_indexes(plan, &index_manager).expect("Optimization failed");
 
-        match optimized_plan {
-            QueryPlanNode::IndexScan { index_name, table_name, .. } => {
-                assert_eq!(index_name, "idx_users_id");
-                assert_eq!(table_name, "users");
-            }
-            _ => {
-                panic!("Expected IndexScan, got {:?}", optimized_plan);
-            }
-        }
+        assert!(
+            matches!(&optimized_plan, QueryPlanNode::IndexScan { index_name, table_name, .. }
+                if index_name == "idx_users_id" && table_name == "users"),
+            "Unexpected optimized plan: {optimized_plan:?}"
+        );
     }
 }

@@ -72,11 +72,12 @@ mod tests {
             limit: None,
         };
         let res = exec.execute_command(select)?;
-        match res {
-            ExecutionResult::Query { rows, .. } => assert_eq!(rows.len(), 2),
-            ExecutionResult::RankedResults(results) => assert_eq!(results.len(), 2),
-            _ => panic!("Expected Query or RankedResults, got {:?}", res),
-        }
+        let row_count = match &res {
+            ExecutionResult::Query { rows, .. } => Some(rows.len()),
+            ExecutionResult::RankedResults(results) => Some(results.len()),
+            _ => None,
+        };
+        assert_eq!(row_count, Some(2), "Unexpected query result: {res:?}");
 
         // 3. Drop Table
         let drop = Command::DropTable { table_name: "users".to_string(), if_exists: false };
@@ -127,10 +128,9 @@ mod tests {
         // Drop non-existent table without IF EXISTS
         let drop = Command::DropTable { table_name: "non_existent".to_string(), if_exists: false };
         let result = exec.execute_command(drop);
-        assert!(result.is_err());
-        match result {
-            Err(OxidbError::TableNotFound(name)) => assert_eq!(name, "non_existent"),
-            _ => panic!("Expected TableNotFound error"),
-        }
+        assert!(
+            matches!(&result, Err(OxidbError::TableNotFound(name)) if name == "non_existent"),
+            "Expected TableNotFound for non_existent, got {result:?}"
+        );
     }
 }
