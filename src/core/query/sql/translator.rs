@@ -624,7 +624,10 @@ mod tests {
                 if let Some(commands::SqlConditionTree::Comparison(simple_cond)) = condition {
                     assert_eq!(simple_cond.column, "id");
                     assert_eq!(simple_cond.operator, "=");
-                    assert_eq!(simple_cond.value, commands::ConditionValue::Literal(DataType::Integer(101)));
+                    assert_eq!(
+                        simple_cond.value,
+                        commands::ConditionValue::Literal(DataType::Integer(101))
+                    );
                 } else {
                     assert!(false, "Expected Comparison condition tree variant");
                 }
@@ -666,7 +669,10 @@ mod tests {
                 assert!(condition.is_some());
                 if let Some(commands::SqlConditionTree::Comparison(simple_cond)) = condition {
                     assert_eq!(simple_cond.column, "product_id");
-                    assert_eq!(simple_cond.value, commands::ConditionValue::Literal(DataType::String("XYZ123".to_string())));
+                    assert_eq!(
+                        simple_cond.value,
+                        commands::ConditionValue::Literal(DataType::String("XYZ123".to_string()))
+                    );
                 } else {
                     assert!(false, "Expected Comparison condition tree variant for Update");
                 }

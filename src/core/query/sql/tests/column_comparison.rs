@@ -1,21 +1,20 @@
 #[cfg(test)]
 mod tests {
+    use crate::core::query::commands::{
+        Command, ConditionValue, SelectColumnSpec, SqlConditionTree,
+    };
     use crate::core::query::sql::ast::{
-        AstExpressionValue, Condition, ConditionTree, SelectStatement, Statement,
-        TableReference, SelectColumn,
+        AstExpressionValue, Condition, ConditionTree, SelectColumn, SelectStatement, Statement,
+        TableReference,
     };
     use crate::core::query::sql::translator::translate_ast_to_command;
-    use crate::core::query::commands::{Command, SqlConditionTree, ConditionValue, SelectColumnSpec};
 
     #[test]
     fn test_translate_column_comparison_command() {
         // SELECT * FROM users WHERE salary > avg_salary
         let ast_stmt = Statement::Select(SelectStatement {
             columns: vec![SelectColumn::Asterisk],
-            from_clause: TableReference {
-                name: "users".to_string(),
-                alias: None,
-            },
+            from_clause: TableReference { name: "users".to_string(), alias: None },
             joins: Vec::new(),
             condition: Some(ConditionTree::Comparison(Condition {
                 column: "salary".to_string(),
@@ -42,7 +41,7 @@ mod tests {
                     match simple_cond.value {
                         ConditionValue::Column(col_name) => {
                             assert_eq!(col_name, "avg_salary");
-                        },
+                        }
                         _ => panic!("Expected ConditionValue::Column"),
                     }
                 } else {

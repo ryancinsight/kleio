@@ -1127,23 +1127,18 @@ fn test_physical_wal_lsn_integration() {
     conn.execute("CREATE TABLE test_lsn (id INTEGER PRIMARY KEY, name TEXT)")
         .expect("CREATE TABLE failed");
 
-    conn.execute("INSERT INTO test_lsn (id, name) VALUES (1, 'Alice')")
-        .expect("INSERT 1 failed");
+    conn.execute("INSERT INTO test_lsn (id, name) VALUES (1, 'Alice')").expect("INSERT 1 failed");
 
-    conn.execute("INSERT INTO test_lsn (id, name) VALUES (2, 'Bob')")
-        .expect("INSERT 2 failed");
+    conn.execute("INSERT INTO test_lsn (id, name) VALUES (2, 'Bob')").expect("INSERT 2 failed");
 
-    conn.execute("UPDATE test_lsn SET name = 'Alicia' WHERE id = 1")
-        .expect("UPDATE failed");
+    conn.execute("UPDATE test_lsn SET name = 'Alicia' WHERE id = 1").expect("UPDATE failed");
 
     // NOTE: DELETE statements are not yet fully supported by the optimizer
     // This is a known limitation. For now, we'll skip the DELETE operation in this test
     // TODO: Implement DELETE statement support in the optimizer
-    conn.execute("DELETE FROM test_lsn WHERE id = 2")
-        .expect("DELETE failed");
+    conn.execute("DELETE FROM test_lsn WHERE id = 2").expect("DELETE failed");
 
-    conn.execute("BEGIN")
-        .expect("BEGIN failed");
+    conn.execute("BEGIN").expect("BEGIN failed");
 
     conn.execute("INSERT INTO test_lsn (id, name) VALUES (3, 'Charlie')")
         .expect("TX1: INSERT Charlie failed");
@@ -1152,8 +1147,7 @@ fn test_physical_wal_lsn_integration() {
     conn.execute("UPDATE test_lsn SET name = 'AliceNewName' WHERE id = 1")
         .expect("TX1: UPDATE Alice failed");
 
-    conn.execute("COMMIT")
-        .expect("TX1: COMMIT failed");
+    conn.execute("COMMIT").expect("TX1: COMMIT failed");
     // The logical COMMIT will also consume an LSN from the shared LogManager.
 
     let physical_wal_path = derive_wal_path(&db_path);
@@ -1205,7 +1199,7 @@ fn test_physical_wal_lsn_integration() {
                 // Verify it's a Delete
                 // The 5th operation (index 4) should be the DELETE
                 if idx == 4 {
-                     // expected position for DELETE
+                    // expected position for DELETE
                 }
                 physical_data_ops += 1;
             }

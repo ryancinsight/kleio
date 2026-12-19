@@ -1,11 +1,10 @@
 use super::{ExecutionResult, QueryExecutor};
-use crate::core::common::OxidbError;
-use crate::core::transaction::Transaction;
 use crate::core::common::types::TransactionId;
+use crate::core::common::OxidbError;
 use crate::core::storage::engine::traits::KeyValueStore;
+use crate::core::transaction::Transaction;
 
 impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
-
     /* Legacy method - commented out to enforce SQL-only API
     pub(crate) fn handle_find_by_index(...) -> ...
     */
@@ -146,7 +145,9 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         // 2. Drop associated indexes
         {
             let mut index_manager = self.index_manager.write().map_err(|e| {
-                OxidbError::LockTimeout(format!("Failed to acquire write lock on index manager for drop table: {e}"))
+                OxidbError::LockTimeout(format!(
+                    "Failed to acquire write lock on index manager for drop table: {e}"
+                ))
             })?;
 
             // Iterate over columns to find indexes created for PKs or Unique constraints
@@ -155,10 +156,10 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
                     let index_name = format!("idx_{}_{}", table_name, col_def.name);
 
                     if let Err(e) = index_manager.drop_index(&index_name) {
-                         // Log warning but continue? Or fail?
-                         // If index file deletion fails, it might be an issue.
-                         // But if index is just not found in map, it's fine.
-                         eprintln!("Warning: Failed to drop index '{index_name}': {e}");
+                        // Log warning but continue? Or fail?
+                        // If index file deletion fails, it might be an issue.
+                        // But if index is just not found in map, it's fine.
+                        eprintln!("Warning: Failed to drop index '{index_name}': {e}");
                     }
                 }
             }
@@ -169,12 +170,15 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
 
         {
             let mut store = self.store.write().map_err(|e| {
-                OxidbError::LockTimeout(format!("Failed to acquire write lock on store for drop table: {e}"))
+                OxidbError::LockTimeout(format!(
+                    "Failed to acquire write lock on store for drop table: {e}"
+                ))
             })?;
 
             // Scan all keys and identify those matching the table prefix
             // Note: This is inefficient for large stores but required given current KeyValueStore trait limitations
-            let keys_to_delete: Vec<Vec<u8>> = store.scan()?
+            let keys_to_delete: Vec<Vec<u8>> = store
+                .scan()?
                 .into_iter()
                 .filter(|(k, _)| k.starts_with(&prefix))
                 .map(|(k, _)| k)
@@ -183,10 +187,15 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
             // Use a system transaction (ID 0) for these deletions
             let tx = Transaction::new(TransactionId(0));
             let lsn = self.log_manager.next_lsn();
-            let committed_ids = self.transaction_manager.get_committed_tx_ids_snapshot().into_iter().map(|id| id.0).collect();
+            let committed_ids = self
+                .transaction_manager
+                .get_committed_tx_ids_snapshot()
+                .into_iter()
+                .map(|id| id.0)
+                .collect();
 
             for key in keys_to_delete {
-                 store.delete(&key, &tx, lsn, &committed_ids)?;
+                store.delete(&key, &tx, lsn, &committed_ids)?;
             }
 
             // Delete the schema key
@@ -196,7 +205,9 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
 
         // 4. Clean up auto-increment state
         // Need to find and remove keys in `auto_increment_state` that start with "{table_name}."
-        let keys_to_remove: Vec<String> = self.auto_increment_state.keys()
+        let keys_to_remove: Vec<String> = self
+            .auto_increment_state
+            .keys()
             .filter(|k| k.starts_with(&format!("{}.", table_name)))
             .cloned()
             .collect();

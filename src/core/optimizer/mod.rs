@@ -111,7 +111,8 @@ impl Optimizer {
                                     }
                                     SelectColumn::QualifiedAsterisk(_) => {
                                         return Err(OxidbError::SqlParsing(
-                                            "Cannot use table.* with aggregate functions".to_string(),
+                                            "Cannot use table.* with aggregate functions"
+                                                .to_string(),
                                         ));
                                     }
                                 }
@@ -271,13 +272,11 @@ impl Optimizer {
                             right: Box::new(Expression::Literal(data_type)),
                         })
                     }
-                    AstExpressionValue::ColumnIdentifier(col_name) => {
-                        Ok(Expression::CompareOp {
-                            left: Box::new(Expression::Column(cond.column.clone())),
-                            op: cond.operator.clone(),
-                            right: Box::new(Expression::Column(col_name.clone())),
-                        })
-                    }
+                    AstExpressionValue::ColumnIdentifier(col_name) => Ok(Expression::CompareOp {
+                        left: Box::new(Expression::Column(cond.column.clone())),
+                        op: cond.operator.clone(),
+                        right: Box::new(Expression::Column(col_name.clone())),
+                    }),
                     AstExpressionValue::Parameter(_param_index) => {
                         // Parameters should be resolved at execution time
                         // For optimizer purposes, create a placeholder expression
@@ -592,10 +591,13 @@ mod tests {
     #[test]
     fn test_find_suitable_index_column_specific() {
         let temp_dir = tempdir().expect("Failed to create temp dir");
-        let mut index_manager = IndexManager::new(temp_dir.path().to_path_buf()).expect("Failed to create index manager");
+        let mut index_manager = IndexManager::new(temp_dir.path().to_path_buf())
+            .expect("Failed to create index manager");
 
         // Create an index for table 'users', column 'id' -> 'idx_users_id'
-        index_manager.create_index("idx_users_id".to_string(), "hash").expect("Failed to create index");
+        index_manager
+            .create_index("idx_users_id".to_string(), "hash")
+            .expect("Failed to create index");
 
         let index_manager = Arc::new(RwLock::new(index_manager));
         let optimizer = Optimizer::new();
@@ -625,7 +627,8 @@ mod tests {
             },
         };
 
-        let optimized_plan = optimizer.optimize_with_indexes(plan, &index_manager).expect("Optimization failed");
+        let optimized_plan =
+            optimizer.optimize_with_indexes(plan, &index_manager).expect("Optimization failed");
 
         match optimized_plan {
             QueryPlanNode::IndexScan { index_name, table_name, .. } => {

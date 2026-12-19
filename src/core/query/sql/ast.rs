@@ -41,7 +41,7 @@ pub struct Assignment {
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub enum SelectColumn {
     ColumnName(String),
-    Asterisk, // For SELECT *
+    Asterisk,                  // For SELECT *
     QualifiedAsterisk(String), // For SELECT table.*
     AggregateFunction {
         function: AggregateFunction,

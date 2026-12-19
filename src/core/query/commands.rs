@@ -19,8 +19,8 @@ pub enum ConditionValue {
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct SqlSimpleCondition {
     pub column: String,
-    pub operator: String, // e.g., "=", "!=", "<", ">", "<=", ">="
-    pub value: ConditionValue,  // Use ConditionValue here
+    pub operator: String,      // e.g., "=", "!=", "<", ">", "<=", ">="
+    pub value: ConditionValue, // Use ConditionValue here
 }
 
 #[derive(Debug, PartialEq, Clone)]

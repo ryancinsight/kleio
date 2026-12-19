@@ -42,12 +42,12 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
         // Convert SqlConditionTree to AST ConditionTree
         let ast_condition_tree_opt: Option<crate::core::query::sql::ast::ConditionTree> =
             match condition_opt.as_ref() {
-                Some(sql_cond_tree) => Some(
-                    super::select_execution::command_condition_tree_to_ast_condition_tree(
+                Some(sql_cond_tree) => {
+                    Some(super::select_execution::command_condition_tree_to_ast_condition_tree(
                         sql_cond_tree,
                         self,
-                    )?,
-                ),
+                    )?)
+                }
                 None => None,
             };
 
@@ -68,9 +68,8 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
         );
 
         let initial_select_plan = self.optimizer.build_initial_plan(&select_ast)?;
-        let optimized_select_plan = self
-            .optimizer
-            .optimize_with_indexes(initial_select_plan, &self.index_manager)?;
+        let optimized_select_plan =
+            self.optimizer.optimize_with_indexes(initial_select_plan, &self.index_manager)?;
 
         let select_execution_tree = self.build_execution_tree(
             optimized_select_plan,
@@ -85,17 +84,14 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
         let schema = schema_arc.clone();
 
         // Find the primary key column index
-        let pk_index = schema
-            .columns
-            .iter()
-            .position(|col| col.is_primary_key)
-            .ok_or_else(|| OxidbError::Internal("Table has no primary key column".to_string()))?;
+        let pk_index =
+            schema.columns.iter().position(|col| col.is_primary_key).ok_or_else(|| {
+                OxidbError::Internal("Table has no primary key column".to_string())
+            })?;
 
         // Determine transaction ID for the delete operation
-        let current_op_tx_id = self
-            .transaction_manager
-            .current_active_transaction_id()
-            .unwrap_or(TransactionId(0));
+        let current_op_tx_id =
+            self.transaction_manager.current_active_transaction_id().unwrap_or(TransactionId(0));
 
         let is_auto_commit =
             self.transaction_manager.get_active_transaction().is_none() && current_op_tx_id.0 == 0;
@@ -145,7 +141,8 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
             };
 
             // Deserialize row data to access columns for index updates
-            let row_data = crate::core::common::serialization::deserialize_data_type(&row_data_bytes)?;
+            let row_data =
+                crate::core::common::serialization::deserialize_data_type(&row_data_bytes)?;
             let row_map = match row_data {
                 DataType::Map(crate::core::types::JsonSafeMap(map)) => map,
                 _ => {

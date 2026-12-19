@@ -201,7 +201,7 @@ impl<'a> Tokenizer<'a> {
                 // Actually, let's just not add a specific token for TRANSACTION yet unless we modify the parser to consume it.
                 // So I will leave it as Identifier.
                 Token::Identifier(ident.to_string())
-            },
+            }
             "JOIN" => Token::Join,
             "ON" => Token::On,
             "INNER" => Token::Inner,

@@ -118,7 +118,7 @@ impl IndexManager {
 
             // Try deleting .btree (btree)
             let btree_path = self.base_path.join(format!("{index_name}.btree"));
-             if btree_path.exists() {
+            if btree_path.exists() {
                 std::fs::remove_file(&btree_path).map_err(OxidbError::Io)?;
             }
 
