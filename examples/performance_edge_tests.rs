@@ -1,4 +1,4 @@
-use oxidb::{Connection, OxidbError};
+use kleio::{Connection, OxidbError};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc, Mutex,

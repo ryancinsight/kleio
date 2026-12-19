@@ -3,7 +3,7 @@
 //! This example demonstrates how to use OxiDB's performance monitoring framework
 //! to identify bottlenecks and apply optimizations using elite programming practices.
 
-use oxidb::{Connection, OxidbError};
+use kleio::{Connection, OxidbError};
 use rand::Rng;
 use std::time::{Duration, Instant};
 

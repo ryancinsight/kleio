@@ -12,8 +12,8 @@
 
 use chrono::Datelike;
 // Removed unused import
-use oxidb::core::common::OxidbError;
-use oxidb::Oxidb;
+use kleio::core::common::OxidbError;
+use kleio::Oxidb;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("🐘 PostgreSQL-Style Analytics & Data Warehousing Demo");

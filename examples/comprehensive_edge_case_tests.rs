@@ -1,4 +1,4 @@
-use oxidb::{Connection, OxidbError, QueryResult};
+use kleio::{Connection, OxidbError, QueryResult};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Instant;
@@ -470,7 +470,7 @@ fn test_memory_pressure_scenarios() -> Result<(), OxidbError> {
     for i in 1..=10 {
         let data_size = i * 10000; // 10KB, 20KB, ..., 100KB
         let large_data = vec![b'X'; data_size];
-        let hex_data = oxidb::core::common::hex::encode(&large_data);
+        let hex_data = kleio::core::common::hex::encode(&large_data);
 
         match conn
             .execute(&format!("INSERT INTO memory_pressure_test (data) VALUES (x'{}')", hex_data))

@@ -2,10 +2,10 @@
 // examples/graphrag_config_demo.rs
 //! Demonstrates configurable GraphRAG engine setup
 
-use oxidb::core::graph::{GraphFactory, GraphStore};
-use oxidb::core::rag::embedder::{EmbeddingModel, SemanticEmbedder, TfIdfEmbedder};
-use oxidb::core::rag::graphrag::{GraphRAGConfig, GraphRAGEngineImpl};
-use oxidb::core::rag::Document;
+use kleio::core::graph::{GraphFactory, GraphStore};
+use kleio::core::rag::embedder::{EmbeddingModel, SemanticEmbedder, TfIdfEmbedder};
+use kleio::core::rag::graphrag::{GraphRAGConfig, GraphRAGEngineImpl};
+use kleio::core::rag::Document;
 use std::sync::{Arc, Mutex};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

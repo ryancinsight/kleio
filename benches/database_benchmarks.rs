@@ -4,7 +4,7 @@
 //! to avoid string allocation overhead that would skew results.
 
 use criterion::{black_box, criterion_group, criterion_main, Criterion, Throughput};
-use oxidb::{Connection, Value};
+use kleio::{Connection, Value};
 use std::time::Duration;
 
 /// Benchmark INSERT operations using parameterized queries

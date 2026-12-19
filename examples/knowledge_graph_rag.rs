@@ -5,8 +5,8 @@
 //! graph-based queries to retrieve connected information.
 
 use chrono::{DateTime, Utc};
-use oxidb::core::types::{DataType, HashableVectorData, OrderedFloat, VectorData};
-use oxidb::{Connection, OxidbError, QueryResult};
+use kleio::core::types::{DataType, HashableVectorData, OrderedFloat, VectorData};
+use kleio::{Connection, OxidbError, QueryResult};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -355,14 +355,14 @@ impl KnowledgeGraphDB {
     }
 
     // Helper methods
-    fn convert_value_to_datatype(value: &oxidb::Value) -> DataType {
+    fn convert_value_to_datatype(value: &kleio::Value) -> DataType {
         match value {
-            oxidb::Value::Integer(i) => DataType::Integer(*i),
-            oxidb::Value::Float(f) => DataType::Float(OrderedFloat(*f)),
-            oxidb::Value::Text(s) => DataType::String(s.clone()),
-            oxidb::Value::Boolean(b) => DataType::Boolean(*b),
-            oxidb::Value::Blob(b) => DataType::RawBytes(b.clone()),
-            oxidb::Value::Vector(v) => {
+            kleio::Value::Integer(i) => DataType::Integer(*i),
+            kleio::Value::Float(f) => DataType::Float(OrderedFloat(*f)),
+            kleio::Value::Text(s) => DataType::String(s.clone()),
+            kleio::Value::Boolean(b) => DataType::Boolean(*b),
+            kleio::Value::Blob(b) => DataType::RawBytes(b.clone()),
+            kleio::Value::Vector(v) => {
                 let dimension = v.len() as u32;
                 if let Some(vector_data) = VectorData::new(dimension, v.clone()) {
                     DataType::Vector(HashableVectorData(vector_data))
@@ -370,15 +370,15 @@ impl KnowledgeGraphDB {
                     DataType::RawBytes(v.iter().flat_map(|f| f.to_le_bytes().to_vec()).collect())
                 }
             }
-            oxidb::Value::Null => DataType::Null,
+            kleio::Value::Null => DataType::Null,
         }
     }
 
-    fn row_to_datatype_vec(&self, row: &oxidb::Row) -> Vec<DataType> {
+    fn row_to_datatype_vec(&self, row: &kleio::Row) -> Vec<DataType> {
         row.iter().map(Self::convert_value_to_datatype).collect()
     }
 
-    fn row_to_entity(&self, row: &oxidb::Row) -> Result<Entity, OxidbError> {
+    fn row_to_entity(&self, row: &kleio::Row) -> Result<Entity, OxidbError> {
         let data = self.row_to_datatype_vec(row);
         self.datatype_vec_to_entity(&data)
     }
@@ -397,7 +397,7 @@ impl KnowledgeGraphDB {
         })
     }
 
-    fn row_to_relationship(&self, row: &oxidb::Row) -> Result<Relationship, OxidbError> {
+    fn row_to_relationship(&self, row: &kleio::Row) -> Result<Relationship, OxidbError> {
         let data = self.row_to_datatype_vec(row);
         self.datatype_vec_to_relationship(&data)
     }

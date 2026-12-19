@@ -1,4 +1,4 @@
-use oxidb::{Connection, OxidbError, QueryResult};
+use kleio::{Connection, OxidbError, QueryResult};
 
 fn main() -> Result<(), OxidbError> {
     println!("=== Oxidb Comprehensive Functionality Test ===\n");

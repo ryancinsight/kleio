@@ -1,8 +1,8 @@
 # Kleio
 
 Kleio is the continuation of OxiDB, an experimental Rust database. The
-repository was renamed in place; its package, APIs and legacy data formats have
-not yet migrated. See the [Kleio transition plan](docs/kleio-transition.md) for
+repository was renamed in place. The Cargo package is `kleio-db` and the Rust
+import is `kleio`. Legacy public type names and data formats have not migrated. See the [Kleio transition plan](docs/kleio-transition.md) for
 the relational engine scope and Atlas admission gates.
 
 The sections below describe the legacy prototype. Its SQL coverage, durability

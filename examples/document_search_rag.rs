@@ -6,7 +6,7 @@
 //! and can be searched using natural language queries.
 
 use chrono::{DateTime, Utc};
-use oxidb::{Connection, OxidbError, Value};
+use kleio::{Connection, OxidbError, Value};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -83,11 +83,11 @@ impl DocumentSearchDB {
         self.conn.execute_with_params(
             sql,
             &[
-                oxidb::Value::Text(doc.id),
-                oxidb::Value::Text(doc.title),
-                oxidb::Value::Text(doc.content),
-                oxidb::Value::Vector(embedding),
-                oxidb::Value::Text(serde_json::to_string(&doc.metadata).unwrap_or_default()),
+                kleio::Value::Text(doc.id),
+                kleio::Value::Text(doc.title),
+                kleio::Value::Text(doc.content),
+                kleio::Value::Vector(embedding),
+                kleio::Value::Text(serde_json::to_string(&doc.metadata).unwrap_or_default()),
             ],
         )?;
 
@@ -104,9 +104,9 @@ impl DocumentSearchDB {
         self.conn.execute_with_params(
             sql,
             &[
-                oxidb::Value::Vector(embedding.to_vec()),
-                oxidb::Value::Text(Utc::now().to_rfc3339()),
-                oxidb::Value::Text(doc_id.to_string()),
+                kleio::Value::Vector(embedding.to_vec()),
+                kleio::Value::Text(Utc::now().to_rfc3339()),
+                kleio::Value::Text(doc_id.to_string()),
             ],
         )?;
 
@@ -124,9 +124,9 @@ impl DocumentSearchDB {
                  ORDER BY distance ASC 
                  LIMIT ?",
                 vec![
-                    oxidb::Value::Vector(query.embedding.clone()),
-                    oxidb::Value::Text(category.clone()),
-                    oxidb::Value::Integer(query.limit as i64),
+                    kleio::Value::Vector(query.embedding.clone()),
+                    kleio::Value::Text(category.clone()),
+                    kleio::Value::Integer(query.limit as i64),
                 ],
             )
         } else {
@@ -136,8 +136,8 @@ impl DocumentSearchDB {
                  ORDER BY distance ASC 
                  LIMIT ?",
                 vec![
-                    oxidb::Value::Vector(query.embedding.clone()),
-                    oxidb::Value::Integer(query.limit as i64),
+                    kleio::Value::Vector(query.embedding.clone()),
+                    kleio::Value::Integer(query.limit as i64),
                 ],
             )
         };
@@ -145,7 +145,7 @@ impl DocumentSearchDB {
         let result = self.conn.execute_with_params(sql, &params)?;
 
         let mut search_results = Vec::new();
-        if let oxidb::QueryResult::Data(data) = result {
+        if let kleio::QueryResult::Data(data) = result {
             let columns = &data.columns;
             for row in &data.rows {
                 let doc = self.row_to_document(row, columns)?;
@@ -181,8 +181,8 @@ impl DocumentSearchDB {
         for keyword in &keywords {
             conditions.push("(LOWER(title) LIKE ? OR LOWER(content) LIKE ?)");
             let pattern = format!("%{}%", keyword);
-            params.push(oxidb::Value::Text(pattern.clone()));
-            params.push(oxidb::Value::Text(pattern));
+            params.push(kleio::Value::Text(pattern.clone()));
+            params.push(kleio::Value::Text(pattern));
         }
 
         let (sql, final_params) = if let Some(category) = &query.category_filter {
@@ -190,7 +190,7 @@ impl DocumentSearchDB {
                 "SELECT * FROM documents WHERE ({}) AND category = ?",
                 conditions.join(" OR ")
             );
-            params.push(oxidb::Value::Text(category.clone()));
+            params.push(kleio::Value::Text(category.clone()));
             (sql, params)
         } else {
             let sql = format!("SELECT * FROM documents WHERE {}", conditions.join(" OR "));
@@ -208,7 +208,7 @@ impl DocumentSearchDB {
         }
 
         // Add keyword results
-        if let oxidb::QueryResult::Data(data) = keyword_result {
+        if let kleio::QueryResult::Data(data) = keyword_result {
             for row in &data.rows {
                 let doc = self.row_to_document(row, &data.columns)?;
                 let doc_id = doc.id.clone();
@@ -240,10 +240,10 @@ impl DocumentSearchDB {
     fn get_documents_by_category(&mut self, category: &str) -> Result<Vec<Document>, OxidbError> {
         let sql = "SELECT * FROM documents WHERE category = ?";
         let result =
-            self.conn.execute_with_params(sql, &[oxidb::Value::Text(category.to_string())])?;
+            self.conn.execute_with_params(sql, &[kleio::Value::Text(category.to_string())])?;
 
         match result {
-            oxidb::QueryResult::Data(data) => {
+            kleio::QueryResult::Data(data) => {
                 data.rows.iter().map(|row| self.row_to_document(row, &data.columns)).collect()
             }
             _ => Ok(Vec::new()),
@@ -331,7 +331,7 @@ impl DocumentSearchDB {
 
     // Helper method to safely extract a text value from a row by column name
     fn get_text_column(
-        row: &oxidb::Row,
+        row: &kleio::Row,
         columns: &[String],
         column_name: &str,
     ) -> Result<String, OxidbError> {
@@ -352,7 +352,7 @@ impl DocumentSearchDB {
 
     // Helper method to safely extract a vector value from a row by column name
     fn get_vector_column(
-        row: &oxidb::Row,
+        row: &kleio::Row,
         columns: &[String],
         column_name: &str,
     ) -> Result<Vec<f32>, OxidbError> {
@@ -373,7 +373,7 @@ impl DocumentSearchDB {
 
     // Helper method to safely extract a float value from a row by column name
     fn get_float_column(
-        row: &oxidb::Row,
+        row: &kleio::Row,
         columns: &[String],
         column_name: &str,
     ) -> Result<f32, OxidbError> {
@@ -395,7 +395,7 @@ impl DocumentSearchDB {
 
     fn row_to_document(
         &self,
-        row: &oxidb::Row,
+        row: &kleio::Row,
         columns: &[String],
     ) -> Result<Document, OxidbError> {
         // Parse metadata from JSON string

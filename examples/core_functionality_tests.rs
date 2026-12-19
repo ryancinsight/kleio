@@ -1,4 +1,4 @@
-use oxidb::{Connection, OxidbError};
+use kleio::{Connection, OxidbError};
 use std::time::Instant;
 
 /// Simple Working Test Suite for Oxidb

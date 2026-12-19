@@ -8,7 +8,7 @@
 //! - Complex queries: JOINs, subqueries, aggregations
 //! - Transactions and constraints
 
-use oxidb::Connection;
+use kleio::Connection;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut conn = Connection::open_in_memory()?;

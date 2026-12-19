@@ -9,8 +9,8 @@
 //! - Array operations and indexing
 //! - Aggregation pipeline patterns
 
-use oxidb::core::common::OxidbError;
-use oxidb::Connection;
+use kleio::core::common::OxidbError;
+use kleio::Connection;
 use serde_json::json;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

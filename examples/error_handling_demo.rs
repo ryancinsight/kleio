@@ -1,4 +1,4 @@
-use oxidb::Connection;
+use kleio::Connection;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("=== Oxidb Error Handling and Edge Cases Demo ===\n");
