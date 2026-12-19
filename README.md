@@ -1,31 +1,12 @@
-# oxidb: A Pure Rust Database
+# Kleio
 
-## 🎯 Current Status: Phase 7.4 - Systematic Code Quality Finalization (Continued)
+Kleio is the continuation of OxiDB, an experimental Rust database. The
+repository was renamed in place; its package, APIs and legacy data formats have
+not yet migrated. See the [Kleio transition plan](docs/kleio-transition.md) for
+the relational engine scope and Atlas admission gates.
 
-**Production-Ready Database with 736 Passing Tests + Ongoing Code Quality Improvements**
-
-oxidb has evolved into a sophisticated, production-ready database system with comprehensive features:
-
-- **✅ 736 Tests Passing**: Complete test coverage ensuring reliability
-- **🔄 Systematic Code Quality**: Ongoing clippy warning reduction (3,717 warnings, down from 3,724)
-- **✅ ACID Compliance**: Full transaction support with durability guarantees  
-- **✅ Advanced Indexing**: B+ Tree, Blink Tree, Hash Index, and HNSW vector similarity
-- **✅ SQL Support**: Comprehensive parser with DDL/DML operations and query optimization
-- **✅ Vector Operations**: Native RAG support with similarity search capabilities
-- **✅ Performance Monitoring**: Enterprise-grade analytics and optimization framework
-- **✅ Code Quality Excellence**: Applied SOLID/CUPID/GRASP principles with systematic improvements
-- **✅ Memory Safety**: 100% Rust implementation with zero unsafe code in core logic
-- **✅ Concurrent Access**: Multi-threaded support with proper synchronization
-- **✅ Data Integrity**: WAL (Write-Ahead Logging) with crash recovery
-
-### 🔄 Recent Progress
-
-**Phase 7.4 Code Quality Improvements**: Applied systematic fixes targeting unreadable literals, similar variable names, and code style consistency. All 736 tests continue to pass with zero regressions while maintaining production-ready functionality.
-
-**New Real-World Examples Added**:
-- **E-commerce Website**: Complete backend with products, orders, and vector-based recommendations
-- **Document Search RAG**: Semantic search system with hybrid keyword/vector search
-- **Knowledge Graph RAG**: GraphRAG implementation for connected information retrieval
+The sections below describe the legacy prototype. Its SQL coverage, durability
+and performance are not qualified for production or PostgreSQL compatibility.
 
 ## Overview
 
