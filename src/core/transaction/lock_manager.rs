@@ -61,24 +61,19 @@ impl LockManager {
         // Changed
         let key_specific_locks = self.lock_table.entry(key.clone()).or_default();
 
-        // Check for conflicting locks held by *other* transactions
-        for existing_lock in key_specific_locks.iter() {
-            if existing_lock.transaction_id != transaction_id {
-                // Conflict if an existing lock from another transaction is Exclusive
-                if existing_lock.mode == LockType::Exclusive {
-                    return Err(OxidbError::LockConflict {
-                        message: format!("Lock conflict on key {:?}: transaction {} conflicts with exclusive lock by transaction {}", 
-                            key, transaction_id, existing_lock.transaction_id),
-                    });
-                }
-                // Conflict if requesting Exclusive and an existing lock from another transaction is Shared
-                if requested_mode == LockType::Exclusive && existing_lock.mode == LockType::Shared {
-                    return Err(OxidbError::LockConflict {
-                        message: format!("Lock conflict on key {:?}: transaction {} requesting exclusive conflicts with shared lock by transaction {}", 
-                            key, transaction_id, existing_lock.transaction_id),
-                    });
-                }
-            }
+        if let Some(blocker) = Self::conflict_in(key_specific_locks, transaction_id, requested_mode)
+        {
+            let message = match blocker.mode {
+                LockType::Exclusive => format!(
+                    "Lock conflict on key {key:?}: transaction {transaction_id} conflicts with exclusive lock by transaction {}",
+                    blocker.transaction_id
+                ),
+                LockType::Shared => format!(
+                    "Lock conflict on key {key:?}: transaction {transaction_id} requesting exclusive conflicts with shared lock by transaction {}",
+                    blocker.transaction_id
+                ),
+            };
+            return Err(OxidbError::LockConflict { message });
         }
 
         // If we reach here, no conflicting locks from *other* transactions.
@@ -126,12 +121,28 @@ impl LockManager {
         Ok(())
     }
 
+    fn conflict_in(
+        locks: &[LockRequest],
+        transaction_id: u64,
+        mode: LockType,
+    ) -> Option<&LockRequest> {
+        locks.iter().find(|lock| {
+            lock.transaction_id != transaction_id
+                && (mode == LockType::Exclusive || lock.mode == LockType::Exclusive)
+        })
+    }
+
+    pub(crate) fn can_acquire(&self, transaction_id: u64, key: &[u8], mode: LockType) -> bool {
+        self.lock_table
+            .get(key)
+            .is_none_or(|locks| Self::conflict_in(locks, transaction_id, mode).is_none())
+    }
+
     /// Get the current lock holder for a resource (if any)
     #[must_use]
     pub fn get_lock_holder(&self, key: &str) -> Option<u64> {
-        let key_bytes = key.as_bytes().to_vec();
         self.lock_table
-            .get(&key_bytes)
+            .get(key.as_bytes())
             .and_then(|locks| locks.first())
             .map(|req| req.transaction_id)
     }
