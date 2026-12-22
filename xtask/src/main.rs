@@ -4,7 +4,7 @@ use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use walkdir::WalkDir;
 
 mod database_validation;
@@ -129,6 +129,8 @@ fn audit_naming_conventions() -> Result<()> {
 
     let mut violations = Vec::new();
 
+    let struct_regex = Regex::new(r"(?m)^(?:pub\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)")?;
+
     for entry in WalkDir::new("src").into_iter().filter_map(|e| e.ok()) {
         let path = entry.path();
         if path.extension().and_then(|s| s.to_str()) == Some("rs") {
@@ -146,13 +148,9 @@ fn audit_naming_conventions() -> Result<()> {
                 }
             }
 
-            // Check struct/enum/function names in file content
+            // Check struct names in file content
             let content = fs::read_to_string(path)
                 .with_context(|| format!("Failed to read {}", path.display()))?;
-
-            let struct_regex = Regex::new(r"(?m)^(?:pub\s+)?struct\s+([A-Za-z_][A-Za-z0-9_]*)")?;
-            let enum_regex = Regex::new(r"(?m)^(?:pub\s+)?enum\s+([A-Za-z_][A-Za-z0-9_]*)")?;
-            let fn_regex = Regex::new(r"(?m)^(?:pub\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)")?;
 
             for captures in struct_regex.captures_iter(&content) {
                 let name = &captures[1];
@@ -258,6 +256,9 @@ fn analyze_complexity() -> Result<()> {
     // Simplified complexity analysis by counting control flow statements
     let mut high_complexity_functions = Vec::new();
 
+    let complexity_keywords = Regex::new(r"\b(if|match|for|while|loop)\b")?;
+    let function_regex = Regex::new(r"(?m)^(?:pub\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)")?;
+
     for entry in WalkDir::new("src").into_iter().filter_map(|e| e.ok()) {
         let path = entry.path();
         if path.extension().and_then(|s| s.to_str()) == Some("rs") {
@@ -265,8 +266,6 @@ fn analyze_complexity() -> Result<()> {
                 .with_context(|| format!("Failed to read {}", path.display()))?;
 
             // Simple heuristic: count if/match/for/while/loop statements
-            let complexity_keywords = Regex::new(r"\b(if|match|for|while|loop)\b")?;
-            let function_regex = Regex::new(r"(?m)^(?:pub\s+)?fn\s+([A-Za-z_][A-Za-z0-9_]*)")?;
 
             let lines: Vec<&str> = content.lines().collect();
             let mut current_function = None;
@@ -363,6 +362,8 @@ fn check_design_patterns() -> Result<()> {
 
     let mut violations = Vec::new();
 
+    let magic_number_regex = Regex::new(r"\b(?:1024|4096|8192|65536)\b")?;
+
     for entry in WalkDir::new("src").into_iter().filter_map(|e| e.ok()) {
         let path = entry.path();
         if path.extension().and_then(|s| s.to_str()) == Some("rs") {
@@ -382,7 +383,6 @@ fn check_design_patterns() -> Result<()> {
             }
 
             // 2. Hardcoded magic numbers (should use constants)
-            let magic_number_regex = Regex::new(r"\b(?:1024|4096|8192|65536)\b")?;
             let magic_count = magic_number_regex.find_iter(&content).count();
             if magic_count > 5 {
                 violations.push(format!(

@@ -139,9 +139,10 @@ fn list_items(db: &mut Oxidb) -> Result<(), Box<dyn Error>> {
             for (_distance, row_data) in ranked_results {
                 // row_data should contain the columns: [id, description, done]
                 if row_data.len() != 3 {
-                    return Err(Box::new(OxidbError::Internal(
-                        format!("Expected 3 columns, got {}", row_data.len()).into(),
-                    )));
+                    return Err(Box::new(OxidbError::Internal(format!(
+                        "Expected 3 columns, got {}",
+                        row_data.len()
+                    ))));
                 }
 
                 let id = match &row_data[0] {

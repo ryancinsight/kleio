@@ -128,7 +128,7 @@ fn parse_authors_from_result(values: Vec<kleio::core::types::DataType>) -> Resul
     if values.is_empty() {
         return Ok(authors);
     }
-    if values.len() % 2 != 0 {
+    if !values.len().is_multiple_of(2) {
         return Err(anyhow::anyhow!("Invalid data structure for Authors: odd number of values"));
     }
 
@@ -154,7 +154,7 @@ fn parse_posts_from_result(values: Vec<kleio::core::types::DataType>) -> Result<
     if values.is_empty() {
         return Ok(posts);
     }
-    if values.len() % 2 != 0 {
+    if !values.len().is_multiple_of(2) {
         return Err(anyhow::anyhow!("Invalid data structure for Posts: odd number of values"));
     }
 
@@ -201,7 +201,7 @@ fn ensure_tables_exist(db: &mut Oxidb) -> Result<(), OxidbError> {
             // Based on previous experience, oxidb's CREATE TABLE seems idempotent.
             // If an error occurs here, it's likely not "table already exists" but something else.
             eprintln!("Error creating/ensuring table '{}': {:?}", AUTHORS_TABLE, e);
-            return Err(e.into()); // Convert OxidbError to anyhow::Error
+            return Err(e);
         }
     }
 
@@ -217,7 +217,7 @@ fn ensure_tables_exist(db: &mut Oxidb) -> Result<(), OxidbError> {
         }
         Err(e) => {
             eprintln!("Error creating/ensuring table '{}': {:?}", POSTS_TABLE, e);
-            return Err(e.into()); // Convert OxidbError to anyhow::Error
+            return Err(e);
         }
     }
     Ok(())

@@ -5,7 +5,6 @@
 
 use anyhow::Result;
 use regex::Regex;
-use std::collections::HashMap;
 use std::fs;
 use walkdir::WalkDir;
 
@@ -72,8 +71,6 @@ fn check_acid_compliance(
     violations: &mut DatabaseViolations,
 ) -> Result<()> {
     // Check for transaction boundary violations
-    let transaction_regex =
-        Regex::new(r"(?i)(begin|start)\s+(?:transaction)?.*?(?:commit|rollback)")?;
     let begin_count =
         content.matches("begin").count() + content.matches("start_transaction").count();
     let commit_count = content.matches("commit").count() + content.matches("rollback").count();
@@ -95,13 +92,13 @@ fn check_acid_compliance(
     }
 
     // Check for atomic operations
-    if content.contains("batch_insert") || content.contains("bulk_operation") {
-        if !content.contains("transaction") && !content.contains("atomic") {
-            violations.acid_violations.push(format!(
-                "{}: Bulk operations should be wrapped in transactions for atomicity",
-                file_path
-            ));
-        }
+    if (content.contains("batch_insert") || content.contains("bulk_operation"))
+        && (!content.contains("transaction") && !content.contains("atomic"))
+    {
+        violations.acid_violations.push(format!(
+            "{}: Bulk operations should be wrapped in transactions for atomicity",
+            file_path
+        ));
     }
 
     Ok(())
@@ -114,13 +111,13 @@ fn check_transaction_safety(
     violations: &mut DatabaseViolations,
 ) -> Result<()> {
     // Check for deadlock prevention patterns
-    if content.contains("lock") && content.contains("transaction") {
-        if !content.contains("timeout") && !content.contains("deadlock") {
-            violations.transaction_safety.push(format!(
-                "{}: Locking code should include deadlock prevention or timeout handling",
-                file_path
-            ));
-        }
+    if (content.contains("lock") && content.contains("transaction"))
+        && (!content.contains("timeout") && !content.contains("deadlock"))
+    {
+        violations.transaction_safety.push(format!(
+            "{}: Locking code should include deadlock prevention or timeout handling",
+            file_path
+        ));
     }
 
     // Check for proper lock ordering
@@ -136,13 +133,13 @@ fn check_transaction_safety(
     }
 
     // Check for isolation level considerations
-    if content.contains("read_committed") || content.contains("serializable") {
-        if !content.contains("isolation") && !content.contains("mvcc") {
-            violations.transaction_safety.push(format!(
-                "{}: Isolation level code should explicitly handle MVCC or isolation concerns",
-                file_path
-            ));
-        }
+    if (content.contains("read_committed") || content.contains("serializable"))
+        && (!content.contains("isolation") && !content.contains("mvcc"))
+    {
+        violations.transaction_safety.push(format!(
+            "{}: Isolation level code should explicitly handle MVCC or isolation concerns",
+            file_path
+        ));
     }
 
     Ok(())
@@ -173,13 +170,13 @@ fn check_sql_injection_prevention(
     }
 
     // Check for prepared statement usage
-    if content.contains("execute") && content.contains("sql") && !content.contains("prepare") {
-        if content.contains("user_input") || content.contains("request") {
-            violations.sql_injection_risks.push(format!(
-                "{}: Consider using prepared statements for user input in SQL execution",
-                file_path
-            ));
-        }
+    if (content.contains("execute") && content.contains("sql") && !content.contains("prepare"))
+        && (content.contains("user_input") || content.contains("request"))
+    {
+        violations.sql_injection_risks.push(format!(
+            "{}: Consider using prepared statements for user input in SQL execution",
+            file_path
+        ));
     }
 
     Ok(())
@@ -297,13 +294,13 @@ fn check_memory_safety(
     }
 
     // Check for proper resource cleanup
-    if content.contains("connection") || content.contains("file") {
-        if !content.contains("drop") && !content.contains("close") && !content.contains("RAII") {
-            violations.memory_safety.push(format!(
-                "{}: Resource management code should ensure proper cleanup (RAII pattern)",
-                file_path
-            ));
-        }
+    if (content.contains("connection") || content.contains("file"))
+        && (!content.contains("drop") && !content.contains("close") && !content.contains("RAII"))
+    {
+        violations.memory_safety.push(format!(
+            "{}: Resource management code should ensure proper cleanup (RAII pattern)",
+            file_path
+        ));
     }
 
     Ok(())
