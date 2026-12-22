@@ -1,6 +1,8 @@
 use super::*;
 use crate::core::common::types::{Decimal, Value};
 use crate::core::indexing::decimal_key::DecimalIndexComparison as C;
+use crate::core::query::executor::decimal_catalog::CATALOG_KEY;
+use crate::core::storage::engine::traits::KeyValueStore;
 use crate::core::storage::engine::wal::WalEntry;
 
 fn exact(text: &str) -> Decimal {
@@ -213,7 +215,7 @@ fn catalog_crash_worker() {
     ) else {
         return;
     };
-    assert!(matches!(mode.as_str(), "commit" | "abandon"));
+    assert!(matches!(mode.as_str(), "commit" | "abandon" | "create-index" | "drop-index"));
     let path = std::path::PathBuf::from(path);
     let parent = path.parent().unwrap();
     assert_eq!(path.file_name().unwrap(), "profile");
@@ -236,11 +238,21 @@ fn catalog_crash_worker() {
     assert_eq!(std::fs::read(parent.join("fixture-marker")).unwrap(), nonce.as_bytes());
     assert_eq!(std::fs::read(path.join("manifest")).unwrap(), b"KLEIO_SQL_TX_V3_DECIMAL_INDEX\n");
     let mut db = Connection::open_indexed_decimal_transactional(path).unwrap();
-    db.begin_transaction().unwrap();
-    db.execute("UPDATE Samples SET amount=1.0000 WHERE id=3").unwrap();
-    db.execute("DELETE FROM Samples WHERE id=2").unwrap();
-    if mode == "commit" {
-        db.commit().unwrap();
+    match mode.as_str() {
+        "create-index" => {
+            db.execute("CREATE UNIQUE INDEX AmountIndex ON Samples (amount)").unwrap();
+        }
+        "drop-index" => {
+            db.execute("DROP INDEX AmountIndex").unwrap();
+        }
+        _ => {
+            db.begin_transaction().unwrap();
+            db.execute("UPDATE Samples SET amount=1.0000 WHERE id=3").unwrap();
+            db.execute("DELETE FROM Samples WHERE id=2").unwrap();
+            if mode == "commit" {
+                db.commit().unwrap();
+            }
+        }
     }
     eprintln!("SYNTHETIC CATALOG WORKER {mode}");
     std::process::exit(0);
@@ -471,5 +483,248 @@ fn crash_worker_rejects_wrong_mode_and_non_immediate_owned_parent_before_writes(
         assert!(!output.status.success(), "{output:?}");
         assert!(!String::from_utf8_lossy(&output.stderr).contains("SYNTHETIC CATALOG WORKER"));
         assert_eq!(before, std::fs::read(&wal).unwrap());
+    }
+}
+
+#[test]
+fn sql_index_ddl_and_named_api_share_one_authoritative_catalog() {
+    use crate::core::query::executor::processors::CommandProcessor;
+    let (dir, mut db) = setup();
+    let path = dir.path().join("profile");
+    db.execute("create unique index AmountIndex on Samples (amount);").unwrap();
+    let sql_descriptor = db.executor.get(&CATALOG_KEY.to_vec()).unwrap().unwrap();
+    assert_eq!(lookup(&db, C::Ge, "9999999999999999.9998"), [2, 3]);
+    assert_eq!(
+        db.with_named_decimal_index("AmountIndex", |index| Ok(index.null_primary_keys().to_vec()))
+            .unwrap(),
+        [4, 5]
+    );
+    assert!(db.execute("INSERT INTO Samples VALUES (8,9999999999999999.9998)").is_err());
+    db.execute("INSERT INTO Samples VALUES (8,NULL)").unwrap();
+    assert_eq!(ids(&mut db, "SELECT id FROM Samples WHERE amount IS NULL"), [4, 5, 8]);
+    db.drop_named_decimal_index("AmountIndex").unwrap();
+    assert!(db.executor.get(&CATALOG_KEY.to_vec()).unwrap().is_none());
+    db.create_named_decimal_index("AmountIndex", "Samples", "amount", true).unwrap();
+    assert_eq!(db.executor.get(&CATALOG_KEY.to_vec()).unwrap().unwrap(), sql_descriptor);
+    db.execute_with_params("DROP INDEX AmountIndex;", &[]).unwrap();
+    assert!(db.with_named_decimal_index("AmountIndex", |_| Ok(())).is_err());
+    // The public command processor and executor use the same dispatch, not a
+    // legacy sidecar or an independent transaction.
+    let create = Command::CreateIndex {
+        name: "AmountIndex".into(),
+        table: "Samples".into(),
+        column: "amount".into(),
+        unique: true,
+    };
+    create.process(&mut db.executor).unwrap();
+    assert_eq!(db.executor.get(&CATALOG_KEY.to_vec()).unwrap().unwrap(), sql_descriptor);
+    db.execute("DROP INDEX AmountIndex").unwrap();
+    db.execute_with_params("CREATE INDEX AmountIndex ON Samples (amount)", &[]).unwrap();
+    db.execute("INSERT INTO Samples VALUES (9,9999999999999999.9998)").unwrap();
+    assert_eq!(lookup(&db, C::Eq, "9999999999999999.9998"), [2, 9]);
+    drop(db);
+    let mut db = Connection::open_indexed_decimal_transactional(&path).unwrap();
+    assert_eq!(lookup(&db, C::Eq, "9999999999999999.9998"), [2, 9]);
+    Command::DropIndex { name: "AmountIndex".into() }.process(&mut db.executor).unwrap();
+    drop(db);
+    let mut db = Connection::open_indexed_decimal_transactional(&path).unwrap();
+    assert!(db.with_named_decimal_index("AmountIndex", |_| Ok(())).is_err());
+    assert_eq!(ids(&mut db, "SELECT id FROM Samples"), [-1, 2, 3, 4, 5, 8, 9]);
+    assert_eq!(ids(&mut db, "SELECT id FROM Samples2"), [33]);
+    assert!(std::fs::read_dir(path.join("indexes")).unwrap().next().is_none());
+}
+
+#[test]
+fn sql_index_ddl_rejects_shapes_without_mutation_and_preserves_active_tx() {
+    use crate::core::query::executor::processors::CommandProcessor;
+    let (dir, mut db) = setup();
+    let wal = dir.path().join("profile/rows.db.wal");
+    db.execute("INSERT INTO Samples VALUES (1,9999999999999999.9998)").unwrap();
+    let before = std::fs::read(&wal).unwrap();
+    for sql in [
+        "CREATE INDEX",
+        "CREATE INDEX x ON Samples ()",
+        "CREATE INDEX x ON Samples (amount,id)",
+        "CREATE INDEX x ON Samples (amount+1)",
+        "CREATE INDEX x ON Samples (amount DESC)",
+        "CREATE INDEX x ON Samples (amount) WHERE id=1",
+        "CREATE INDEX x ON Samples USING btree (amount)",
+        "CREATE INDEX x ON Samples (amount) INCLUDE (id)",
+        "CREATE INDEX IF NOT EXISTS x ON Samples (amount)",
+        "CREATE INDEX CONCURRENTLY x ON Samples (amount)",
+        "CREATE UNIQUE INDEX x ON Samples (amount) NULLS NOT DISTINCT",
+        "CREATE INDEX x ON Samples (amount); SELECT id FROM Samples",
+        "CREATE INDEX x ON Samples (?)",
+        "CREATE INDEX x ON Samples (id)",
+        "CREATE INDEX x ON Samples (unknown)",
+        "CREATE INDEX x ON samples (amount)",
+        "CREATE INDEX bad_name ON Samples (amount)",
+        "CREATE UNIQUE INDEX x ON Samples (amount)",
+        "DROP INDEX missing",
+        "DROP INDEX IF EXISTS missing",
+        "DROP INDEX missing CASCADE",
+        "DROP INDEX missing,another",
+    ] {
+        assert!(db.execute(sql).is_err(), "{sql}");
+        assert_eq!(before, std::fs::read(&wal).unwrap(), "{sql}");
+    }
+    assert!(db
+        .execute_with_params("CREATE INDEX x ON Samples (amount)", &[Value::Integer(1)])
+        .is_err());
+    assert!(db
+        .execute_with_params("CREATE INDEX x ON Samples (?)", &[Value::Text("amount".into())])
+        .is_err());
+    let direct = Command::CreateIndex {
+        name: "Bad_Name".into(),
+        table: "Samples".into(),
+        column: "amount".into(),
+        unique: false,
+    };
+    assert!(direct.process(&mut db.executor).is_err());
+    let prepared = Command::ParameterizedSql {
+        statement: crate::core::query::sql::ast::Statement::CreateIndex {
+            name: "Other".into(),
+            table: "Samples".into(),
+            column: "amount".into(),
+            unique: false,
+        },
+        parameters: vec![Value::Integer(42)],
+    };
+    assert!(prepared.process(&mut db.executor).is_err());
+    assert!(db
+        .executor
+        .execute_parameterized_statement(
+            "CREATE INDEX Other ON Samples (?)",
+            &[crate::core::types::DataType::String("amount".into())],
+        )
+        .is_err());
+    assert_eq!(before, std::fs::read(&wal).unwrap());
+    db.execute("CREATE INDEX AmountIndex ON Samples (amount)").unwrap();
+    let before = std::fs::read(&wal).unwrap();
+    for sql in [
+        "CREATE INDEX AmountIndex ON Samples (amount)",
+        "CREATE INDEX Other ON Samples2 (amount)",
+        "DROP INDEX amountindex",
+    ] {
+        assert!(db.execute(sql).is_err(), "{sql}");
+        assert_eq!(before, std::fs::read(&wal).unwrap());
+    }
+    db.begin_transaction().unwrap();
+    db.execute("UPDATE Samples SET amount=2.0000 WHERE id=3").unwrap();
+    let pending = std::fs::read(&wal).unwrap();
+    assert!(db.execute("DROP INDEX AmountIndex").is_err());
+    assert!(db.execute_with_params("CREATE INDEX Other ON Samples2 (amount)", &[]).is_err());
+    assert!(Command::DropIndex { name: "AmountIndex".into() }.process(&mut db.executor).is_err());
+    assert_eq!(pending, std::fs::read(&wal).unwrap());
+    assert_eq!(ids(&mut db, "SELECT id FROM Samples WHERE amount=2"), [3]);
+    db.rollback().unwrap();
+    assert!(lookup(&db, C::Eq, "2").is_empty());
+    assert_eq!(lookup(&db, C::Eq, "9999999999999999.9999"), [3]);
+    db.drop_named_decimal_index("AmountIndex").unwrap();
+    db.begin_transaction().unwrap();
+    db.execute("UPDATE Samples SET amount=2.0000 WHERE id=3").unwrap();
+    let pending = std::fs::read(&wal).unwrap();
+    assert!(db.execute("CREATE INDEX AmountIndex ON Samples (amount)").is_err());
+    assert_eq!(pending, std::fs::read(&wal).unwrap());
+    db.commit().unwrap();
+    assert!(db.with_named_decimal_index("AmountIndex", |_| Ok(())).is_err());
+    assert_eq!(ids(&mut db, "SELECT id FROM Samples WHERE amount=2"), [3]);
+}
+
+#[test]
+fn contextual_index_and_unique_names_remain_identifiers() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db =
+        Connection::open_indexed_decimal_transactional(dir.path().join("profile")).unwrap();
+    db.execute("CREATE TABLE unique (id INTEGER PRIMARY KEY,index DECIMAL(20,4))").unwrap();
+    db.execute("INSERT INTO unique VALUES (1,1.0000)").unwrap();
+    db.execute("CREATE UNIQUE INDEX index ON unique (index)").unwrap();
+    assert_eq!(
+        db.with_named_decimal_index("index", |s| s.lookup(C::Eq, Some(exact("1")))).unwrap(),
+        [1]
+    );
+    assert_eq!(ids(&mut db, "SELECT id FROM unique WHERE index=1"), [1]);
+    db.execute("DROP INDEX index").unwrap();
+    assert_eq!(ids(&mut db, "SELECT id FROM unique WHERE index=1"), [1]);
+    let mut legacy = Connection::open_transactional(dir.path().join("old")).unwrap();
+    legacy.execute("CREATE TABLE index (id INTEGER PRIMARY KEY,unique TEXT)").unwrap();
+    legacy.execute("INSERT INTO index VALUES (1,'original')").unwrap();
+    assert_eq!(
+        legacy.query_all("SELECT unique FROM index").unwrap()[0].values,
+        [Value::Text("original".into())]
+    );
+}
+
+#[test]
+fn direct_and_prepared_index_ddl_is_rejected_for_legacy_profiles_before_wal() {
+    use crate::core::query::executor::processors::CommandProcessor;
+    let dir = tempfile::tempdir().unwrap();
+    for version in 0..=2 {
+        let path = dir.path().join(format!("version{version}"));
+        let (mut db, wal) = match version {
+            0 => {
+                std::fs::create_dir(&path).unwrap();
+                (Connection::open(path.join("rows.db")).unwrap(), path.join("rows.db.wal"))
+            }
+            1 => (Connection::open_transactional(&path).unwrap(), path.join("rows.db.wal")),
+            _ => (Connection::open_decimal_transactional(&path).unwrap(), path.join("rows.db.wal")),
+        };
+        db.execute("CREATE TABLE records (id INTEGER PRIMARY KEY,amount INTEGER)").unwrap();
+        db.execute("INSERT INTO records VALUES (1,42)").unwrap();
+        let before = std::fs::read(&wal).unwrap_or_default();
+        for sql in ["CREATE INDEX indexname ON records (amount)", "DROP INDEX indexname"] {
+            assert!(db.execute(sql).is_err());
+            assert!(db.execute_with_params(sql, &[]).is_err());
+        }
+        let command = Command::CreateIndex {
+            name: "indexname".into(),
+            table: "records".into(),
+            column: "amount".into(),
+            unique: false,
+        };
+        assert!(db.executor.execute_command(command.clone()).is_err());
+        assert!(command.process(&mut db.executor).is_err());
+        assert!(Command::DropIndex { name: "indexname".into() }.process(&mut db.executor).is_err());
+        assert_eq!(std::fs::read(&wal).unwrap_or_default(), before);
+        assert!(db.executor.transaction_manager.current_active_transaction_id().is_none());
+        assert_eq!(ids(&mut db, "SELECT id FROM records"), [1]);
+    }
+}
+
+#[test]
+fn acknowledged_sql_index_ddl_survives_abrupt_process_exit() {
+    for mode in ["create-index", "drop-index"] {
+        let (dir, mut db) = setup();
+        let nonce = dir.path().file_name().unwrap().to_str().unwrap();
+        std::fs::write(dir.path().join("fixture-marker"), nonce.as_bytes()).unwrap();
+        if mode == "drop-index" {
+            db.execute("CREATE UNIQUE INDEX AmountIndex ON Samples (amount)").unwrap();
+        }
+        drop(db);
+        let path = dir.path().join("profile");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "api::connection::index_catalog::tests::catalog_crash_worker",
+                "--nocapture",
+            ])
+            .env("KLEIO_INDEX_CATALOG_FIXTURE", &path)
+            .env("KLEIO_INDEX_CATALOG_NONCE", nonce)
+            .env("KLEIO_INDEX_CATALOG_MODE", mode)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr)
+            .contains(&format!("SYNTHETIC CATALOG WORKER {mode}")));
+        let mut db = Connection::open_indexed_decimal_transactional(&path).unwrap();
+        if mode == "create-index" {
+            assert_eq!(lookup(&db, C::Ge, "9999999999999999.9998"), [2, 3]);
+            assert!(db.execute("INSERT INTO Samples VALUES (9,9999999999999999.9998)").is_err());
+        } else {
+            assert!(db.with_named_decimal_index("AmountIndex", |_| Ok(())).is_err());
+            db.execute("INSERT INTO Samples VALUES (9,9999999999999999.9998)").unwrap();
+        }
+        assert!(std::fs::read_dir(path.join("indexes")).unwrap().next().is_none());
     }
 }

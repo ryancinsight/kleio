@@ -89,6 +89,15 @@ pub enum Command {
         table_name: String,
         columns: Vec<crate::core::types::schema::ColumnDef>, // Ensuring correct path
     },
+    CreateIndex {
+        name: String,
+        table: String,
+        column: String,
+        unique: bool,
+    },
+    DropIndex {
+        name: String,
+    },
     SqlInsert {
         // For SQL INSERT INTO table (cols) VALUES (vals)
         table_name: String,

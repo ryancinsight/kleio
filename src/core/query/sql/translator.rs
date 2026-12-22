@@ -271,6 +271,10 @@ fn translate_statement(
             };
             Ok(Command::SqlDelete { table_name: delete_stmt.table_name, condition: condition_cmd })
         }
+        ast::Statement::CreateIndex { name, table, column, unique } => {
+            Ok(Command::CreateIndex { name, table, column, unique })
+        }
+        ast::Statement::DropIndex { name } => Ok(Command::DropIndex { name }),
         ast::Statement::DropTable(drop_stmt) => Ok(Command::DropTable {
             table_name: drop_stmt.table_name,
             if_exists: drop_stmt.if_exists,

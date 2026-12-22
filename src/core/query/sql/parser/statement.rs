@@ -161,10 +161,10 @@ impl SqlParser {
         let statement = match self.peek() {
             Some(Token::Select) => self.parse_select_statement(),
             Some(Token::Update) => self.parse_update_statement(),
-            Some(Token::Create) => self.parse_create_table_statement(),
+            Some(Token::Create) => self.parse_create_statement(),
             Some(Token::Insert) => self.parse_insert_statement(),
             Some(Token::Delete) => self.parse_delete_statement(), // Added
-            Some(Token::Drop) => self.parse_drop_table_statement(), // Added
+            Some(Token::Drop) => self.parse_drop_statement(),
             Some(Token::Begin) => self.parse_transaction_begin(),
             Some(Token::Commit) => self.parse_transaction_commit(),
             Some(Token::Rollback) => self.parse_transaction_rollback(),
@@ -191,8 +191,23 @@ impl SqlParser {
         Ok(statement)
     }
 
-    fn parse_create_table_statement(&mut self) -> Result<Statement, SqlParseError> {
+    fn parse_create_statement(&mut self) -> Result<Statement, SqlParseError> {
         self.consume(Token::Create)?;
+        // INDEX and UNIQUE remain contextual identifiers outside this clause.
+        let unique = self.peek_is_identifier_str("UNIQUE");
+        if unique {
+            self.expect_specific_identifier("UNIQUE", "Expected UNIQUE")?;
+        }
+        if unique || self.peek_is_identifier_str("INDEX") {
+            self.expect_specific_identifier("INDEX", "Expected INDEX after CREATE [UNIQUE]")?;
+            let name = self.expect_identifier("Expected index name")?;
+            self.consume(Token::On)?;
+            let table = self.expect_identifier("Expected index owner table")?;
+            self.consume(Token::LParen)?;
+            let column = self.expect_identifier("Expected indexed column")?;
+            self.consume(Token::RParen)?;
+            return Ok(Statement::CreateIndex { name, table, column, unique });
+        }
         self.consume_table_keyword()?;
         let table_name = self.expect_identifier("Expected table name after CREATE TABLE")?;
 
@@ -649,8 +664,13 @@ impl SqlParser {
         Ok(Statement::Delete(ast::DeleteStatement { table_name, condition }))
     }
 
-    fn parse_drop_table_statement(&mut self) -> Result<Statement, SqlParseError> {
+    fn parse_drop_statement(&mut self) -> Result<Statement, SqlParseError> {
         self.consume(Token::Drop)?;
+        if self.peek_is_identifier_str("INDEX") {
+            self.expect_specific_identifier("INDEX", "Expected INDEX after DROP")?;
+            let name = self.expect_identifier("Expected index name")?;
+            return Ok(Statement::DropIndex { name });
+        }
         self.consume_table_keyword()?;
 
         let mut if_exists = false;

@@ -3,8 +3,9 @@ use crate::core::common::types::Value;
 use crate::core::common::types::{Decimal, DecimalType};
 use crate::core::indexing::decimal_key::DecimalIndexComparison;
 use crate::core::indexing::decimal_snapshot::{
-    MAX_INDEX_ROWS, MAX_VISIBLE_BYTES, MAX_VISIBLE_ENTRIES,
+    index_error, prepare, MAX_INDEX_ROWS, MAX_VISIBLE_BYTES, MAX_VISIBLE_ENTRIES,
 };
+use std::collections::HashSet;
 
 fn decimal(text: &str) -> Decimal {
     Decimal::parse_literal(text).unwrap()

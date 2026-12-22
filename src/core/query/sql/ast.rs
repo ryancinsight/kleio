@@ -164,6 +164,8 @@ pub enum Statement {
     Select(SelectStatement),
     Update(UpdateStatement),
     CreateTable(CreateTableStatement),
+    CreateIndex { name: String, table: String, column: String, unique: bool },
+    DropIndex { name: String },
     Insert(InsertStatement),
     Delete(DeleteStatement),
     DropTable(DropTableStatement),

@@ -46,6 +46,10 @@ impl Command {
                 // Call the actual DDL handler in QueryExecutor
                 executor.handle_create_table(table_name.clone(), columns.clone())
             }
+            Self::CreateIndex { name, table, column, unique } => {
+                executor.handle_create_decimal_index(name, table, column, *unique)
+            }
+            Self::DropIndex { name } => executor.handle_drop_decimal_index(name),
             Self::SqlInsert { table_name, columns: insert_columns_opt, values } => {
                 let schema_arc = executor.get_table_schema(table_name)?.ok_or_else(|| {
                     OxidbError::Execution(format!("Table '{table_name}' not found."))

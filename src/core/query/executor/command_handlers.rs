@@ -31,6 +31,12 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
                 feature: "DECIMAL requires explicit leased v2 profile".into(),
             });
         }
+        // Named index DDL owns its one physical transaction and checks the
+        // v3/idle profile before mutation; never route through the ordinary
+        // implicit transaction path or legacy index manager.
+        if matches!(command, Command::CreateIndex { .. } | Command::DropIndex { .. }) {
+            return command.process_validated(self);
+        }
         if self.physical_authority {
             self.validate_transactional_command(&command)?;
         }

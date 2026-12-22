@@ -40,6 +40,8 @@ impl Binder {
             AstStatement::Select(_) => "Select",
             AstStatement::Update(_) => "Update",
             AstStatement::CreateTable(_) => "CreateTable",
+            AstStatement::CreateIndex { .. } => "CreateIndex",
+            AstStatement::DropIndex { .. } => "DropIndex",
             AstStatement::Insert(_) => "Insert",
             AstStatement::Delete(_) => "Delete", // Added Delete arm
             AstStatement::DropTable(_) => "DropTable",
