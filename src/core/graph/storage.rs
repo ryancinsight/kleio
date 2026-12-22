@@ -469,7 +469,11 @@ pub struct PersistentGraphStore {
 }
 
 impl PersistentGraphStore {
-    /// Create a new persistent graph store
+    /// Open a persistent graph, or initialize an empty store at an absent path.
+    ///
+    /// An existing file must contain a serialized graph (including a valid empty
+    /// graph). Read and decoding failures are returned rather than silently
+    /// opening an empty store that could later overwrite the existing file.
     pub fn new(path: impl AsRef<Path>) -> Result<Self, OxidbError> {
         let storage_path = path.as_ref().to_path_buf();
         let memory_store = InMemoryGraphStore::new();
@@ -482,12 +486,7 @@ impl PersistentGraphStore {
             operation_count: 0,
         };
 
-        // Try to load existing data
-        if let Err(e) = store.load_from_disk() {
-            // Log warning but continue with empty store
-            eprintln!("Warning: Could not load existing data from disk: {e:?}");
-        }
-
+        store.load_from_disk()?;
         Ok(store)
     }
 
@@ -531,18 +530,22 @@ impl PersistentGraphStore {
 
     /// Load graph data from disk
     fn load_from_disk(&mut self) -> Result<(), OxidbError> {
-        // Check if file exists
-        if !self.storage_path.exists() {
-            return Ok(()); // No existing data to load
-        }
-
-        // Read and deserialize data from storage file
-        let data = std::fs::read(&self.storage_path)
-            .map_err(|e| OxidbError::Storage(format!("Failed to read graph storage: {}", e)))?;
-
-        if data.is_empty() {
-            return Ok(());
-        }
+        let data = match std::fs::read(&self.storage_path) {
+            Ok(data) => data,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                // A dangling symlink is an existing path, not an empty store.
+                if matches!(
+                    std::fs::symlink_metadata(&self.storage_path),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound
+                ) {
+                    return Ok(());
+                }
+                return Err(OxidbError::Storage(format!("Failed to read graph storage: {error}")));
+            }
+            Err(error) => {
+                return Err(OxidbError::Storage(format!("Failed to read graph storage: {error}")));
+            }
+        };
 
         let serialized_data: SerializedGraphData = serde_json::from_slice(&data)
             .map_err(|e| OxidbError::Storage(format!("Failed to deserialize graph data: {}", e)))?;
@@ -875,10 +878,9 @@ mod tests {
         let temp_dir = tempfile::tempdir().unwrap();
         // A regular file cannot be used as a parent directory on any platform.
         let blocker = temp_dir.path().join("blocked");
-        std::fs::write(&blocker, b"blocker").unwrap();
         let storage_path = blocker.join("test.db");
-
         let mut store = PersistentGraphStore::new(&storage_path).unwrap();
+        std::fs::write(&blocker, b"blocker").unwrap();
         let node_data = GraphData::new("test".to_string());
         let node_id = store.add_node(node_data.clone()).unwrap();
 
@@ -903,5 +905,76 @@ mod tests {
         let reopened = PersistentGraphStore::new(&storage_path).unwrap();
         assert!(!reopened.is_dirty());
         assert_eq!(reopened.get_node(node_id).unwrap().unwrap().data, node_data);
+    }
+
+    fn assert_existing_graph_rejected(original: &[u8]) {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("graph.db");
+        std::fs::write(&path, original).unwrap();
+
+        let mut result = PersistentGraphStore::new(&path);
+        if let Ok(store) = &mut result {
+            // This branch independently demonstrates the old data-loss behavior.
+            store.add_node(GraphData::new("replacement".to_string())).unwrap();
+            store.flush().unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), original, "existing bytes were replaced");
+        }
+        assert!(matches!(
+            result.unwrap_err(),
+            OxidbError::Storage(message) if message.starts_with("Failed to deserialize graph data:")
+        ));
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+
+    #[test]
+    fn test_persistent_store_rejects_corrupt_existing_graph() {
+        assert_existing_graph_rejected(br#"{"nodes":[{"id":42"#);
+    }
+
+    #[test]
+    fn test_persistent_store_rejects_empty_existing_graph() {
+        assert_existing_graph_rejected(b"");
+    }
+
+    #[test]
+    fn test_persistent_store_rejects_directory_as_graph() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("graph.db");
+        std::fs::create_dir(&path).unwrap();
+        assert!(matches!(
+            PersistentGraphStore::new(&path),
+            Err(OxidbError::Storage(message)) if message.starts_with("Failed to read graph storage:")
+        ));
+        assert!(path.is_dir());
+    }
+
+    #[test]
+    fn test_persistent_store_reopens_valid_empty_graph() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("graph.db");
+        let mut store = PersistentGraphStore::new(&path).unwrap();
+        let node = store.add_node(GraphData::new("removed".to_string())).unwrap();
+        store.remove_node(node).unwrap();
+        store.flush().unwrap();
+        drop(store);
+
+        let reopened = PersistentGraphStore::new(&path).unwrap();
+        assert!(reopened.get_node(node).unwrap().is_none());
+        assert!(!reopened.is_dirty());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_persistent_store_rejects_dangling_symlink() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let path = temp_dir.path().join("graph.db");
+        let target = temp_dir.path().join("absent.db");
+        std::os::unix::fs::symlink(&target, &path).unwrap();
+
+        assert!(matches!(
+            PersistentGraphStore::new(&path),
+            Err(OxidbError::Storage(message)) if message.starts_with("Failed to read graph storage:")
+        ));
+        assert_eq!(std::fs::read_link(&path).unwrap(), target);
     }
 }
