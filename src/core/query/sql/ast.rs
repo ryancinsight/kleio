@@ -5,6 +5,8 @@ pub enum AstLiteralValue {
     Boolean(bool),
     Null,                         // Added Null for completeness
     Vector(Vec<AstLiteralValue>), // Represents a list of literals, e.g., [1.0, 2.0, 3.0]
+    /// Schema-bound exact DECIMAL; tokenizer always emits Number lexemes.
+    Decimal(crate::core::common::types::Decimal),
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -128,6 +130,7 @@ pub enum AstDataType {
     Float,
     Vector { dimension: u32 },
     Blob,
+    Decimal(crate::core::common::types::DecimalType),
 }
 
 #[derive(Debug, PartialEq, Eq, Clone)]

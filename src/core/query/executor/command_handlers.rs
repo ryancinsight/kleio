@@ -3,7 +3,7 @@ use super::{ExecutionResult, QueryExecutor};
 use crate::core::common::types::TransactionId;
 use crate::core::common::OxidbError;
 use crate::core::query::commands::Command;
-use crate::core::query::executor::processors::CommandProcessor;
+
 use crate::core::query::sql::translator::{translate_bound_ast, validate_select_shape};
 use crate::core::storage::engine::traits::KeyValueStore; // Required for TransactionId(0)
 
@@ -14,15 +14,23 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
         }
         // Classify the bound command before starting an implicit transaction.
         let command = match command {
-            Command::ParameterizedSql { statement, parameters } => {
+            Command::ParameterizedSql { mut statement, parameters } => {
                 if self.physical_authority {
                     validate_select_shape(&statement, true)?;
+                }
+                if self.decimal_profile {
+                    self.bind_decimal_literals(&mut statement)?;
                 }
                 translate_bound_ast(statement, &parameters)?
             }
             command => command,
         };
         command.validate_select_execution()?;
+        if !self.decimal_profile && contains_sql_decimal(&command) {
+            return Err(OxidbError::NotImplemented {
+                feature: "DECIMAL requires explicit leased v2 profile".into(),
+            });
+        }
         if self.physical_authority {
             self.validate_transactional_command(&command)?;
         }
@@ -30,7 +38,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
             && matches!(command, Command::Select { .. })
             && self.transaction_manager.current_active_transaction_id().is_none()
         {
-            return command.process(self);
+            return command.process_validated(self);
         }
         if !self.physical_authority
             && self.transaction_manager.current_active_transaction_id().is_some_and(|id| id.0 != 0)
@@ -57,9 +65,9 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
             requires_auto_commit = true;
         }
 
-        // Delegate processing to the command itself (via CommandProcessor trait)
+        // Dispatch only after profile admission and transaction setup.
         // This will call the specific handle_... method in QueryExecutor or logic in processors.rs
-        let result = command.process(self);
+        let result = command.process_validated(self);
 
         if requires_auto_commit
             || (result.is_err()
@@ -83,8 +91,78 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
         result
     }
 
+    pub(super) fn bind_decimal_literals(
+        &self,
+        statement: &mut crate::core::query::sql::ast::Statement,
+    ) -> Result<(), OxidbError> {
+        use crate::core::common::types::ColumnType;
+        use crate::core::query::sql::ast::{AstExpressionValue, AstLiteralValue, Statement};
+        let bind = |value: &mut AstExpressionValue, kind: &ColumnType| -> Result<(), OxidbError> {
+            if let ColumnType::Decimal(spec) = kind {
+                match value {
+                    AstExpressionValue::Literal(AstLiteralValue::Number(text)) => {
+                        let exact = spec
+                            .parse_rescaled_exact(text)
+                            .map_err(|e| OxidbError::ConstraintViolation(e.to_string()))?;
+                        *value = AstExpressionValue::Literal(AstLiteralValue::Decimal(exact));
+                    }
+                    AstExpressionValue::Literal(AstLiteralValue::Null)
+                    | AstExpressionValue::Parameter(_) => {}
+                    AstExpressionValue::Literal(AstLiteralValue::Decimal(exact)) => {
+                        spec.validate(*exact)
+                            .map_err(|e| OxidbError::ConstraintViolation(e.to_string()))?;
+                    }
+                    _ => {
+                        return Err(OxidbError::ConstraintViolation(
+                            "DECIMAL requires exact numeric literal or typed Decimal parameter"
+                                .into(),
+                        ))
+                    }
+                }
+            }
+            Ok(())
+        };
+        let missing = || {
+            OxidbError::ConstraintViolation("Unknown or incomplete decimal target column".into())
+        };
+        match statement {
+            Statement::Insert(insert) => {
+                let schema = self.get_table_schema(&insert.table_name)?.ok_or_else(missing)?;
+                let fields = match &insert.columns {
+                    Some(names) => names
+                        .iter()
+                        .map(|name| {
+                            schema.columns.iter().find(|col| col.name == *name).ok_or_else(missing)
+                        })
+                        .collect::<Result<Vec<_>, _>>()?,
+                    None => schema.columns.iter().collect(),
+                };
+                for row in &mut insert.values {
+                    if row.len() != fields.len() {
+                        return Err(missing());
+                    }
+                    for (value, column) in row.iter_mut().zip(&fields) {
+                        bind(value, &column.data_type)?;
+                    }
+                }
+            }
+            Statement::Update(update) => {
+                let schema = self.get_table_schema(&update.source)?.ok_or_else(missing)?;
+                for assignment in &mut update.assignments {
+                    let col = schema
+                        .columns
+                        .iter()
+                        .find(|col| col.name == assignment.column)
+                        .ok_or_else(missing)?;
+                    bind(&mut assignment.value, &col.data_type)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
     fn validate_transactional_command(&self, command: &Command) -> Result<(), OxidbError> {
-        use super::profile_rows::{profile_value_matches, validate_profile_schema};
+        use super::profile_rows::{profile_value_matches, validate_profile_schema_mode};
         use crate::core::query::commands::{ConditionValue, SqlConditionTree};
         use crate::core::types::DataType;
         let unsupported = || OxidbError::NotImplemented {
@@ -115,7 +193,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
             | Command::CommitTransaction
             | Command::RollbackTransaction => Ok(()),
             Command::CreateTable { table_name, columns } => {
-                validate_profile_schema(table_name, columns)
+                validate_profile_schema_mode(table_name, columns, self.decimal_profile)
             }
             Command::SqlInsert { table_name, columns, values } => {
                 let schema = self.get_table_schema(table_name)?.ok_or_else(unsupported)?;
@@ -200,5 +278,38 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
             }
             _ => Err(unsupported()),
         }
+    }
+}
+
+fn contains_sql_decimal(command: &Command) -> bool {
+    use crate::core::common::types::ColumnType;
+    use crate::core::query::commands::{ConditionValue, SqlConditionTree};
+    use crate::core::types::DataType;
+    fn condition_has_decimal(c: &SqlConditionTree) -> bool {
+        match c {
+            SqlConditionTree::Comparison(c) => {
+                matches!(c.value, ConditionValue::Literal(DataType::Decimal(_)))
+            }
+            SqlConditionTree::And(a, b) | SqlConditionTree::Or(a, b) => {
+                condition_has_decimal(a) || condition_has_decimal(b)
+            }
+            SqlConditionTree::Not(c) => condition_has_decimal(c),
+        }
+    }
+    match command {
+        Command::CreateTable { columns, .. } => {
+            columns.iter().any(|col| matches!(col.data_type, ColumnType::Decimal(_)))
+        }
+        Command::SqlInsert { values, .. } => {
+            values.iter().flatten().any(|value| matches!(value, DataType::Decimal(_)))
+        }
+        Command::Select { condition, .. } | Command::SqlDelete { condition, .. } => {
+            condition.as_ref().is_some_and(condition_has_decimal)
+        }
+        Command::Update { assignments, condition, .. } => {
+            assignments.iter().any(|a| matches!(a.value, DataType::Decimal(_)))
+                || condition.as_ref().is_some_and(condition_has_decimal)
+        }
+        _ => false,
     }
 }

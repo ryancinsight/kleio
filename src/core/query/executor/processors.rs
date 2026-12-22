@@ -17,7 +17,17 @@ pub trait CommandProcessor<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 's
 // Implementation of CommandProcessor for the Command enum itself
 impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> CommandProcessor<S> for Command {
     fn process(&self, executor: &mut QueryExecutor<S>) -> Result<ExecutionResult, OxidbError> {
-        self.validate_select_execution()?;
+        // Public callers must never bypass profile admission or transaction
+        // orchestration. The validated dispatch below is crate-private.
+        executor.execute_command(self.clone())
+    }
+}
+
+impl Command {
+    pub(super) fn process_validated<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
+        &self,
+        executor: &mut QueryExecutor<S>,
+    ) -> Result<ExecutionResult, OxidbError> {
         match self {
             Self::BeginTransaction => executor.handle_begin_transaction(),
             Self::CommitTransaction => executor.handle_commit_transaction(),
@@ -258,13 +268,10 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> CommandProcesso
             Self::DropTable { table_name, if_exists } => {
                 executor.handle_drop_table(table_name.clone(), *if_exists)
             }
-            Self::ParameterizedSql { statement, parameters } => {
-                crate::core::query::sql::translator::translate_bound_ast(
-                    statement.clone(),
-                    parameters,
-                )?
-                .process(executor)
-            }
+            // execute_command must translate and admit bound statements before dispatch.
+            Self::ParameterizedSql { .. } => Err(OxidbError::Execution(
+                "Internal invariant: untranslated parameterized SQL reached dispatcher".into(),
+            )),
         }
     }
 }

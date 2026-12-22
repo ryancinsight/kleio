@@ -1,0 +1,139 @@
+# Bounded exact SQL DECIMAL groundwork (#70)
+
+This increment qualifies a **value and transport preflight**, not SQL
+DECIMAL support or a database importer. Existing Kleio Value, DataType,
+ColumnType, SQL parser behavior and on-disk catalog formats are unchanged.
+The current leased transaction profile still rejects DECIMAL schema and row
+admission. No destination database is opened by this increment.
+
+## Numeric contract
+
+- A DecimalType descriptor records checked precision 1..=38 and scale
+  0..=precision. A Decimal value stores a signed i128 coefficient with an
+  explicit nonnegative scale, representing coefficient × 10^-scale. Every
+  38-digit coefficient fits; no binary float is involved.
+- The source transport grammar is bounded ASCII fixed-point decimal with
+  optional sign, integer digits and optional point followed by digits; no
+  exponents, whitespace, special values or more than 41 input bytes.
+  parse_exact requires exactly the declared scale. parse_rescaled_exact is
+  an explicit choice: zero-pad or discard only trailing zeroes, reject
+  nonzero discarded digits and precision overflow. Negative zero is
+  normalized numerically, with the declared scale retained.
+- Numeric equality, ordering and hashing are consistent across scales.
+  Comparison divides the higher-scale coefficient and checks its remainder;
+  multiplying both values into a common potentially overflowing scale is
+  not required. Display retains the stored scale and exact trailing zeroes.
+- The JSON descriptor carries precision/scale; the value wire carries a
+  canonical signed coefficient **string** and its scale. Numeric JSON
+  coefficients, duplicate/unknown fields, noncanonical coefficient strings,
+  invalid scales and overflowing coefficients are rejected. A reader validates
+  the value against the declared descriptor before admission. This is a new
+  wire shape, not a replacement for old Value/DataType/ColumnType tags.
+  A future streamed importer must bound the outer JSON frame before decoding;
+  serde's JSON string buffering is not made bounded by the numeric parser.
+- preflight_exact_into validates up to 1024 nullable decimal transport cells
+  before updating the caller's typed scratch. It performs two pure passes
+  over immutable input rather than allocating a temporary batch, and rejects
+  malformed/overflow/scale/length errors with scratch unchanged. Nullability
+  is a separate schema constraint; this helper is deliberately nullable,
+  and does not itself establish source-column nullability or database
+  mutation atomicity.
+
+No vendor-specific rounding, arithmetic, special NUMERIC values, exponent
+syntax, unbounded precision, cross integer/float conversion or full vendor
+range is asserted.
+
+## Independent verification
+
+The hand-written logical-migration fixture under tests/fixtures/logical-
+migration/v1/expected.json is the #68 source-side oracle. The Decimal test
+preserves all five DECIMAL(20,4) transport cells and verifies that
+9999999999999999.9998 and 9999999999999999.9999 remain adjacent exact
+coefficients separated by one unit at scale four, with signed values and
+zero preserved. An independent bounded common-denominator integer oracle
+checks 86,436 signed/cross-scale comparisons. The stdlib Python Decimal
+generator in tests/fixtures/decimal-v1 additionally supplies 152 independent
+extreme signed, cross-scale, equal and adjacent order pairs at 100 digits
+of working precision. Regenerate with its --check option to verify the
+deterministic artifact.
+
+Native Rust allocator instrumentation on Aurora Windows x64, debug build,
+observed no heap allocations or allocated bytes across 10,000 iterations
+of exact parse, compare, and explicit rescale plus one 1024-cell preflight.
+On that target DecimalType occupies 2 bytes and Decimal/Option<Decimal>
+32 bytes each; the checked nonzero scaled-metadata niche avoids the 48-byte nullable representation measured in an earlier draft of this new type (not a previous legacy type). Scratch is caller-owned; JSON strings
+and serialized output may allocate. These are operation allocation and
+layout observations, not peak-memory, throughput or portable ABI claims.
+
+Ownership audit: the fetched Eunomia default source ref 4485fb9
+(Cargo workspace 0.13.0) has no matching fixed-decimal primitive in the
+numeric datatype search. Aequitas ref 732d61a (0.12.0) decimal unit scales
+are binary64 conversions for physical dimensions. Leto search exposed only
+decimal benchmark bookkeeping. The Atlas compatibility roadmap assigns
+SQL decimal/collation/null/index semantics locally. This slice uses Rust
+checked integer operations and existing serde only; no new numerical
+dependency or duplicate general-purpose decimal arithmetic is introduced.
+
+## Integration gates remaining
+
+1. Add a versioned declared DECIMAL descriptor to the catalog and append an
+   exact decimal value variant to legacy-facing adapters without changing
+   existing serialized tags or FLOAT behavior. Audit all exhaustive matches
+   and any compact/zero-copy value layouts.
+2. Preserve numeric lexemes through schema-directed binding/translation;
+   the current AST retains number strings but generic translation may use
+   binary floats. Never re-interpret existing generic FLOAT literals without
+   a declared decimal target. Establish decimal parameter and literal
+   admission/coercion rules explicitly.
+3. Implement typed query/filter/order/index equality and ordering; use
+   canonical declared-scale encodings compatible with numeric normalization.
+   Qualify independently against adjacent high-end, sign, zero and NULL
+   regressions. Mixed numeric types and SQL arithmetic require explicit
+   policy and tests rather than accidental coercion.
+4. Extend #64 durable admission, canonical row codecs, rollback, checkpoint
+   and index reconstruction to this type. Verify committed close/reopen
+   and abrupt exit with real SQL query results, not textual echoes.
+5. Extend #68 logical importer to validate the entire source descriptor and
+   unsupported-object inventory before opening a staging destination. Use
+   bounded typed batches, nullable/nonnullable constraints and exact reopened
+   rows, then publish only after schema and row verification. The current
+   reviewed-legacy snapshot migration does not support DECIMAL. Reject it
+   before creating a destination until these gates pass.
+
+The remaining catalog, query, durability and importer work is required
+for #70 acceptance; this value/preflight increment alone does not close it.
+## Explicit leased v2 typed payload slice
+
+The separate open_decimal_transactional API uses manifest
+"KLEIO_SQL_TX_V2_DECIMAL"; it does not upgrade or reinterpret v1. Opening a
+v1 directory with v2, a v2 directory with v1, or using legacy Connection::open
+on the reserved leased rows.db path fails before row/WAL mutation.
+The low-level raw storage API remains separate and is not an SQL admission path.
+
+In v2 only, DECIMAL(p,s) or NUMERIC(p,s) may declare a non-primary, nonunique
+payload column with the checked bounded descriptor. The primary key remains
+a non-null INTEGER. V2 retains numeric lexemes and resolves DECIMAL column
+schema before ordinary translation. Explicit signed fixed-point literals
+allow exact zero-padding or removal of only insignificant zeroes; typed
+Decimal bound parameters require the declared scale and precision, with
+explicit exact rescaling available to the caller. Bound floats/text/integers
+do not become Decimal implicitly. Old parser modes and old SQL profiles
+continue rejecting DECIMAL DDL/admission.
+
+The appended Decimal adapter preserves the old JSON tags and old binary
+tags 0..6. New binary tag 7 uses a signed i128 little-endian coefficient
+and one checked scale byte; the row JSON stores the exact coefficient
+string plus scale and the catalog descriptor stores precision/scale.
+Query retrieval exposes Value::Decimal, and ValueView provides an exact
+scalar accessor; inferred type metadata uses the bounded maximum precision,
+not a substitute for the declared catalog precision.
+
+The native v2 tests cover actual SQL inserts/updates, the five #68 synthetic
+vendor rows as typed bound SQL, exact high-end adjacent coefficients after
+clean reopen, independent process-exit commit/rollback/abandon recovery,
+index lookup on the existing integer key, transactional DDL rollback and
+nullable Decimal payloads. Unsupported Decimal predicates/SQL ORDER BY,
+decimal PK/UNIQUE/index, mixed/rounded numeric coercion, and arbitrary
+vendor import remain rejected or unimplemented. This does not close #70:
+versioned source import, decimal query ordering/index semantics and hosted
+qualification are still required.

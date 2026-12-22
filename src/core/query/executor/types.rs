@@ -61,6 +61,7 @@ impl ValueConverter {
             }
             AstLiteralValue::Boolean(b) => Ok(DataType::Boolean(*b)),
             AstLiteralValue::Null => Ok(DataType::Null),
+            AstLiteralValue::Decimal(value) => Ok(DataType::Decimal(*value)),
             AstLiteralValue::Vector(_) => {
                 Err(OxidbError::NotImplemented { feature: "Vector literal conversion".to_string() })
             }
@@ -78,6 +79,7 @@ impl ValueConverter {
             Value::Blob(b) => DataType::RawBytes(b.clone()),
             Value::Vector(v) => Self::convert_vector_to_datatype(v),
             Value::Null => DataType::Null,
+            Value::Decimal(value) => DataType::Decimal(*value),
         }
     }
 

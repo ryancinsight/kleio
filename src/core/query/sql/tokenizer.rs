@@ -124,12 +124,24 @@ pub struct Tokenizer<'a> {
     input: &'a str,
     chars: std::iter::Peekable<std::str::CharIndices<'a>>,
     current_pos: usize,
+    signed_literals: bool,
 }
 
 impl<'a> Tokenizer<'a> {
     #[must_use]
     pub fn new(input: &'a str) -> Self {
-        Tokenizer { input, chars: input.char_indices().peekable(), current_pos: 0 }
+        Tokenizer {
+            input,
+            chars: input.char_indices().peekable(),
+            current_pos: 0,
+            signed_literals: false,
+        }
+    }
+
+    pub(crate) fn new_decimal_profile(input: &'a str) -> Self {
+        let mut tokenizer = Self::new(input);
+        tokenizer.signed_literals = true;
+        tokenizer
     }
 
     fn skip_whitespace(&mut self) {
@@ -365,6 +377,16 @@ impl<'a> Tokenizer<'a> {
                     }
                     c if c.is_alphabetic() || c == '_' => {
                         tokens.push(self.read_identifier_or_keyword(idx)?);
+                    }
+                    '+' | '-'
+                        if self.signed_literals
+                            && self
+                                .chars
+                                .clone()
+                                .nth(1)
+                                .is_some_and(|(_, next)| next.is_ascii_digit()) =>
+                    {
+                        tokens.push(self.read_numeric_literal(idx)?);
                     }
                     c if c.is_ascii_digit() => {
                         tokens.push(self.read_numeric_literal(idx)?);

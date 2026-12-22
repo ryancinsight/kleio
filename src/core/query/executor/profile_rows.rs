@@ -18,9 +18,10 @@ struct StrictProfileMap(
 enum StrictProfileRow {
     Map(StrictProfileMap),
 }
-pub(crate) fn validate_profile_schema(
+pub(crate) fn validate_profile_schema_mode(
     name: &str,
     columns: &[crate::core::types::schema::ColumnDef],
+    allow_decimal: bool,
 ) -> Result<(), OxidbError> {
     let identifier = |name: &str| {
         !name.is_empty()
@@ -37,15 +38,19 @@ pub(crate) fn validate_profile_schema(
                 || (col.is_unique && !col.is_primary_key)
                 || (col.is_primary_key
                     && (col.data_type != ColumnType::Integer || col.is_nullable || !col.is_unique))
-                || !matches!(col.data_type, ColumnType::Integer | ColumnType::Text)
+                || !(matches!(col.data_type, ColumnType::Integer | ColumnType::Text)
+                    || (allow_decimal && matches!(col.data_type, ColumnType::Decimal(_))))
         })
     {
-        return Err(OxidbError::NotImplemented { feature: "Profile v1 requires one nonnullable integer primary key and simple alphanumeric identifiers; integer/text payloads only".into() });
+        return Err(OxidbError::NotImplemented { feature: "Leased profile requires one nonnullable integer primary key and simple alphanumeric identifiers; integer/text payloads (DECIMAL only in the explicitly versioned profile)".into() });
     }
     Ok(())
 }
 
 pub(crate) fn profile_value_matches(kind: &ColumnType, value: &DataType) -> bool {
+    if let (ColumnType::Decimal(spec), DataType::Decimal(value)) = (kind, value) {
+        return spec.validate(*value).is_ok();
+    }
     matches!(
         (kind, value),
         (ColumnType::Integer, DataType::Integer(_))
@@ -56,6 +61,12 @@ pub(crate) fn profile_value_matches(kind: &ColumnType, value: &DataType) -> bool
 
 pub(crate) fn collect_profile_schemas(
     rows: &[(Vec<u8>, Vec<u8>)],
+) -> Result<BTreeMap<String, Schema>, OxidbError> {
+    collect_profile_schemas_mode(rows, false)
+}
+pub(crate) fn collect_profile_schemas_mode(
+    rows: &[(Vec<u8>, Vec<u8>)],
+    allow_decimal: bool,
 ) -> Result<BTreeMap<String, Schema>, OxidbError> {
     let mut schemas = BTreeMap::new();
     for (key, bytes) in rows {
@@ -72,7 +83,7 @@ pub(crate) fn collect_profile_schemas(
                     "Unknown schema metadata in reviewed profile".into(),
                 ));
             }
-            validate_profile_schema(name, &schema.columns)?;
+            validate_profile_schema_mode(name, &schema.columns, allow_decimal)?;
             if schemas.insert(name.to_owned(), schema).is_some() {
                 return Err(OxidbError::Storage("duplicate schema key".into()));
             }

@@ -95,9 +95,10 @@ pub enum DataType {
     Null,                // Added Null variant
     Map(JsonSafeMap),    // Changed to use JsonSafeMap
     JsonBlob(JsonValue),
-    RawBytes(Vec<u8>), // Added RawBytes variant
+    RawBytes(Vec<u8>),          // Added RawBytes variant
     Vector(HashableVectorData), // Added Vector variant
-                       // Potentially other types like Timestamp, etc. could be added later
+    // Potentially other types like Timestamp, etc. could be added later
+    Decimal(crate::core::common::types::Decimal),
 }
 
 /// Wrapper for f64 that implements Eq and Hash for use in DataType
@@ -546,6 +547,7 @@ impl DataType {
             Self::JsonBlob(_) => "JsonBlob",
             Self::RawBytes(_) => "RawBytes",
             Self::Vector(_) => "Vector",
+            Self::Decimal(_) => "Decimal",
         }
     }
 }

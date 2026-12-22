@@ -256,6 +256,9 @@ impl Optimizer {
                                 crate::core::types::DataType::Boolean(*b)
                             }
                             AstLiteralValue::Null => crate::core::types::DataType::Null,
+                            AstLiteralValue::Decimal(v) => {
+                                crate::core::types::DataType::Decimal(*v)
+                            }
                             AstLiteralValue::Vector(_) => {
                                 // Vector literals in WHERE clauses are not yet supported
                                 // Returning a placeholder that evaluates to true (1=1) would be dangerous

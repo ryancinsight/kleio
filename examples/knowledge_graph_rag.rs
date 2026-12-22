@@ -371,6 +371,7 @@ impl KnowledgeGraphDB {
                 }
             }
             kleio::Value::Null => DataType::Null,
+            kleio::Value::Decimal(value) => DataType::Decimal(*value),
         }
     }
 

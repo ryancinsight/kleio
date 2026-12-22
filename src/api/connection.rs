@@ -46,6 +46,7 @@ fn data_type_to_value(data_type: crate::core::types::DataType) -> Value {
 
     match data_type {
         DataType::Integer(i) => Value::Integer(i),
+        DataType::Decimal(value) => Value::Decimal(value),
         DataType::Float(f) => Value::Float(f.0),
         DataType::String(s) => Value::Text(s),
         DataType::Boolean(b) => Value::Boolean(b),
@@ -85,10 +86,17 @@ impl Connection {
     /// This profile does not reinterpret a legacy database or checkpoint.
     /// It retains its physical WAL and reconstructs indexes on each open.
     pub fn open_transactional(path: impl AsRef<Path>) -> Result<Self, OxidbError> {
+        Self::open_leased_profile(path.as_ref(), false)
+    }
+    /// Open the explicit v2 leased DECIMAL payload profile. No v1 upgrade is implied.
+    pub fn open_decimal_transactional(path: impl AsRef<Path>) -> Result<Self, OxidbError> {
+        Self::open_leased_profile(path.as_ref(), true)
+    }
+    fn open_leased_profile(path: &Path, decimal_profile: bool) -> Result<Self, OxidbError> {
         use std::fs::{File, OpenOptions};
         use std::io::Write;
-        const MANIFEST: &[u8] = b"KLEIO_SQL_TX_V1\n";
-        let path = path.as_ref();
+        let manifest_bytes: &[u8] =
+            if decimal_profile { b"KLEIO_SQL_TX_V2_DECIMAL\n" } else { b"KLEIO_SQL_TX_V1\n" };
         if !path.exists() {
             std::fs::create_dir(path)?;
         }
@@ -97,7 +105,7 @@ impl Connection {
                 "Transactional profile requires a real directory".into(),
             ));
         }
-        fn validate_entries(path: &Path) -> Result<bool, OxidbError> {
+        fn validate_entries(path: &Path, expected_manifest: &[u8]) -> Result<bool, OxidbError> {
             let existing = path.join("manifest").exists();
             for entry in std::fs::read_dir(path)? {
                 let entry = entry?;
@@ -121,13 +129,13 @@ impl Connection {
                     ));
                 }
             }
-            if existing && std::fs::read(path.join("manifest"))? != b"KLEIO_SQL_TX_V1\n" {
+            if existing && std::fs::read(path.join("manifest"))? != expected_manifest {
                 return Err(OxidbError::Storage("Unknown transactional profile version".into()));
             }
             Ok(existing)
         }
         // Reject unknown legacy data before creating even a lock file.
-        validate_entries(path)?;
+        validate_entries(path, manifest_bytes)?;
         let manifest = path.join("manifest");
         let lock_path = path.join("writer.lock");
         let lease: File = OpenOptions::new()
@@ -137,19 +145,20 @@ impl Connection {
             .write(true)
             .open(&lock_path)?;
         lease.try_lock().map_err(|e| OxidbError::LockConflict { message: e.to_string() })?;
-        let existing = validate_entries(path)?;
+        let existing = validate_entries(path, manifest_bytes)?;
         if existing {
-            if std::fs::read(&manifest)? != MANIFEST {
+            if std::fs::read(&manifest)? != manifest_bytes {
                 return Err(OxidbError::Storage("Unknown transactional profile version".into()));
             }
         } else {
             let mut file = OpenOptions::new().create_new(true).write(true).open(&manifest)?;
-            file.write_all(MANIFEST)?;
+            file.write_all(manifest_bytes)?;
             file.sync_all()?;
         }
         let store = SimpleFileKvStore::open_wal_only(&path.join("rows.db"), lease)?;
         let log_manager = Arc::new(LogManager::with_next_lsn(store.recovered_lsn()));
-        let executor = QueryExecutor::new_external(store, path.join("indexes"), log_manager)?;
+        let executor =
+            QueryExecutor::new_external(store, path.join("indexes"), log_manager, decimal_profile)?;
         Ok(Self { executor, performance: PerformanceContext::new(), _temporary_directory: None })
     }
     /// Opens a new ephemeral database backed by an owned temporary directory.
@@ -210,7 +219,9 @@ impl Connection {
         &self,
         sql: &str,
     ) -> Result<crate::core::query::commands::Command, OxidbError> {
-        if self.executor.physical_authority {
+        if self.executor.decimal_profile {
+            crate::core::query::parser::parse_query_decimal_deferred(sql, &[])
+        } else if self.executor.physical_authority {
             parse_query_transactional(sql)
         } else {
             parse_query(sql)
@@ -536,7 +547,9 @@ impl Connection {
         sql: &str,
         params: &[Value],
     ) -> Result<QueryResult, OxidbError> {
-        let command = if self.executor.physical_authority {
+        let command = if self.executor.decimal_profile {
+            crate::core::query::parser::parse_query_decimal_deferred(sql, params)?
+        } else if self.executor.physical_authority {
             parse_query_with_params_transactional(sql, params)?
         } else {
             parse_query_with_params(sql, params)?

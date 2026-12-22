@@ -40,6 +40,7 @@ pub struct QueryExecutor<S: KeyValueStore<Vec<u8>, Vec<u8>>> {
     pub(crate) auto_increment_state: HashMap<String, i64>,
     pub(crate) poisoned: bool,
     pub(crate) physical_authority: bool,
+    pub(crate) decimal_profile: bool,
 }
 
 impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
@@ -54,18 +55,19 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         let (committed, next) = store.recovered_transactions();
         manager.initialize_physical_epoch(committed, next);
         manager.add_committed_tx_id(TransactionId(0));
-        Self::construct(store, index_base_path, manager, log_manager, false)
+        Self::construct(store, index_base_path, manager, log_manager, false, false)
     }
 
     pub(crate) fn new_external(
         store: S,
         index_base_path: PathBuf,
         log_manager: Arc<LogManager>,
+        decimal_profile: bool,
     ) -> Result<Self, OxidbError> {
         let mut manager = TransactionManager::new_external(log_manager.clone());
         let (committed, next) = store.recovered_transactions();
         manager.initialize_physical_epoch(committed, next);
-        Self::construct(store, index_base_path, manager, log_manager, true)
+        Self::construct(store, index_base_path, manager, log_manager, true, decimal_profile)
     }
 
     fn construct(
@@ -74,6 +76,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         transaction_manager: TransactionManager,
         log_manager: Arc<LogManager>,
         physical_authority: bool,
+        decimal_profile: bool,
     ) -> Result<Self, OxidbError> {
         let recovered = if !physical_authority && store.supports_physical_decisions() {
             let committed = transaction_manager
@@ -112,6 +115,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
             auto_increment_state: HashMap::new(),
             poisoned: false,
             physical_authority,
+            decimal_profile,
         };
         executor.load_auto_increment_state()?;
         if physical_authority {
@@ -288,7 +292,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
     /// Reconstruct indexes from canonical profile schema/PK rows
     /// are admitted, and no stale on-disk index contents are trusted.
     pub(crate) fn rebuild_primary_indexes(&mut self) -> Result<(), OxidbError> {
-        use super::profile_rows::{collect_profile_schemas, decode_profile_row};
+        use super::profile_rows::{collect_profile_schemas_mode, decode_profile_row};
         use crate::core::common::serialization::serialize_data_type;
         use crate::core::types::DataType;
         let committed = self
@@ -305,7 +309,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         let path = self.index_base_path()?;
         let mut indexes = IndexManager::new_with_auto_discovery(path, false)?;
         indexes.create_empty_hash_index(DEFAULT_VALUE_INDEX_NAME.into())?;
-        let schemas = collect_profile_schemas(&rows)?;
+        let schemas = collect_profile_schemas_mode(&rows, self.decimal_profile)?;
         for (table, schema) in &schemas {
             let col = schema
                 .columns
@@ -370,7 +374,12 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         statement: &str,
         parameters: &[crate::core::types::DataType],
     ) -> Result<crate::core::query::executor::types::ExecutionResult, OxidbError> {
-        let command = if self.physical_authority {
+        let command = if self.decimal_profile {
+            let mut ast =
+                crate::core::query::parser::parse_decimal_statement(statement, parameters.len())?;
+            self.bind_decimal_literals(&mut ast)?;
+            crate::core::query::sql::translator::translate_bound_ast(ast, parameters)?
+        } else if self.physical_authority {
             crate::core::query::parser::parse_query_with_params_transactional(
                 statement, parameters,
             )?
@@ -547,6 +556,44 @@ mod tests {
                 crate::core::query::parser::parse_query("DELETE FROM a WHERE id=2").unwrap()
             )
             .is_err());
+    }
+    #[test]
+    fn public_command_processor_cannot_bypass_decimal_admission() {
+        use crate::core::common::types::{ColumnDef, ColumnType, DecimalType};
+        use crate::core::query::commands::Command;
+        use crate::core::query::executor::processors::CommandProcessor;
+        use crate::core::types::DataType;
+        let (mut executor, _dir) = create_test_executor();
+        let spec = DecimalType::new(20, 4).unwrap();
+        let command = Command::CreateTable {
+            table_name: "unsafeDecimal".into(),
+            columns: vec![
+                ColumnDef::primary_key("id".into(), ColumnType::Integer),
+                ColumnDef::new("amount".into(), ColumnType::Decimal(spec), false),
+            ],
+        };
+        assert!(command.process(&mut executor).is_err());
+        assert!(executor.get_table_schema("unsafeDecimal").unwrap().is_none());
+        let create = crate::core::query::parser::parse_query(
+            "CREATE TABLE safe (id INTEGER PRIMARY KEY, amount INTEGER)",
+        )
+        .unwrap();
+        create.process(&mut executor).unwrap();
+        let insert = Command::SqlInsert {
+            table_name: "safe".into(),
+            columns: None,
+            values: vec![vec![
+                DataType::Integer(1),
+                DataType::Decimal(spec.parse_exact("1.0000").unwrap()),
+            ]],
+        };
+        assert!(insert.process(&mut executor).is_err());
+        assert!(executor
+            .get(&super::super::utils::legacy_sql_primary_key("safe", "id", &DataType::Integer(1)))
+            .unwrap()
+            .is_none());
+        drop(executor);
+        drop(_dir);
     }
     #[test]
     fn test_executor_creation() {
