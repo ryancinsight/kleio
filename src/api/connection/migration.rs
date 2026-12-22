@@ -91,6 +91,8 @@ pub(super) fn import_reviewed_tables(
     destination: &Path,
     decimal: bool,
 ) -> Result<LegacyMigrationReceipt, OxidbError> {
+    // Reject enclosing profiles before creating even the staging root.
+    super::profile_admission::reject_leased_profile_ancestor(destination)?;
     // Exclusive creation, not create_dir_all or overwrite of an existing root.
     std::fs::create_dir(destination)?;
     let staging = destination.join("staging");

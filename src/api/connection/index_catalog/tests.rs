@@ -213,17 +213,22 @@ fn catalog_crash_worker() {
     ) else {
         return;
     };
+    assert!(matches!(mode.as_str(), "commit" | "abandon"));
     let path = std::path::PathBuf::from(path);
     let parent = path.parent().unwrap();
     assert_eq!(path.file_name().unwrap(), "profile");
     assert!(
         nonce.starts_with("kleio-index-catalog-") && parent.file_name().unwrap() == nonce.as_str()
     );
-    assert!(parent
-        .canonicalize()
-        .unwrap()
-        .starts_with(std::env::temp_dir().canonicalize().unwrap()));
+    let canonical_parent = parent.canonicalize().unwrap();
+    let temp = std::env::temp_dir().canonicalize().unwrap();
+    assert_eq!(canonical_parent.parent(), Some(temp.as_path()));
+    assert_eq!(canonical_parent.file_name().unwrap(), nonce.as_str());
     assert!(std::fs::symlink_metadata(parent).unwrap().file_type().is_dir());
+    assert!(std::fs::symlink_metadata(&path).unwrap().file_type().is_dir());
+    assert_eq!(path.canonicalize().unwrap(), canonical_parent.join("profile"));
+    let parent = canonical_parent.as_path();
+    let path = parent.join("profile");
     assert!(std::fs::symlink_metadata(parent.join("fixture-marker"))
         .unwrap()
         .file_type()
@@ -236,8 +241,6 @@ fn catalog_crash_worker() {
     db.execute("DELETE FROM Samples WHERE id=2").unwrap();
     if mode == "commit" {
         db.commit().unwrap();
-    } else {
-        assert_eq!(mode, "abandon");
     }
     eprintln!("SYNTHETIC CATALOG WORKER {mode}");
     std::process::exit(0);
@@ -428,4 +431,45 @@ fn committed_catalog_uniqueness_is_revalidated_on_reopen() {
     let bytes = std::fs::read(&wal).unwrap();
     assert!(Connection::open_indexed_decimal_transactional(&path).is_err());
     assert_eq!(bytes, std::fs::read(&wal).unwrap());
+}
+
+#[test]
+fn crash_worker_rejects_wrong_mode_and_non_immediate_owned_parent_before_writes() {
+    let (dir, mut db) = setup();
+    db.create_named_decimal_index("AmountIndex", "Samples", "amount", true).unwrap();
+    drop(db);
+    let nonce = dir.path().file_name().unwrap().to_str().unwrap();
+    std::fs::write(dir.path().join("fixture-marker"), nonce.as_bytes()).unwrap();
+    let immediate = dir.path().join("profile");
+    let nested_parent = dir.path().join("kleio-index-catalog-nested");
+    std::fs::create_dir(&nested_parent).unwrap();
+    let nested_nonce = nested_parent.file_name().unwrap().to_str().unwrap();
+    std::fs::write(nested_parent.join("fixture-marker"), nested_nonce.as_bytes()).unwrap();
+    let nested = nested_parent.join("profile");
+    let mut db = Connection::open_indexed_decimal_transactional(&nested).unwrap();
+    db.execute("CREATE TABLE Samples (id INTEGER PRIMARY KEY,amount DECIMAL(20,4))").unwrap();
+    db.execute("INSERT INTO Samples VALUES (2,2.0000),(3,3.0000)").unwrap();
+    db.create_named_decimal_index("AmountIndex", "Samples", "amount", true).unwrap();
+    drop(db);
+    for (path, nonce, mode) in
+        [(&immediate, nonce, "unexpected"), (&nested, nested_nonce, "commit")]
+    {
+        let wal = path.join("rows.db.wal");
+        let before = std::fs::read(&wal).unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "api::connection::index_catalog::tests::catalog_crash_worker",
+                "--nocapture",
+            ])
+            .env("KLEIO_INDEX_CATALOG_FIXTURE", path)
+            .env("KLEIO_INDEX_CATALOG_NONCE", nonce)
+            .env("KLEIO_INDEX_CATALOG_MODE", mode)
+            .output()
+            .unwrap();
+        assert!(!output.status.success(), "{output:?}");
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("SYNTHETIC CATALOG WORKER"));
+        assert_eq!(before, std::fs::read(&wal).unwrap());
+    }
 }

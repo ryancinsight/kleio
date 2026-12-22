@@ -315,3 +315,12 @@ bound the derived build, not the whole WAL replay, primary-index rebuild,
 SQL materialization or total peak memory. No automatic SQL optimizer
 integration, CREATE INDEX, DROP INDEX, inline UNIQUE, general index
 catalog, concurrent writer or arbitrary vendor parity is claimed.
+
+Leased opens and staged import destination roots reject established
+enclosing profiles of all versions before creating any child directory.
+The shared admission check inspects lexical ancestors and canonical
+existing parents, including a final alias or missing descendants.
+Existing exact-version reopening and unrelated parent metadata remain
+valid. This is pre-creation admission for caller-owned paths, not a
+race-free sandbox against concurrent path mutation, externally supplied
+hard links or an adversarial concurrent first initialization.

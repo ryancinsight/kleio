@@ -117,6 +117,7 @@ impl Connection {
         } else {
             b"KLEIO_SQL_TX_V1\n"
         };
+        profile_admission::reject_leased_profile_ancestor(path)?;
         if !path.exists() {
             std::fs::create_dir(path)?;
         }
