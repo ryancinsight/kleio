@@ -186,3 +186,33 @@ foreign index admission is added. The SQL profile still rejects Decimal
 index and uniqueness DDL; an empty ordinary comparison cannot select NULL
 through this codec. SQL index eligibility requires compatible authoritative
 locator and transaction lifecycle changes.
+
+### Ephemeral committed secondary snapshot
+
+The experimental callback-scoped snapshot reads one idle, healthy leased
+v2 connection's committed canonical rows. It preflights at most 100,000
+visible entries and 64 MiB of borrowed key/value bytes before schema
+decoding or snapshot materialization; the existing storage cache and WAL
+are not included in those bounds. It admits at most 1,024 owning rows,
+including NULLs, to keep the experimental immutable snapshot
+bounded and allow near-cap native qualification. Scratch keys reserve
+incrementally up to that limit. Only nonnull values create lookup keys.
+
+The callback uses the already validated sorted Decimal-key/PK scratch as
+its immutable index: each nonnull row needs one 16-byte key and one i64
+locator. Standard slice binary partition points resolve inclusive ranges
+and a single exact reservation gathers results. No hidden posting-list
+copy, generic tree implementation, temporary file or per-page fsync is
+needed. The separate persistent-provider qualification remains valid for
+Blink, but building a file-backed tree only for this bounded callback is
+unnecessary. The callback cannot retain the snapshot or mutate the
+borrowed connection. A future callback rebuilds rather than reusing
+stale state.
+Optional uniqueness validation rejects duplicate nonnull keys before any
+snapshot is exposed, while multiple NULLs do not conflict.
+This validates one snapshot only; it does not establish a SQL constraint
+on future writes. Ordinary NULL predicates return no lookup keys. Lookups
+return ordered integer PKs using the checked fixed-scale key range; canonical locator
+admission rejects malformed or duplicate locators. SQL secondary index
+DDL, indexed mutations, durable index sidecars, and optimizer use remain
+unsupported until authoritative lifecycle integration is qualified.
