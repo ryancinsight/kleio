@@ -141,9 +141,28 @@ values. Comparisons are exact, never routed through binary float. WHERE
 keeps only TRUE; ordinary comparisons involving NULL are UNKNOWN and
 exclude the row. IS NULL and IS NOT NULL require literal NULL syntax.
 Other primary-key predicates retain the existing admission contract.
-Compound and mixed-type comparisons, column-to-column comparisons, SQL
-ORDER BY, decimal PK/UNIQUE/index, rounded numeric coercion, and arbitrary
+Compound and mixed-type comparisons, column-to-column comparisons,
+decimal PK/UNIQUE/index, rounded numeric coercion, and arbitrary
 vendor import remain rejected or unimplemented. Predicate filtering uses
 the shared existing row scan and filter; no decimal index is introduced.
-This does not close #70: versioned source import, decimal query
-ordering/index semantics and hosted qualification are still required.
+
+### Bounded projected ordering
+
+V2 supports ORDER BY on one projected Decimal column, optionally followed
+by a projected integer primary key as a tie-breaker. ASC is default;
+nullable values are last in ASC and first in DESC, following the
+[PostgreSQL 19 ordering defaults](https://www.postgresql.org/docs/19/queries-order.html).
+Each of the two directions is independent. Equal keys retain input order
+with no explicit tie-breaker, but the input scan's order is unspecified and
+is not guaranteed across reopen. Add the primary key to obtain a uniquely
+determined order. Existing result column names, order, and typed values
+are preserved; no hidden sort columns are read or copied into the result.
+
+Sorting materializes at most 100,000 result rows and uses Rust's stable
+slice sort with exact Decimal ordering and bounded auxiliary storage.
+This does not bound the existing underlying storage scan or the byte size
+of text payloads, and it does not implement an external sort. Unsupported
+nonprojected keys, additional expressions, explicit NULLS placement,
+LIMIT, compound query clauses and decimal indexes remain fail-closed.
+This does not close #70: versioned source import, decimal index semantics
+and hosted qualification are still required.

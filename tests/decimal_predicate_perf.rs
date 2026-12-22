@@ -92,3 +92,62 @@ fn server_predicate_v_client_filter() {
         }
     }
 }
+
+#[test]
+#[ignore = "manual native release comparison using synthetic profile"]
+fn server_order_v_client_sort() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v2");
+    let mut db = Connection::open_decimal_transactional(&path).unwrap();
+    db.execute("CREATE TABLE samples (id INTEGER PRIMARY KEY,amount DECIMAL(20,4))").unwrap();
+    db.execute("BEGIN").unwrap();
+    // Many duplicate values and exact signed coefficients, adversarial row
+    // order; tie ordering is explicitly specified on the unique integer key.
+    for id in 0_i64..1024 {
+        let coefficient = i128::from((id * 37) % 61 - 30);
+        let amount = Decimal::from_coefficient(coefficient, 4).unwrap();
+        db.execute_with_params(
+            "INSERT INTO samples VALUES (?,?)",
+            &[Value::Integer(id), Value::Decimal(amount)],
+        )
+        .unwrap();
+    }
+    db.execute("COMMIT").unwrap();
+    let run = |db: &mut Connection, server: bool| {
+        let sql = if server {
+            "SELECT id,amount FROM samples ORDER BY amount,id"
+        } else {
+            "SELECT id,amount FROM samples"
+        };
+        let mut rows = db.query_all(sql).unwrap();
+        if !server {
+            rows.sort_by(|a, b| {
+                let [Value::Integer(ai), Value::Decimal(av)] = a.values.as_slice() else {
+                    panic!("bad row")
+                };
+                let [Value::Integer(bi), Value::Decimal(bv)] = b.values.as_slice() else {
+                    panic!("bad row")
+                };
+                av.cmp(bv).then_with(|| ai.cmp(bi))
+            });
+        }
+        rows.into_iter()
+            .map(|row| {
+                let Value::Integer(id) = row.values[0] else { panic!("bad PK") };
+                id
+            })
+            .collect::<Vec<_>>()
+    };
+    let mut expected: Vec<_> = (0_i64..1024).collect();
+    expected.sort_by_key(|id| ((id * 37) % 61 - 30, *id));
+    for server in [false, true] {
+        assert_eq!(run(&mut db, server), expected);
+    }
+    for pair in 0..6 {
+        for server in [pair % 2 == 1, pair % 2 == 0] {
+            let (rows, ns, allocs, bytes) = measure(|| run(&mut db, server));
+            assert_eq!(rows, expected);
+            eprintln!("server_order={server} rows={} time_ns={ns} allocation_calls={allocs} requested_bytes={bytes}", rows.len());
+        }
+    }
+}
