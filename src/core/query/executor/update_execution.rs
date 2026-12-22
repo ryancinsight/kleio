@@ -199,6 +199,45 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
             OxidbError::Execution(format!("Table '{source_table_name}' not found for UPDATE."))
         })?;
         let schema = schema_arc.as_ref();
+        // Validate the complete target set before changing the first row.
+        // An assignment here is one literal shared by every selected row.
+        let mut assigned = HashSet::new();
+        for assignment in &assignments_cmd {
+            let column =
+                schema.columns.iter().find(|col| col.name == assignment.column).ok_or_else(
+                    || OxidbError::ConstraintViolation("Unknown UPDATE column".into()),
+                )?;
+            if !assigned.insert(&column.name) {
+                return Err(OxidbError::ConstraintViolation("Duplicate UPDATE column".into()));
+            }
+            let value = &assignment.value;
+            if value == &DataType::Null && !column.is_nullable {
+                return Err(OxidbError::ConstraintViolation("NOT NULL constraint failed".into()));
+            }
+            if column.is_primary_key
+                && keys_to_update.iter().any(|key| {
+                    super::utils::legacy_sql_primary_key(&source_table_name, &column.name, value)
+                        != *key
+                })
+            {
+                return Err(OxidbError::NotImplemented {
+                    feature: "Legacy PRIMARY KEY relocation requires a reviewed migration".into(),
+                });
+            }
+            if column.is_unique && value != &DataType::Null {
+                if keys_to_update.len() > 1 {
+                    return Err(OxidbError::ConstraintViolation(
+                        "UPDATE would duplicate a UNIQUE value across rows".into(),
+                    ));
+                }
+                self.check_uniqueness(
+                    &source_table_name,
+                    &column.name,
+                    value,
+                    keys_to_update.first(),
+                )?;
+            }
+        }
 
         for key in keys_to_update {
             let current_op_tx_id: TransactionId;

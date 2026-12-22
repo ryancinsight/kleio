@@ -55,19 +55,52 @@ impl<S: KeyValueStore<Key, Vec<u8>> + 'static> ExecutionOperator for TableScanOp
 
         let table_name = self.table_name.clone();
         let schema = self.schema.clone();
+        let primary =
+            schema.columns.iter().find(|col| col.is_primary_key).map(|col| col.name.clone());
+        if primary.as_deref() == Some("_kv_key") || table_name.contains("_pk_") {
+            return Err(OxidbError::Storage(
+                "Ambiguous legacy table namespace; migrate reviewed snapshot".into(),
+            ));
+        }
+        let prefix = primary
+            .as_ref()
+            .map_or_else(|| format!("{table_name}_"), |col| format!("{table_name}_pk_{col}_"));
         let iterator = all_kvs.into_iter().filter_map(move |(key_bytes, value_bytes)| {
             // Filter out schema keys (and potentially other internal metadata)
             if key_bytes.starts_with(b"_schema_") {
                 return None; // Skip schema entries
             }
 
-            // Filter by table name - keys should start with the table name
-            let key_str = String::from_utf8_lossy(&key_bytes);
-            if !key_str.starts_with(&table_name) {
-                return None; // Skip entries from other tables
+            // Exact schema-owned locator prefix, not a bare table-name prefix.
+            let Some(suffix) = key_bytes.strip_prefix(prefix.as_bytes()) else {
+                return None;
+            };
+            if primary.is_none()
+                && std::str::from_utf8(suffix)
+                    .ok()
+                    .and_then(|s| uuid::Uuid::parse_str(s).ok())
+                    .is_none()
+            {
+                return None;
             }
-
-            Some(sql_row::hydrate(&key_bytes, &value_bytes, &schema))
+            Some(sql_row::hydrate(&key_bytes, &value_bytes, &schema).and_then(|row| {
+                if let Some((index, col)) =
+                    schema.columns.iter().enumerate().find(|(_, col)| col.is_primary_key)
+                {
+                    if row.get(index).is_none_or(|value| {
+                        crate::core::query::executor::utils::legacy_sql_primary_key(
+                            &table_name,
+                            &col.name,
+                            value,
+                        ) != key_bytes
+                    }) {
+                        return Err(OxidbError::Storage(
+                            "Row locator disagrees with its SQL primary key".into(),
+                        ));
+                    }
+                }
+                Ok(row)
+            }))
         });
 
         Ok(Box::new(iterator))

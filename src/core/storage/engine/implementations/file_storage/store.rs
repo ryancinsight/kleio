@@ -41,6 +41,7 @@ pub struct SimpleFileKvStore {
     wal_healthy: AtomicBool,
     next_recovered_lsn: u64,
     lease: Option<std::fs::File>,
+    preserve_on_drop: bool,
 }
 
 impl SimpleFileKvStore {
@@ -85,6 +86,7 @@ impl SimpleFileKvStore {
             wal_healthy: AtomicBool::new(!recovered.invalid_tail),
             next_recovered_lsn: recovered.next_lsn,
             lease: None,
+            preserve_on_drop: false,
         })
     }
 
@@ -310,6 +312,9 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
             self.committed.iter().chain(&self.retired_uncommitted).copied().max().unwrap_or(0);
         (self.committed.iter().copied().collect(), high.saturating_add(1))
     }
+    fn preserve_original_on_failed_open(&mut self) {
+        self.preserve_on_drop = true;
+    }
     fn supports_physical_decisions(&self) -> bool {
         true
     }
@@ -436,7 +441,7 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
 impl Drop for SimpleFileKvStore {
     fn drop(&mut self) {
         // The leased profile recovers solely from its retained WAL.
-        if self.lease.is_some() {
+        if self.lease.is_some() || self.preserve_on_drop {
             return;
         }
         // The save_data_to_disk function (now in persistence module) should handle WAL clearing.

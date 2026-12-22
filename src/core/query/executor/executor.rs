@@ -69,14 +69,32 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
     }
 
     fn construct(
-        store: S,
+        mut store: S,
         index_base_path: PathBuf,
         transaction_manager: TransactionManager,
         log_manager: Arc<LogManager>,
         physical_authority: bool,
     ) -> Result<Self, OxidbError> {
-        let mut index_manager =
-            IndexManager::new_with_auto_discovery(index_base_path, !physical_authority)?;
+        let recovered = if !physical_authority && store.supports_physical_decisions() {
+            let committed = transaction_manager
+                .get_committed_tx_ids_snapshot()
+                .into_iter()
+                .map(|id| id.0)
+                .collect();
+            match super::legacy_indexes::recover(&store, index_base_path.clone(), &committed) {
+                Ok(indexes) => indexes,
+                Err(error) => {
+                    store.preserve_original_on_failed_open();
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
+        let mut index_manager = match recovered {
+            Some(indexes) => indexes,
+            None => IndexManager::new_with_auto_discovery(index_base_path, !physical_authority)?,
+        };
         if index_manager.get_index(DEFAULT_VALUE_INDEX_NAME).is_none() {
             if physical_authority {
                 index_manager.create_empty_hash_index(DEFAULT_VALUE_INDEX_NAME.into())?;
@@ -362,16 +380,93 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         self.execute_command(command)
     }
 
-    /// Check uniqueness constraint for column values
+    /// Check constraints against visible row data, never against possibly stale
+    /// derived index files. Canonical integer locators are checked directly;
+    /// secondary uniqueness uses the exact table namespace.
     pub fn check_uniqueness(
         &mut self,
-        _table_name: &str,
-        _column_name: &str,
-        _value: &crate::core::types::DataType,
-        _exclude_key: Option<&Vec<u8>>,
+        table_name: &str,
+        column_name: &str,
+        value: &crate::core::types::DataType,
+        exclude_key: Option<&Vec<u8>>,
     ) -> Result<bool, OxidbError> {
-        // Implementation placeholder for uniqueness checking
-        // Would scan existing data to verify no duplicates exist
+        use crate::core::common::types::ColumnType;
+        use crate::core::types::DataType;
+        let schema = self
+            .get_table_schema(table_name)?
+            .ok_or_else(|| OxidbError::TableNotFound(table_name.into()))?;
+        let column = schema
+            .columns
+            .iter()
+            .find(|c| c.name == column_name)
+            .ok_or_else(|| OxidbError::ConstraintViolation("Unknown UNIQUE column".into()))?;
+        let Some(primary) = schema.columns.iter().find(|c| c.is_primary_key) else {
+            return Err(OxidbError::NotImplemented {
+                feature: "UNIQUE requires a recoverable primary row locator".into(),
+            });
+        };
+        let violation = || {
+            OxidbError::ConstraintViolation(format!(
+                "UNIQUE constraint failed: {table_name}.{column_name}"
+            ))
+        };
+        if !super::utils::unambiguous_legacy_namespace(table_name, &primary.name) {
+            return Err(OxidbError::NotImplemented {
+                feature: "Ambiguous legacy SQL namespace; use a reviewed migration".into(),
+            });
+        }
+        if column.is_primary_key {
+            if !super::profile_rows::profile_value_matches(&column.data_type, value)
+                || value == &DataType::Null
+            {
+                return Err(violation());
+            }
+            // Text keys may collide under the historical codec; never overwrite
+            // an occupied locator, even if its stored type/value differs.
+            let key = super::utils::legacy_sql_primary_key(table_name, column_name, value);
+            if exclude_key != Some(&key) && self.get(&key)?.is_some() {
+                return Err(violation());
+            }
+            return Ok(true);
+        }
+        if value == &DataType::Null {
+            return Ok(true);
+        }
+        if primary.data_type != ColumnType::Integer
+            || !super::profile_rows::profile_value_matches(&column.data_type, value)
+            || schema
+                .columns
+                .iter()
+                .any(|col| !matches!(col.data_type, ColumnType::Integer | ColumnType::Text))
+        {
+            return Err(OxidbError::NotImplemented {
+                feature: "Secondary UNIQUE requires a canonical integer primary key; migrate the legacy database".into(),
+            });
+        }
+        let snapshot =
+            self.transaction_manager.current_active_transaction_id().map_or(0, |id| id.0);
+        let committed = self
+            .transaction_manager
+            .get_committed_tx_ids_snapshot()
+            .into_iter()
+            .map(|id| id.0)
+            .collect();
+        let prefix = format!("{table_name}_pk_");
+        let store =
+            self.store.read().map_err(|e| OxidbError::LockTimeout(format!("store read: {e}")))?;
+        let schemas =
+            std::collections::BTreeMap::from([(table_name.to_owned(), schema.as_ref().clone())]);
+        let column_index =
+            schema.columns.iter().position(|col| col.name == column_name).ok_or_else(violation)?;
+        for (key, bytes) in store.scan_visible(snapshot, &committed)? {
+            if !key.starts_with(prefix.as_bytes()) {
+                continue;
+            }
+            let (_, _, values) = super::profile_rows::decode_profile_row(&key, &bytes, &schemas)?;
+            if exclude_key != Some(&key) && values.get(column_index) == Some(value) {
+                return Err(violation());
+            }
+        }
         Ok(true)
     }
 }

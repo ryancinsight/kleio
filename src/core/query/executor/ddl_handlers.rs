@@ -26,6 +26,30 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
             return Err(OxidbError::AlreadyExists { name: format!("Table '{table_name}'") });
         }
 
+        // The old index naming convention is not injective when identifiers
+        // contain underscores. Reject collisions before writing any schema.
+        let mut names = std::collections::HashSet::new();
+        let manager = self
+            .index_manager
+            .read()
+            .map_err(|e| OxidbError::LockTimeout(format!("index read: {e}")))?;
+        for col in &columns {
+            if !super::utils::unambiguous_legacy_namespace(&table_name, &col.name)
+                || !names.insert(&col.name)
+            {
+                return Err(OxidbError::ConstraintViolation(
+                    "Ambiguous or duplicate SQL identifier".into(),
+                ));
+            }
+            if (col.is_primary_key || col.is_unique)
+                && manager.get_index(&format!("idx_{table_name}_{}", col.name)).is_some()
+            {
+                return Err(OxidbError::ConstraintViolation(
+                    "SQL index namespace already occupied".into(),
+                ));
+            }
+        }
+        drop(manager);
         let schema_to_store = crate::core::types::schema::Schema::new(columns);
 
         // Serialize the Schema object. Assuming JSON serialization for now.

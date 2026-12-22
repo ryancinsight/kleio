@@ -141,6 +141,8 @@ pub trait KeyValueStore<K, V>: Send + Sync + 'static {
         Err(OxidbError::NotImplemented { feature: "Physical checkpoint".into() })
     }
 
+    /// Failed admission must not publish or checkpoint the input database.
+    fn preserve_original_on_failed_open(&mut self) {}
     /// Whether explicit decisions retire nonzero transaction versions and
     /// rollback discards all versions/expirations of that transaction in
     /// memory before returning success. For persistent stores, successful

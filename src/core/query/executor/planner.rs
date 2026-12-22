@@ -68,11 +68,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
                     snapshot_id,
                     committed_ids,
                 );
-                let operator = if let ScanShape::SqlRow = scan_shape {
-                    operator.with_snapshot_visibility()
-                } else {
-                    operator
-                };
+                let operator = operator.with_snapshot_visibility();
                 Ok(Box::new(operator))
             }
             QueryPlanNode::IndexScan { index_name, table_name, alias: _, scan_condition } => {
