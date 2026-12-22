@@ -1,6 +1,8 @@
 mod decimal_snapshot;
 pub use decimal_snapshot::DecimalIndexSnapshot;
 mod migration;
+mod vendor_import;
+pub use vendor_import::VendorMigrationReceipt;
 mod profile_admission;
 pub use migration::LegacyMigrationReceipt;
 
