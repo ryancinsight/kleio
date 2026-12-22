@@ -12,12 +12,22 @@ use std::collections::{HashMap, HashSet}; // Added HashSet
 #[derive(Debug, Default)] // Added Default
 pub struct InMemoryKvStore {
     pub(super) data: HashMap<Vec<u8>, Vec<VersionedValue<Vec<u8>>>>, // Made pub(super) for GC tests
+    retired: HashSet<u64>,
 }
 
 impl InMemoryKvStore {
     #[must_use]
     pub fn new() -> Self {
-        Self { data: HashMap::new() }
+        Self::default()
+    }
+}
+
+impl InMemoryKvStore {
+    fn check_transaction(&self, id: u64) -> Result<(), OxidbError> {
+        if id != 0 && self.retired.contains(&id) {
+            return Err(OxidbError::Transaction("Transaction ID has already been retired".into()));
+        }
+        Ok(())
     }
 }
 
@@ -29,6 +39,7 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for InMemoryKvStore {
         transaction: &Transaction,
         _lsn: Lsn, // Added _lsn, unused in this implementation
     ) -> Result<(), OxidbError> {
+        self.check_transaction(transaction.id.0)?;
         let versions = self.data.entry(key).or_default();
         // Mark the latest existing visible version (if any) as expired by this transaction.
         for version in versions.iter_mut().rev() {
@@ -63,6 +74,7 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for InMemoryKvStore {
         _lsn: Lsn, // _lsn is unused in InMemoryKvStore but required by trait
         committed_ids: &HashSet<u64>, // Added committed_ids
     ) -> Result<bool, OxidbError> {
+        self.check_transaction(transaction.id.0)?;
         let Some(versions) = self.data.get_mut(key) else {
             return Ok(false);
         };
@@ -81,11 +93,23 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for InMemoryKvStore {
     }
 
     fn log_wal_entry(&mut self, entry: &WalEntry) -> Result<(), OxidbError> {
-        if let WalEntry::TransactionRollback { transaction_id, .. } = entry {
-            if *transaction_id != 0 {
-                discard_aborted_versions(&mut self.data, *transaction_id);
+        let (id, aborted) = match entry {
+            WalEntry::TransactionCommit { transaction_id, .. } => (*transaction_id, false),
+            WalEntry::TransactionRollback { transaction_id, .. } => (*transaction_id, true),
+            _ => {
+                return Err(OxidbError::Transaction("Use store put/delete for data records".into()))
             }
+        };
+        if id == 0 {
+            return Err(OxidbError::Transaction(
+                "Transaction zero does not admit explicit decision markers".into(),
+            ));
         }
+        self.check_transaction(id)?;
+        if aborted {
+            discard_aborted_versions(&mut self.data, id);
+        }
+        self.retired.insert(id);
         Ok(())
     }
 

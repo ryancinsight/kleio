@@ -1014,7 +1014,7 @@ fn test_delete_atomicity_wal_failure() {
     assert!(!wal_path.exists());
     // Create a file at the WAL path to simulate a permission/access issue
     // instead of a directory, which would cause file open failures
-    std::fs::write(&wal_path, b"dummy_content").unwrap();
+    std::fs::write(&wal_path, b"").unwrap();
     // Make the file read-only to simulate a write permission failure
     let mut perms = std::fs::metadata(&wal_path).unwrap().permissions();
     perms.set_readonly(true);
@@ -1431,4 +1431,153 @@ fn committed_row_survives_uncommitted_delete_and_clean_close() {
     assert!(!derive_wal_path(&path).exists());
     let checkpointed = SimpleFileKvStore::new(&path).unwrap();
     assert_eq!(checkpointed.get(&key, 0, &HashSet::new()).unwrap(), Some(b"updated".to_vec()));
+}
+
+#[test]
+fn committed_id_cannot_be_reused_or_reversed_after_checkpoint() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("commit-retirement.db");
+    let key = b"row".to_vec();
+    let tx = Transaction::new(TransactionId(1));
+    let committed = HashSet::from([1]);
+    let mut store = SimpleFileKvStore::new(&path).unwrap();
+    store.put(key.clone(), b"original".to_vec(), &tx, 1).unwrap();
+    store.log_wal_entry(&WalEntry::TransactionCommit { lsn: 2, transaction_id: 1 }).unwrap();
+    let wal_path = derive_wal_path(&path);
+    let wal_before = read(&wal_path).unwrap();
+    assert!(matches!(
+        store.log_wal_entry(&WalEntry::TransactionRollback { lsn: 3, transaction_id: 1 }),
+        Err(OxidbError::Transaction(_))
+    ));
+    assert!(matches!(
+        store.log_wal_entry(&WalEntry::TransactionCommit { lsn: 3, transaction_id: 1 }),
+        Err(OxidbError::Transaction(_))
+    ));
+    assert_eq!(read(&wal_path).unwrap(), wal_before);
+    let crash_path = dir.path().join("committed-before-checkpoint.db");
+    std::fs::copy(&wal_path, derive_wal_path(&crash_path)).unwrap();
+    let mut recovered = SimpleFileKvStore::new(&crash_path).unwrap();
+    assert!(matches!(
+        recovered.put(key.clone(), b"reused".to_vec(), &tx, 3),
+        Err(OxidbError::Transaction(_))
+    ));
+    assert_eq!(recovered.get(&key, 0, &committed).unwrap(), Some(b"original".to_vec()));
+    assert_eq!(read(derive_wal_path(&crash_path)).unwrap(), wal_before);
+    drop(recovered);
+    store.persist().unwrap();
+    let checkpoint = read(&path).unwrap();
+    assert!(matches!(
+        store.put(key.clone(), b"reused".to_vec(), &tx, 3),
+        Err(OxidbError::Transaction(_))
+    ));
+    assert!(matches!(store.delete(&key, &tx, 4, &committed), Err(OxidbError::Transaction(_))));
+    assert!(matches!(
+        store.log_wal_entry(&WalEntry::TransactionRollback { lsn: 5, transaction_id: 1 }),
+        Err(OxidbError::Transaction(_))
+    ));
+    assert_eq!(store.get(&key, 0, &committed).unwrap(), Some(b"original".to_vec()));
+    assert!(!derive_wal_path(&path).exists());
+    assert_eq!(read(&path).unwrap(), checkpoint);
+}
+
+#[test]
+fn terminal_and_abandoned_wal_ids_remain_retired_on_recovery() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("retired.db");
+    let key = b"row".to_vec();
+    let tx1 = Transaction::new(TransactionId(1));
+    let tx2 = Transaction::new(TransactionId(2));
+    let committed = HashSet::new();
+    let mut store = SimpleFileKvStore::new(&path).unwrap();
+    store.put(key.clone(), b"rolled-back".to_vec(), &tx1, 1).unwrap();
+    store.log_wal_entry(&WalEntry::TransactionRollback { lsn: 2, transaction_id: 1 }).unwrap();
+    let wal = derive_wal_path(&path);
+    let before = read(&wal).unwrap();
+    assert!(matches!(
+        store.put(key.clone(), b"reused".to_vec(), &tx1, 3),
+        Err(OxidbError::Transaction(_))
+    ));
+    assert!(matches!(
+        store.log_wal_entry(&WalEntry::TransactionCommit { lsn: 4, transaction_id: 1 }),
+        Err(OxidbError::Transaction(_))
+    ));
+    assert_eq!(read(&wal).unwrap(), before);
+    store.put(key.clone(), b"abandoned".to_vec(), &tx2, 5).unwrap();
+    drop(store);
+    let mut reopened = SimpleFileKvStore::new(&path).unwrap();
+    assert_eq!(reopened.get(&key, 0, &committed).unwrap(), None);
+    let before = read(&wal).unwrap();
+    for tx in [tx1, tx2] {
+        assert!(matches!(
+            reopened.put(key.clone(), b"reused".to_vec(), &tx, 6),
+            Err(OxidbError::Transaction(_))
+        ));
+        assert!(matches!(
+            reopened
+                .log_wal_entry(&WalEntry::TransactionCommit { lsn: 7, transaction_id: tx.id.0 }),
+            Err(OxidbError::Transaction(_))
+        ));
+    }
+    assert_eq!(read(&wal).unwrap(), before);
+    reopened.put(key.clone(), b"fresh".to_vec(), &Transaction::new(TransactionId(3)), 8).unwrap();
+    reopened.log_wal_entry(&WalEntry::TransactionCommit { lsn: 9, transaction_id: 3 }).unwrap();
+    drop(reopened);
+    let recovered = SimpleFileKvStore::new(&path).unwrap();
+    assert_eq!(recovered.get(&key, 0, &HashSet::new()).unwrap(), Some(b"fresh".to_vec()));
+}
+
+#[test]
+fn invalid_wal_tail_preserves_readable_prefix_without_acknowledging_writes() {
+    for tail in [b"\xff".as_slice(), &[0x03, 0x05, 0x11][..]] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("tail.db");
+        let key = b"seed".to_vec();
+        let writer = WalWriter::new(&path);
+        writer
+            .log_entry(&WalEntry::Put {
+                lsn: 1,
+                transaction_id: 0,
+                key: key.clone(),
+                value: b"safe".to_vec(),
+            })
+            .unwrap();
+        let wal_path = derive_wal_path(&path);
+        let mut wal = OpenOptions::new().append(true).open(&wal_path).unwrap();
+        wal.write_all(tail).unwrap();
+        wal.sync_all().unwrap();
+        drop(wal);
+        let before = read(&wal_path).unwrap();
+        let mut store = SimpleFileKvStore::new(&path).unwrap();
+        assert_eq!(store.get(&key, 0, &HashSet::new()).unwrap(), Some(b"safe".to_vec()));
+        assert!(store
+            .put(b"new".to_vec(), b"lost".to_vec(), &Transaction::new(TransactionId(0)), 2)
+            .is_err());
+        assert!(store.persist().is_err());
+        drop(store);
+        assert_eq!(read(&wal_path).unwrap(), before);
+        assert!(!path.exists());
+        assert!(!path.with_extension("tmp").exists());
+    }
+}
+
+#[test]
+fn failed_wal_unlink_reports_checkpoint_failure_and_poisons_writer() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("unlink.db");
+    let key = b"row".to_vec();
+    let tx0 = Transaction::new(TransactionId(0));
+    let mut store = SimpleFileKvStore::new(&path).unwrap();
+    store.put(key.clone(), b"safe".to_vec(), &tx0, 1).unwrap();
+    let wal_path = derive_wal_path(&path);
+    let saved = dir.path().join("retained.wal");
+    std::fs::rename(&wal_path, &saved).unwrap();
+    std::fs::create_dir(&wal_path).unwrap();
+    assert!(store.persist().is_err());
+    assert!(store.put(key.clone(), b"not-written".to_vec(), &tx0, 2).is_err());
+    assert!(store.persist().is_err());
+    drop(store);
+    std::fs::remove_dir(&wal_path).unwrap();
+    std::fs::rename(&saved, &wal_path).unwrap();
+    let recovered = SimpleFileKvStore::new(&path).unwrap();
+    assert_eq!(recovered.get(&key, 0, &HashSet::new()).unwrap(), Some(b"safe".to_vec()));
 }

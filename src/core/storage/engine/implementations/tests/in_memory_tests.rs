@@ -212,11 +212,15 @@ fn test_gc_keeps_uncommitted_versions_from_active_transactions() {
 }
 
 #[test]
-fn test_log_wal_entry_is_nop() {
+fn terminal_markers_retire_empty_transaction_ids() {
     let mut store = InMemoryKvStore::new();
     let dummy_lsn = 0; // Dummy LSN for test
     let dummy_wal_entry = WalEntry::TransactionCommit { lsn: dummy_lsn, transaction_id: 1 };
     assert!(store.log_wal_entry(&dummy_wal_entry).is_ok());
+    assert!(store.put(b"stale".to_vec(), b"forbidden".to_vec(), &tx(1), 1).is_err());
+    assert!(store
+        .log_wal_entry(&WalEntry::TransactionRollback { lsn: 2, transaction_id: 1 })
+        .is_err());
 }
 
 // --- Tests for scan ---

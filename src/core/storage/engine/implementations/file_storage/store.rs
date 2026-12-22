@@ -11,6 +11,7 @@ use crate::core::storage::engine::traits::{KeyValueStore, VersionedValue};
 use crate::core::storage::engine::wal::WalWriter;
 use crate::core::transaction::Transaction;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::persistence; // For load_data_from_disk, save_data_to_disk (will be pub(super))
 use super::recovery; // For replay_wal_into_cache (will be pub(super))
@@ -21,7 +22,8 @@ pub struct SimpleFileKvStore {
     pub(super) cache: HashMap<Vec<u8>, Vec<VersionedValue<Vec<u8>>>>, // pub(super)
     pub(super) wal_writer: WalWriter, // pub(super)
     committed: HashSet<u64>,
-    wal_healthy: bool,
+    retired_uncommitted: HashSet<u64>,
+    wal_healthy: AtomicBool,
 }
 
 impl SimpleFileKvStore {
@@ -51,9 +53,16 @@ impl SimpleFileKvStore {
         // load_data_from_disk and replay_wal_into_cache still need the explicitly derived wal_file_path
         // because they operate before the store's wal_writer might have created its file.
         persistence::load_data_from_disk(&path_buf, &wal_file_path, &mut cache)?;
-        let committed = recovery::replay_wal_into_cache(&mut cache, &wal_file_path)?;
+        let recovered = recovery::replay_wal_into_cache(&mut cache, &wal_file_path)?;
 
-        Ok(Self { file_path: path_buf, cache, wal_writer, committed, wal_healthy: true })
+        Ok(Self {
+            file_path: path_buf,
+            cache,
+            wal_writer,
+            committed: recovered.committed,
+            retired_uncommitted: recovered.retired_uncommitted,
+            wal_healthy: AtomicBool::new(!recovered.invalid_tail),
+        })
     }
 
     #[must_use]
@@ -65,9 +74,9 @@ impl SimpleFileKvStore {
     /// This is equivalent to the old `save_to_disk` method.
     pub fn persist(&self) -> Result<(), OxidbError> {
         // Changed
-        if !self.wal_healthy {
+        if !self.wal_healthy.load(Ordering::Acquire) {
             return Err(OxidbError::Storage(
-                "WAL append failed; reopen before checkpointing".into(),
+                "WAL is unhealthy; checkpointing requires successful recovery or repair".into(),
             ));
         }
         let committed = |id| id == 0 || self.committed.contains(&id);
@@ -79,22 +88,41 @@ impl SimpleFileKvStore {
                 "Cannot checkpoint while physical transaction decisions are pending".into(),
             ));
         }
-        persistence::save_data_to_disk(&self.file_path, &self.cache, &self.committed)
+        let result = persistence::save_data_to_disk(&self.file_path, &self.cache, &self.committed);
+        if result.is_err() {
+            self.wal_healthy.store(false, Ordering::Release);
+        }
+        result
     }
 
     fn append_wal(
         &mut self,
         entry: &crate::core::storage::engine::wal::WalEntry,
     ) -> Result<(), OxidbError> {
-        if !self.wal_healthy {
+        if !self.wal_healthy.load(Ordering::Acquire) {
             return Err(OxidbError::Storage(
-                "WAL append failed; reopen before further writes".into(),
+                "WAL is unhealthy; writes require successful recovery or repair".into(),
+            ));
+        }
+        use crate::core::storage::engine::wal::WalEntry;
+        let transaction_id = match entry {
+            WalEntry::Put { transaction_id, .. }
+            | WalEntry::Delete { transaction_id, .. }
+            | WalEntry::TransactionCommit { transaction_id, .. }
+            | WalEntry::TransactionRollback { transaction_id, .. } => *transaction_id,
+        };
+        if transaction_id != 0
+            && (self.committed.contains(&transaction_id)
+                || self.retired_uncommitted.contains(&transaction_id))
+        {
+            return Err(OxidbError::Transaction(
+                "Physical transaction ID has already been retired".into(),
             ));
         }
         if let Err(error) = self.wal_writer.log_entry(entry) {
             // A failed write or sync may already have changed the bytes on disk.
             // Retain the WAL rather than overwrite that uncertain recovery state.
-            self.wal_healthy = false;
+            self.wal_healthy.store(false, Ordering::Release);
             return Err(error);
         }
         Ok(())
@@ -218,6 +246,9 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
                 "Transaction zero does not admit explicit decision markers".into(),
             ));
         }
+        if matches!(entry, WalEntry::Put { .. } | WalEntry::Delete { .. }) {
+            return Err(OxidbError::Transaction("Use store put/delete for data records".into()));
+        }
         // A physical decision takes effect only after its marker has synced.
         self.append_wal(entry)?;
         match entry {
@@ -225,7 +256,7 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
                 self.committed.insert(*transaction_id);
             }
             WalEntry::TransactionRollback { transaction_id, .. } if *transaction_id != 0 => {
-                self.committed.remove(transaction_id);
+                self.retired_uncommitted.insert(*transaction_id);
                 discard_aborted_versions(&mut self.cache, *transaction_id);
             }
             _ => {}

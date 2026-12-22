@@ -2,8 +2,15 @@ use crate::core::common::{traits::DataDeserializer, OxidbError};
 use crate::core::storage::engine::{traits::VersionedValue, wal::WalEntry};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
-use std::io::{BufReader, ErrorKind, Read, Seek};
+use std::io::{BufRead, BufReader, ErrorKind, Read, Seek};
 use std::path::Path;
+
+#[derive(Default)]
+pub(super) struct RecoveredDecisions {
+    pub(super) committed: HashSet<u64>,
+    pub(super) retired_uncommitted: HashSet<u64>,
+    pub(super) invalid_tail: bool,
+}
 
 /// Recover the valid WAL prefix. Decide which transactions to keep before applying
 /// their data records in append order. Legacy LSNs can be repeated or nonmonotonic.
@@ -12,10 +19,12 @@ use std::path::Path;
 pub(super) fn replay_wal_into_cache(
     cache: &mut HashMap<Vec<u8>, Vec<VersionedValue<Vec<u8>>>>,
     wal_file_path: &Path,
-) -> Result<HashSet<u64>, OxidbError> {
+) -> Result<RecoveredDecisions, OxidbError> {
     let wal_file = match File::open(wal_file_path) {
         Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(HashSet::new()),
+        Err(error) if error.kind() == ErrorKind::NotFound => {
+            return Ok(RecoveredDecisions::default())
+        }
         Err(error) => return Err(OxidbError::Io(error)),
     };
     let length = wal_file.metadata()?.len();
@@ -23,28 +32,48 @@ pub(super) fn replay_wal_into_cache(
     let mut committed = HashSet::new();
     let mut rolled_back = HashSet::new();
     let mut valid_records = 0u64;
+    let mut pending = HashSet::new();
+    let mut invalid_tail = false;
 
     // Retain decisions, not row payloads. A truncated or malformed tail cannot supply a decision.
     loop {
+        if reader.fill_buf()?.is_empty() {
+            break;
+        }
         match WalEntry::deserialize(&mut reader) {
             Ok(entry) => {
                 valid_records += 1;
                 match entry {
                     WalEntry::TransactionCommit { transaction_id, .. } => {
                         committed.insert(transaction_id);
+                        pending.remove(&transaction_id);
                     }
                     WalEntry::TransactionRollback { transaction_id, .. } => {
                         rolled_back.insert(transaction_id);
+                        pending.remove(&transaction_id);
                     }
-                    WalEntry::Put { .. } | WalEntry::Delete { .. } => {}
+                    WalEntry::Put { transaction_id, .. }
+                    | WalEntry::Delete { transaction_id, .. } => {
+                        if transaction_id != 0
+                            && !committed.contains(&transaction_id)
+                            && !rolled_back.contains(&transaction_id)
+                        {
+                            pending.insert(transaction_id);
+                        }
+                    }
                 }
             }
-            Err(OxidbError::Io(error)) if error.kind() == ErrorKind::UnexpectedEof => break,
+            Err(OxidbError::Io(error)) if error.kind() == ErrorKind::UnexpectedEof => {
+                invalid_tail = true;
+                break;
+            }
             Err(OxidbError::Deserialization(message)) => {
+                invalid_tail = true;
                 eprintln!("WAL corruption detected: {message}. Recovering the valid prefix.");
                 break;
             }
             Err(error) => {
+                invalid_tail = true;
                 eprintln!("Error reading WAL: {error}. Recovering the valid prefix.");
                 break;
             }
@@ -77,8 +106,10 @@ pub(super) fn replay_wal_into_cache(
     if reader.get_ref().get_ref().metadata()?.len() < length {
         return Err(OxidbError::Storage("Physical WAL was truncated during recovery".into()));
     }
-    committed.retain(|id| !rolled_back.contains(id));
-    Ok(committed)
+    committed.retain(|id| *id != 0 && !rolled_back.contains(id));
+    pending.extend(rolled_back.into_iter().filter(|id| *id != 0));
+    pending.retain(|id| !committed.contains(id));
+    Ok(RecoveredDecisions { committed, retired_uncommitted: pending, invalid_tail })
 }
 
 fn expire_version(
