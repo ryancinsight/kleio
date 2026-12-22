@@ -22,6 +22,7 @@ pub enum Value {
     Vector(Vec<f32>),
     /// Represents a null/missing value
     Null,
+    Decimal(super::Decimal),
 }
 
 impl Value {
@@ -46,6 +47,7 @@ impl Value {
             Self::Blob(_) => ColumnType::Blob,
             Self::Vector(_) => ColumnType::Vector(None), // Or determine dimension if stored
             Self::Null => ColumnType::Null,
+            Self::Decimal(value) => ColumnType::Decimal(value.inferred_type()),
         }
     }
 }
@@ -109,6 +111,7 @@ impl PartialOrd for Value {
                     other => Some(other),
                 }
             }
+            (Self::Decimal(a), Self::Decimal(b)) => a.partial_cmp(b),
             (Self::Text(a), Self::Text(b)) => a.partial_cmp(b),
             (Self::Boolean(a), Self::Boolean(b)) => a.partial_cmp(b),
             (Self::Blob(a), Self::Blob(b)) => a.partial_cmp(b),

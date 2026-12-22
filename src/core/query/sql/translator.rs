@@ -173,6 +173,7 @@ fn translate_statement(
             for ast_col_def in create_ast.columns {
                 let data_type = match ast_col_def.data_type {
                     ast::AstDataType::Integer => ColumnType::Integer,
+                    ast::AstDataType::Decimal(spec) => ColumnType::Decimal(spec),
                     ast::AstDataType::Text => ColumnType::Text,
                     ast::AstDataType::Boolean => ColumnType::Boolean,
                     ast::AstDataType::Float => ColumnType::Float,
@@ -280,6 +281,7 @@ pub fn translate_datatype_to_ast_literal(
     match data_type {
         DataType::String(s) => Ok(ast::AstLiteralValue::String(s.clone())),
         DataType::Integer(i) => Ok(ast::AstLiteralValue::Number(i.to_string())),
+        DataType::Decimal(value)=>Ok(ast::AstLiteralValue::Decimal(*value)),
         DataType::Float(f) => Ok(ast::AstLiteralValue::Number(f.0.to_string())),
         DataType::Boolean(b) => Ok(ast::AstLiteralValue::Boolean(*b)),
         DataType::Null => Ok(ast::AstLiteralValue::Null),
@@ -327,6 +329,7 @@ fn translate_literal(literal: &ast::AstLiteralValue) -> Result<DataType, OxidbEr
             }
         }
         ast::AstLiteralValue::Boolean(b) => Ok(DataType::Boolean(*b)),
+        ast::AstLiteralValue::Decimal(value) => Ok(DataType::Decimal(*value)),
         ast::AstLiteralValue::Null => Ok(DataType::Null),
         ast::AstLiteralValue::Vector(elements_ast) => {
             let mut float_elements = Vec::with_capacity(elements_ast.len());

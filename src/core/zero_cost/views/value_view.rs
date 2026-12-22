@@ -25,6 +25,7 @@ pub enum ValueView<'a> {
     Blob(BytesView<'a>),
     Vector(&'a [f32]),
     Null,
+    Decimal(crate::core::common::types::Decimal),
 }
 
 impl<'a> ValueView<'a> {
@@ -54,6 +55,7 @@ impl<'a> ValueView<'a> {
             Value::Blob(b) => ValueView::Blob(Cow::Borrowed(b)),
             Value::Vector(v) => ValueView::Vector(v),
             Value::Null => ValueView::Null,
+            Value::Decimal(value) => ValueView::Decimal(*value),
         }
     }
 
@@ -157,16 +159,25 @@ impl<'a> ValueView<'a> {
             ValueView::Blob(_) => "Blob",
             ValueView::Vector(_) => "Vector",
             ValueView::Null => "Null",
+            ValueView::Decimal(_) => "Decimal",
         }
     }
 
-    /// Check if the value is numeric (integer or float)
+    /// Obtain an exact Decimal without a float conversion.
+    pub const fn as_decimal(&self) -> Option<crate::core::common::types::Decimal> {
+        match self {
+            Self::Decimal(value) => Some(*value),
+            _ => None,
+        }
+    }
+
+    /// Check if the value is numeric (integer, float, or decimal)
     ///
     /// # Returns
     /// `true` if the value is numeric, `false` otherwise
     #[inline]
     pub const fn is_numeric(&self) -> bool {
-        matches!(self, ValueView::Integer(_) | ValueView::Float(_))
+        matches!(self, ValueView::Integer(_) | ValueView::Float(_) | ValueView::Decimal(_))
     }
 
     /// Check if the value is textual

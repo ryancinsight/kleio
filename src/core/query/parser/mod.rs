@@ -69,15 +69,51 @@ fn parse_query_with_params_mode(
     }
     translate_bound_ast(statement, params)
 }
+/// Retain literal lexemes until the leased DECIMAL profile has its actual
+/// schema. Preserve the existing arity and strict shape checks.
+pub(crate) fn parse_decimal_statement(sql: &str, arity: usize) -> Result<Statement, OxidbError> {
+    let (statement, expected) = parse_statement_mode(sql, true)?;
+    if expected != arity {
+        return Err(OxidbError::InvalidInput {
+            message: format!("Expected {expected} SQL parameters, received {arity}"),
+        });
+    }
+    validate_select_shape(&statement, true)?;
+    Ok(statement)
+}
+
+pub(crate) fn parse_query_decimal_deferred(
+    sql: &str,
+    params: &[crate::core::common::types::Value],
+) -> Result<Command, OxidbError> {
+    Ok(Command::ParameterizedSql {
+        statement: parse_decimal_statement(sql, params.len())?,
+        parameters: params.to_vec(),
+    })
+}
 fn parse_statement(query_str: &str) -> Result<(Statement, usize), OxidbError> {
+    parse_statement_mode(query_str, false)
+}
+fn parse_statement_mode(
+    query_str: &str,
+    decimal_profile: bool,
+) -> Result<(Statement, usize), OxidbError> {
     // Tokenize the query
-    let mut tokenizer = Tokenizer::new(query_str);
+    let mut tokenizer = if decimal_profile {
+        Tokenizer::new_decimal_profile(query_str)
+    } else {
+        Tokenizer::new(query_str)
+    };
     let tokens = tokenizer
         .tokenize()
         .map_err(|e| OxidbError::SqlParsing(format!("SQL tokenizer error: {e}")))?;
 
     // Parse SQL
-    let mut parser = SqlParser::new(tokens);
+    let mut parser = if decimal_profile {
+        SqlParser::new_decimal_profile(tokens)
+    } else {
+        SqlParser::new(tokens)
+    };
     let statement =
         parser.parse().map_err(|e| OxidbError::SqlParsing(format!("SQL parse error: {e}")))?;
 

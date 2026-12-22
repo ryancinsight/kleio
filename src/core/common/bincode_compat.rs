@@ -365,6 +365,11 @@ impl Serialize for Value {
                 5u8.serialize(writer)?;
                 vec.serialize(writer)?;
             }
+            Value::Decimal(value) => {
+                7u8.serialize(writer)?;
+                writer.write_all_oxidb(&value.coefficient().to_le_bytes())?;
+                value.scale().serialize(writer)?;
+            }
             Value::Null => {
                 6u8.serialize(writer)?;
             }
@@ -383,6 +388,17 @@ impl Deserialize for Value {
             4 => Ok(Value::Blob(Vec::<u8>::deserialize(reader)?)),
             5 => Ok(Value::Vector(Vec::<f32>::deserialize(reader)?)),
             6 => Ok(Value::Null),
+            7 => {
+                let mut bytes = [0; 16];
+                reader.read_exact_oxidb(&mut bytes)?;
+                let scale = u8::deserialize(reader)?;
+                crate::core::common::types::Decimal::from_coefficient(
+                    i128::from_le_bytes(bytes),
+                    scale,
+                )
+                .map(Value::Decimal)
+                .map_err(|e| OxidbError::Deserialization(e.to_string()))
+            }
             n => Err(OxidbError::Deserialization(format!("Invalid Value variant: {n}"))),
         }
     }

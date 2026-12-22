@@ -216,6 +216,11 @@ impl Decimal {
         })
     }
 
+    /// Value-level inferred descriptor; declared precision belongs to the catalog.
+    pub const fn inferred_type(self) -> DecimalType {
+        DecimalType { precision: MAX_DECIMAL_PRECISION, scale: self.scale() }
+    }
+
     pub const fn coefficient(self) -> i128 {
         self.coefficient
     }

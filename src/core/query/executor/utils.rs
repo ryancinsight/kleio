@@ -74,6 +74,7 @@ pub fn datatype_to_ast_literal(data_type: &DataType) -> Result<AstLiteralValue, 
     // Changed
     match data_type {
         DataType::Integer(i) => Ok(AstLiteralValue::Number(i.to_string())),
+        DataType::Decimal(value) => Ok(AstLiteralValue::Decimal(*value)),
         DataType::String(s) => Ok(AstLiteralValue::String(s.clone())),
         DataType::Boolean(b) => Ok(AstLiteralValue::Boolean(*b)),
         DataType::Float(f) => Ok(AstLiteralValue::Number(f.0.to_string())), // Consider precision if needed
