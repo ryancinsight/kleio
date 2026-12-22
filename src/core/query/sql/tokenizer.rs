@@ -319,18 +319,16 @@ impl<'a> Tokenizer<'a> {
             if let Some((idx, ch)) = self.chars.peek().copied() {
                 match ch {
                     '=' | '<' | '>' | '!' => {
-                        // Potential multi-char operators later
                         self.chars.next();
-                        // Basic for now, extend for !=, <=, >=
-                        if ch == '!'
-                            && self.chars.peek().is_some_and(|&(_, next_ch)| next_ch == '=')
-                        {
+                        let mut end = idx + 1;
+                        // Only adjacent supported two-character operators combine.
+                        // Keep malformed forms such as `> =`, `==`, and `<>` separate.
+                        if ch != '=' && self.chars.peek().is_some_and(|&(_, next)| next == '=') {
                             self.chars.next();
-                            tokens.push(Token::Operator("!=".to_string()));
-                        } else {
-                            tokens.push(Token::Operator(ch.to_string()));
+                            end += 1;
                         }
-                        self.current_pos = idx + 1; // Update position
+                        tokens.push(Token::Operator(self.input[idx..end].to_string()));
+                        self.current_pos = end;
                     }
                     '(' => {
                         self.chars.next();
