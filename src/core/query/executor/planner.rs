@@ -38,6 +38,36 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
         }
     }
 
+    /// Shared scan/primary-optimizer fallback for SQL mutations.
+    pub(super) fn build_mutation_select_plan(
+        &self,
+        table: &str,
+        condition: Option<&crate::core::query::commands::SqlConditionTree>,
+    ) -> Result<QueryPlanNode, OxidbError> {
+        use crate::core::query::sql::ast::{
+            SelectColumn, SelectStatement, Statement, TableReference,
+        };
+        let condition = condition
+            .map(|condition| {
+                super::select_execution::command_condition_tree_to_ast_condition_tree(
+                    condition, self,
+                )
+            })
+            .transpose()?;
+        let statement = Statement::Select(SelectStatement {
+            columns: vec![SelectColumn::Asterisk],
+            from_clause: TableReference { name: table.into(), alias: None },
+            joins: Vec::new(),
+            condition,
+            group_by: None,
+            having: None,
+            order_by: None,
+            limit: None,
+        });
+        let initial = self.optimizer.build_initial_plan(&statement)?;
+        self.optimizer.optimize_with_indexes(initial, &self.index_manager)
+    }
+
     pub(crate) fn build_execution_tree(
         &self,
         plan: QueryPlanNode,

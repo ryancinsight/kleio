@@ -193,9 +193,9 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
             }
             SelectColumnSpec::Specific(columns) => columns.clone(),
         };
-        // Named Decimal indexes are read access paths only. Active
-        // transaction queries still use the original execution tree for
-        // read-your-writes semantics, and mutations never enter this seam.
+        // Active transaction queries retain the ordinary execution tree for
+        // read-your-writes semantics. Idle mutations independently prepare
+        // complete committed rows before their physical transaction begins.
         if self.decimal_catalog_mode
             && matches!(&select_columns_spec, SelectColumnSpec::Specific(columns) if columns.is_empty())
         {

@@ -35,7 +35,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
         // v3/idle profile before mutation; never route through the ordinary
         // implicit transaction path or legacy index manager.
         if matches!(command, Command::CreateIndex { .. } | Command::DropIndex { .. }) {
-            return command.process_validated(self);
+            return command.process_validated(self, None);
         }
         if self.physical_authority {
             self.validate_transactional_command(&command)?;
@@ -44,7 +44,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
             && matches!(command, Command::Select { .. })
             && self.transaction_manager.current_active_transaction_id().is_none()
         {
-            return command.process_validated(self);
+            return command.process_validated(self, None);
         }
         if !self.physical_authority
             && self.transaction_manager.current_active_transaction_id().is_some_and(|id| id.0 != 0)
@@ -52,6 +52,10 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
         {
             return Err(OxidbError::NotImplemented { feature: "Explicit legacy DDL is not durable; migrate to the leased transactional profile".into() });
         }
+        // Verify the entire indexed selection against authoritative committed
+        // rows before opening an implicit writer. The exclusive leased owner
+        // prevents an intervening commit; explicit transactions always scan.
+        let preselected = self.prepare_named_decimal_mutation(&command)?;
         let mut requires_auto_commit = false;
         let is_transaction_management_command = matches!(
             command,
@@ -73,7 +77,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
 
         // Dispatch only after profile admission and transaction setup.
         // This will call the specific handle_... method in QueryExecutor or logic in processors.rs
-        let result = command.process_validated(self);
+        let result = command.process_validated(self, preselected);
 
         if requires_auto_commit
             || (result.is_err()

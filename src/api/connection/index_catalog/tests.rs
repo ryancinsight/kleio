@@ -215,7 +215,10 @@ fn catalog_crash_worker() {
     ) else {
         return;
     };
-    assert!(matches!(mode.as_str(), "commit" | "abandon" | "create-index" | "drop-index"));
+    assert!(matches!(
+        mode.as_str(),
+        "commit" | "abandon" | "create-index" | "drop-index" | "implicit-indexed"
+    ));
     let path = std::path::PathBuf::from(path);
     let parent = path.parent().unwrap();
     assert_eq!(path.file_name().unwrap(), "profile");
@@ -245,10 +248,34 @@ fn catalog_crash_worker() {
         "drop-index" => {
             db.execute("DROP INDEX AmountIndex").unwrap();
         }
+        "implicit-indexed" => {
+            assert_eq!(
+                db.execute("UPDATE Samples SET amount=1.0000 WHERE amount=9999999999999999.9999")
+                    .unwrap()
+                    .row_count(),
+                1
+            );
+            assert_eq!(
+                db.execute("DELETE FROM Samples WHERE amount=9999999999999999.9998")
+                    .unwrap()
+                    .row_count(),
+                1
+            );
+        }
         _ => {
             db.begin_transaction().unwrap();
-            db.execute("UPDATE Samples SET amount=1.0000 WHERE id=3").unwrap();
-            db.execute("DELETE FROM Samples WHERE id=2").unwrap();
+            assert_eq!(
+                db.execute("UPDATE Samples SET amount=1.0000 WHERE amount=9999999999999999.9999")
+                    .unwrap()
+                    .row_count(),
+                1
+            );
+            assert_eq!(
+                db.execute("DELETE FROM Samples WHERE amount=9999999999999999.9998")
+                    .unwrap()
+                    .row_count(),
+                1
+            );
             if mode == "commit" {
                 db.commit().unwrap();
             }
@@ -260,7 +287,7 @@ fn catalog_crash_worker() {
 
 #[test]
 fn abrupt_commit_and_abandon_rebuild_from_authority() {
-    for mode in ["commit", "abandon"] {
+    for mode in ["commit", "abandon", "implicit-indexed"] {
         let (dir, mut db) = setup();
         let nonce = dir.path().file_name().unwrap().to_str().unwrap();
         std::fs::write(dir.path().join("fixture-marker"), nonce.as_bytes()).unwrap();
@@ -283,7 +310,7 @@ fn abrupt_commit_and_abandon_rebuild_from_authority() {
         assert!(String::from_utf8_lossy(&output.stderr)
             .contains(&format!("SYNTHETIC CATALOG WORKER {mode}")));
         let mut db = Connection::open_indexed_decimal_transactional(&path).unwrap();
-        if mode == "commit" {
+        if mode != "abandon" {
             assert_eq!(ids(&mut db, "SELECT id FROM Samples WHERE amount=1"), [3]);
             assert_eq!(lookup(&db, C::Eq, "1"), vec![3]);
             assert!(lookup(&db, C::Ge, "9999999999999999.9998").is_empty());
@@ -955,6 +982,207 @@ fn indexed_select_matches_active_scan_independent_integer_oracle_and_typed_order
 }
 
 #[test]
+fn indexed_mutations_match_literal_scan_oracle_and_reopen() {
+    use crate::api::types::QueryResult;
+    use crate::core::query::commands::Command;
+    use crate::core::types::DataType;
+    let (dir, mut indexed) = setup();
+    let (scan_dir, mut scan) = setup();
+    let sample_rows = |db: &mut Connection| {
+        let mut rows = db.query_all("SELECT id,amount FROM Samples").unwrap();
+        rows.sort_by_key(|row| match row.values[0] {
+            Value::Integer(id) => id,
+            _ => unreachable!("canonical integer PK"),
+        });
+        rows
+    };
+    indexed.execute("CREATE INDEX AmountIndex ON Samples (amount)").unwrap();
+    let selective = Command::SqlDelete {
+        table_name: "Samples".into(),
+        condition: Some(condition(
+            "amount",
+            "=",
+            DataType::Decimal(exact("9999999999999999.9999")),
+        )),
+    };
+    assert!(indexed.executor.prepare_named_decimal_mutation(&selective).unwrap().is_some());
+    assert!(scan.executor.prepare_named_decimal_mutation(&selective).unwrap().is_none());
+    let commands = [
+        ("UPDATE Samples SET amount=-2.0000 WHERE amount<0", 1),
+        ("UPDATE Samples SET amount=0.0000 WHERE amount>9999999999999999.99985", 1),
+        ("UPDATE Samples SET amount=1.0000 WHERE amount IS NULL", 2),
+        ("UPDATE Samples SET amount=NULL WHERE amount=1", 2),
+        ("UPDATE Samples SET amount=2.0000 WHERE amount=NULL", 0),
+        ("DELETE FROM Samples WHERE amount<=-1", 1),
+        ("DELETE FROM Samples WHERE amount>9999999999999999.99985", 0),
+        ("DELETE FROM Samples WHERE amount=9999999999999999.9998", 1),
+        ("DELETE FROM Samples WHERE amount IS NULL", 2),
+    ];
+    for (sql, count) in commands {
+        assert_eq!(indexed.execute(sql).unwrap(), QueryResult::RowsAffected(count), "{sql}");
+        assert_eq!(scan.execute(sql).unwrap(), QueryResult::RowsAffected(count), "{sql}");
+        assert_eq!(sample_rows(&mut indexed), sample_rows(&mut scan), "{sql}");
+    }
+    let expected = sample_rows(&mut indexed);
+    assert_eq!(expected.len(), 1);
+    assert_eq!(expected[0].values, [Value::Integer(3), Value::Decimal(exact("0.0000"))]);
+    indexed.begin_transaction().unwrap();
+    assert!(indexed.executor.prepare_named_decimal_mutation(&selective).unwrap().is_none());
+    indexed.execute("UPDATE Samples SET amount=5 WHERE amount IS NOT NULL").unwrap();
+    indexed.execute("DELETE FROM Samples WHERE amount=5").unwrap();
+    assert!(sample_rows(&mut indexed).is_empty());
+    indexed.rollback().unwrap();
+    assert_eq!(sample_rows(&mut indexed), expected);
+    // Sibling owner has the same indexed value but must never enter this plan.
+    assert_eq!(
+        indexed.execute("DELETE FROM Samples2 WHERE amount=9999999999999999.9999").unwrap(),
+        QueryResult::RowsAffected(1)
+    );
+    indexed.execute("DROP INDEX AmountIndex").unwrap();
+    assert!(indexed.executor.prepare_named_decimal_mutation(&selective).unwrap().is_none());
+    drop(indexed);
+    drop(scan);
+    let mut indexed =
+        Connection::open_indexed_decimal_transactional(dir.path().join("profile")).unwrap();
+    let mut scan =
+        Connection::open_indexed_decimal_transactional(scan_dir.path().join("profile")).unwrap();
+    assert_eq!(sample_rows(&mut indexed), expected);
+    assert_eq!(sample_rows(&mut scan), expected);
+    assert!(ids(&mut indexed, "SELECT id FROM Samples2").is_empty());
+    assert_eq!(ids(&mut scan, "SELECT id FROM Samples2"), [33]);
+}
+
+#[test]
+fn all_indexed_mutation_comparisons_match_independent_coefficients() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db =
+        Connection::open_indexed_decimal_transactional(dir.path().join("profile")).unwrap();
+    db.execute("CREATE TABLE Ledger (id INTEGER PRIMARY KEY,amount DECIMAL(20,4),memo TEXT)")
+        .unwrap();
+    let high = 99999999999999999999_i128;
+    let fixture = [
+        (i64::MIN, Some(-high)),
+        (-5, Some(-1)),
+        (0, Some(0)),
+        (2, Some(high - 1)),
+        (7, Some(high)),
+        (11, None),
+        (i64::MAX, None),
+    ];
+    let insert = |db: &mut Connection, (id, coef): (i64, Option<i128>)| {
+        let amount =
+            coef.map_or(Value::Null, |n| Value::Decimal(Decimal::from_coefficient(n, 4).unwrap()));
+        db.execute_with_params(
+            "INSERT INTO Ledger VALUES (?,?,?)",
+            &[Value::Integer(id), amount, Value::Text("seed".into())],
+        )
+        .unwrap();
+    };
+    db.begin_transaction().unwrap();
+    for row in fixture {
+        insert(&mut db, row);
+    }
+    db.commit().unwrap();
+    db.execute("CREATE INDEX AmountIndex ON Ledger (amount)").unwrap();
+    let check = |db: &mut Connection, matching: &[i64], deleted: bool| {
+        let rows = db.query_all("SELECT id,amount,memo FROM Ledger").unwrap();
+        let expected = fixture.iter().filter(|(id, _)| !deleted || !matching.contains(id));
+        assert_eq!(rows.len(), expected.clone().count());
+        for &(id, coef) in expected {
+            let row = rows.iter().find(|row| row.values[0] == Value::Integer(id)).unwrap();
+            match (&row.values[1], coef) {
+                (Value::Decimal(value), Some(c)) => {
+                    assert_eq!((value.coefficient(), value.scale()), (c, 4))
+                }
+                (Value::Null, None) => {}
+                _ => panic!("incorrect typed cell"),
+            }
+            assert_eq!(
+                row.values[2],
+                Value::Text(
+                    if !deleted && matching.contains(&id) { "changed" } else { "seed" }.into()
+                )
+            );
+        }
+    };
+    // Compare signed integer numerators on scale five, including thresholds
+    // between representable column values; no reuse of Decimal ordering.
+    for (op, threshold) in [
+        ("=", -10_i128),
+        ("!=", -10),
+        ("<", 0),
+        ("<=", 0),
+        (">", high * 10 - 5),
+        (">=", high * 10 - 10),
+        ("=", high * 10 - 5),
+    ] {
+        let matching: Vec<_> = fixture
+            .iter()
+            .filter_map(|&(id, coef)| {
+                let lhs = coef? * 10;
+                let yes = match op {
+                    "=" => lhs == threshold,
+                    "!=" => lhs != threshold,
+                    "<" => lhs < threshold,
+                    "<=" => lhs <= threshold,
+                    ">" => lhs > threshold,
+                    ">=" => lhs >= threshold,
+                    _ => unreachable!(),
+                };
+                yes.then_some(id)
+            })
+            .collect();
+        let amount = Value::Decimal(Decimal::from_coefficient(threshold, 5).unwrap());
+        let update = format!("UPDATE Ledger SET memo='changed' WHERE amount{op}?");
+        assert_eq!(
+            db.execute_with_params(&update, &[amount.clone()]).unwrap().row_count(),
+            matching.len()
+        );
+        check(&mut db, &matching, false);
+        let reset = format!("UPDATE Ledger SET memo='seed' WHERE amount{op}?");
+        db.execute_with_params(&reset, &[amount.clone()]).unwrap();
+        let delete = format!("DELETE FROM Ledger WHERE amount{op}?");
+        assert_eq!(db.execute_with_params(&delete, &[amount]).unwrap().row_count(), matching.len());
+        check(&mut db, &matching, true);
+        db.begin_transaction().unwrap();
+        for row in fixture {
+            if matching.contains(&row.0) {
+                insert(&mut db, row);
+            }
+        }
+        db.commit().unwrap();
+        check(&mut db, &[], false);
+    }
+}
+#[test]
+fn indexed_mutation_unique_failure_does_not_publish_any_row() {
+    let (dir, mut db) = setup();
+    db.execute("CREATE UNIQUE INDEX AmountIndex ON Samples (amount)").unwrap();
+    let wal = dir.path().join("profile/rows.db.wal");
+    let snapshot = db.query_all("SELECT id,amount FROM Samples ORDER BY amount,id").unwrap();
+    for sql in [
+        "UPDATE Samples SET amount=9999999999999999.9998 WHERE amount=9999999999999999.9999",
+        "UPDATE Samples SET amount=0 WHERE amount IS NULL",
+    ] {
+        assert!(db.execute(sql).is_err(), "{sql}");
+        assert!(db.executor.transaction_manager.current_active_transaction_id().is_none());
+        assert_eq!(
+            db.query_all("SELECT id,amount FROM Samples ORDER BY amount,id").unwrap(),
+            snapshot
+        );
+    }
+    let before = std::fs::read(&wal).unwrap();
+    drop(db);
+    let mut reopened =
+        Connection::open_indexed_decimal_transactional(dir.path().join("profile")).unwrap();
+    assert_eq!(
+        reopened.query_all("SELECT id,amount FROM Samples ORDER BY amount,id").unwrap(),
+        snapshot
+    );
+    assert_eq!(before, std::fs::read(&wal).unwrap());
+}
+
+#[test]
 fn named_select_rejects_grafted_same_owner_old_zero_hit_capsule() {
     let (_dir, mut db) = setup();
     db.execute("DELETE FROM Samples WHERE amount IS NULL").unwrap();
@@ -971,6 +1199,17 @@ fn named_select_rejects_grafted_same_owner_old_zero_hit_capsule() {
     db.executor.decimal_catalog.as_mut().unwrap().swap_committed_capsule_for_test(&mut old);
     assert!(db.query_all("SELECT id FROM Samples WHERE amount=0").is_err());
     assert!(db.query_all("SELECT id FROM Samples WHERE amount IS NOT NULL").is_err());
+    let wal = _dir.path().join("profile/rows.db.wal");
+    let before = std::fs::read(&wal).unwrap();
+    for sql in [
+        "UPDATE Samples SET amount=5 WHERE amount=0",
+        "DELETE FROM Samples WHERE amount=0",
+        "DELETE FROM Samples WHERE amount IS NOT NULL",
+    ] {
+        assert!(db.execute(sql).is_err());
+        assert_eq!(before, std::fs::read(&wal).unwrap());
+        assert!(db.executor.transaction_manager.current_active_transaction_id().is_none());
+    }
     assert!(db.with_named_decimal_index("AmountIndex", |_| Ok(())).is_err());
     db.begin_transaction().unwrap();
     assert_eq!(ids(&mut db, "SELECT id FROM Samples WHERE amount=0"), [8]);
@@ -1003,6 +1242,18 @@ fn named_select_fails_closed_if_authoritative_selected_point_is_missing_or_misma
     let (_dir, mut db) = setup();
     db.execute("CREATE INDEX AmountIndex ON Samples (amount)").unwrap();
     let key = legacy_sql_primary_key("Samples", "id", &DataType::Integer(3));
+    let check_mutation = |db: &mut Connection| {
+        let wal = _dir.path().join("profile/rows.db.wal");
+        let before = std::fs::read(&wal).unwrap();
+        for sql in [
+            "UPDATE Samples SET amount=5 WHERE amount>=9999999999999999.9998",
+            "DELETE FROM Samples WHERE amount>=9999999999999999.9998",
+        ] {
+            assert!(db.execute(sql).is_err());
+            assert_eq!(before, std::fs::read(&wal).unwrap());
+            assert!(db.executor.transaction_manager.current_active_transaction_id().is_none());
+        }
+    };
     // Synthetic test-only storage fault injection: corrupt the authoritative
     // point cache without modifying WAL bytes or the immutable index stamp.
     let original = db
@@ -1013,6 +1264,7 @@ fn named_select_fails_closed_if_authoritative_selected_point_is_missing_or_misma
         .replace_cache_entry_for_test(key.clone(), Vec::new())
         .unwrap();
     assert!(db.query_all("SELECT id FROM Samples WHERE amount=9999999999999999.9999").is_err());
+    check_mutation(&mut db);
     let mut corrupt = original.clone();
     let row = corrupt.last_mut().unwrap();
     let DataType::Map(mut map) = deserialize_data_type(&row.value).unwrap() else {
@@ -1023,6 +1275,7 @@ fn named_select_fails_closed_if_authoritative_selected_point_is_missing_or_misma
     row.value = serialize_data_type(&DataType::Map(map)).unwrap();
     db.executor.store.write().unwrap().replace_cache_entry_for_test(key.clone(), corrupt);
     assert!(db.query_all("SELECT id FROM Samples WHERE amount=9999999999999999.9999").is_err());
+    check_mutation(&mut db);
     let mut wrong_owner = original.clone();
     let row = wrong_owner.last_mut().unwrap();
     let DataType::Map(mut map) = deserialize_data_type(&row.value).unwrap() else {
@@ -1033,6 +1286,7 @@ fn named_select_fails_closed_if_authoritative_selected_point_is_missing_or_misma
     row.value = serialize_data_type(&DataType::Map(map)).unwrap();
     db.executor.store.write().unwrap().replace_cache_entry_for_test(key.clone(), wrong_owner);
     assert!(db.query_all("SELECT id FROM Samples WHERE amount=9999999999999999.9999").is_err());
+    check_mutation(&mut db);
     db.executor.store.write().unwrap().replace_cache_entry_for_test(key, original);
     assert_eq!(ids(&mut db, "SELECT id FROM Samples WHERE amount=9999999999999999.9999"), [3]);
 }

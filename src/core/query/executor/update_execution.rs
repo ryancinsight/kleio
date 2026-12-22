@@ -31,7 +31,8 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
         &mut self,
         source_table_name: String,
         assignments_cmd: Vec<SqlAssignment>,
-        condition_opt: Option<crate::core::query::commands::SqlConditionTree>, // Changed
+        condition_opt: Option<crate::core::query::commands::SqlConditionTree>,
+        preselected: Option<super::decimal_read::ValidatedDecimalRows>,
     ) -> Result<ExecutionResult, OxidbError> {
         let plan_snapshot_id: TransactionId;
         let plan_committed_ids_vec: Vec<TransactionId>;
@@ -49,61 +50,41 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
         let plan_committed_ids_u64_set =
             Arc::new(HashSet::from_iter(plan_committed_ids_vec.iter().map(|&t| t.0)));
 
-        // Convert SqlConditionTree to AST ConditionTree
-        let ast_condition_tree_opt: Option<crate::core::query::sql::ast::ConditionTree> =
-            match condition_opt.as_ref() {
-                Some(sql_cond_tree) => {
-                    Some(super::select_execution::command_condition_tree_to_ast_condition_tree(
-                        sql_cond_tree,
-                        self,
-                    )?)
+        let (mut select_execution_tree, index_predicate) = if let Some(rows) = preselected {
+            let source: Box<dyn crate::core::execution::ExecutionOperator + Send + Sync> =
+                Box::new(rows);
+            (source, None)
+        } else {
+            let optimized_select_plan =
+                self.build_mutation_select_plan(&source_table_name, condition_opt.as_ref())?;
+
+            // SELECT * preserves the source tuple shape. An indexed mutation source
+            // already carries its exact storage key; it is not a projected SQL row.
+            let mut row_source = &optimized_select_plan;
+            while let crate::core::optimizer::QueryPlanNode::Project { input, .. } = row_source {
+                row_source = input;
+            }
+            let index_predicate = match row_source {
+                crate::core::optimizer::QueryPlanNode::IndexScan {
+                    table_name,
+                    scan_condition: Some(predicate),
+                    ..
+                } if table_name == &source_table_name => Some(predicate.clone()),
+                crate::core::optimizer::QueryPlanNode::IndexScan { .. } => {
+                    return Err(OxidbError::Internal(
+                        "Indexed UPDATE has no target predicate".into(),
+                    ));
                 }
-                None => None,
+                _ => None,
             };
 
-        let select_ast = crate::core::query::sql::ast::Statement::Select(
-            crate::core::query::sql::ast::SelectStatement {
-                columns: vec![crate::core::query::sql::ast::SelectColumn::Asterisk],
-                from_clause: crate::core::query::sql::ast::TableReference {
-                    name: source_table_name.clone(),
-                    alias: None,
-                },
-                joins: Vec::new(),
-                condition: ast_condition_tree_opt,
-                group_by: None,
-                having: None,
-                order_by: None,
-                limit: None,
-            },
-        );
-
-        let initial_select_plan = self.optimizer.build_initial_plan(&select_ast)?;
-        let optimized_select_plan =
-            self.optimizer.optimize_with_indexes(initial_select_plan, &self.index_manager)?;
-
-        // SELECT * preserves the source tuple shape. An indexed mutation source
-        // already carries its exact storage key; it is not a projected SQL row.
-        let mut row_source = &optimized_select_plan;
-        while let crate::core::optimizer::QueryPlanNode::Project { input, .. } = row_source {
-            row_source = input;
-        }
-        let index_predicate = match row_source {
-            crate::core::optimizer::QueryPlanNode::IndexScan {
-                table_name,
-                scan_condition: Some(predicate),
-                ..
-            } if table_name == &source_table_name => Some(predicate.clone()),
-            crate::core::optimizer::QueryPlanNode::IndexScan { .. } => {
-                return Err(OxidbError::Internal("Indexed UPDATE has no target predicate".into()));
-            }
-            _ => None,
+            let select_execution_tree = self.build_execution_tree(
+                optimized_select_plan,
+                plan_snapshot_id.0, // Pass u64
+                plan_committed_ids_u64_set,
+            )?;
+            (select_execution_tree, index_predicate)
         };
-
-        let mut select_execution_tree = self.build_execution_tree(
-            optimized_select_plan,
-            plan_snapshot_id.0, // Pass u64
-            plan_committed_ids_u64_set,
-        )?;
         // Get the table schema to find the primary key column
         let schema = self
             .get_table_schema(&source_table_name)?

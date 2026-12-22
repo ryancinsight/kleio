@@ -27,6 +27,7 @@ impl Command {
     pub(super) fn process_validated<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
         &self,
         executor: &mut QueryExecutor<S>,
+        preselected: Option<super::decimal_read::ValidatedDecimalRows>,
     ) -> Result<ExecutionResult, OxidbError> {
         match self {
             Self::BeginTransaction => executor.handle_begin_transaction(),
@@ -39,9 +40,12 @@ impl Command {
                 condition.clone(),
                 order_by.as_deref(),
             ),
-            Self::Update { source, assignments, condition } => {
-                executor.handle_update(source.clone(), assignments.clone(), condition.clone())
-            }
+            Self::Update { source, assignments, condition } => executor.handle_update(
+                source.clone(),
+                assignments.clone(),
+                condition.clone(),
+                preselected,
+            ),
             Self::CreateTable { table_name, columns } => {
                 // Call the actual DDL handler in QueryExecutor
                 executor.handle_create_table(table_name.clone(), columns.clone())
@@ -257,7 +261,7 @@ impl Command {
                 Ok(ExecutionResult::Updated { count: values.len() }) // Return rows affected
             }
             Self::SqlDelete { table_name, condition } => {
-                executor.handle_delete(table_name.clone(), condition.clone())
+                executor.handle_delete(table_name.clone(), condition.clone(), preselected)
             }
             Self::SimilaritySearch {
                 table_name: _table_name,

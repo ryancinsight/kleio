@@ -22,6 +22,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
         &mut self,
         table_name: String,
         condition_opt: Option<crate::core::query::commands::SqlConditionTree>,
+        preselected: Option<super::decimal_read::ValidatedDecimalRows>,
     ) -> Result<ExecutionResult, OxidbError> {
         let plan_snapshot_id: TransactionId;
         let plan_committed_ids_vec: Vec<TransactionId>;
@@ -39,44 +40,20 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
         let plan_committed_ids_u64_set =
             Arc::new(HashSet::from_iter(plan_committed_ids_vec.iter().map(|&t| t.0)));
 
-        // Convert SqlConditionTree to AST ConditionTree
-        let ast_condition_tree_opt: Option<crate::core::query::sql::ast::ConditionTree> =
-            match condition_opt.as_ref() {
-                Some(sql_cond_tree) => {
-                    Some(super::select_execution::command_condition_tree_to_ast_condition_tree(
-                        sql_cond_tree,
-                        self,
-                    )?)
-                }
-                None => None,
+        let select_execution_tree: Box<dyn ExecutionOperator + Send + Sync> =
+            if let Some(rows) = preselected {
+                Box::new(rows)
+            } else {
+                let optimized_select_plan =
+                    self.build_mutation_select_plan(&table_name, condition_opt.as_ref())?;
+
+                self.build_tree(
+                    optimized_select_plan,
+                    plan_snapshot_id.0, // Pass u64
+                    plan_committed_ids_u64_set.clone(),
+                    super::planner::ScanShape::SqlRow,
+                )?
             };
-
-        let select_ast = crate::core::query::sql::ast::Statement::Select(
-            crate::core::query::sql::ast::SelectStatement {
-                columns: vec![crate::core::query::sql::ast::SelectColumn::Asterisk],
-                from_clause: crate::core::query::sql::ast::TableReference {
-                    name: table_name.clone(),
-                    alias: None,
-                },
-                joins: Vec::new(),
-                condition: ast_condition_tree_opt,
-                group_by: None,
-                having: None,
-                order_by: None,
-                limit: None,
-            },
-        );
-
-        let initial_select_plan = self.optimizer.build_initial_plan(&select_ast)?;
-        let optimized_select_plan =
-            self.optimizer.optimize_with_indexes(initial_select_plan, &self.index_manager)?;
-
-        let select_execution_tree = self.build_tree(
-            optimized_select_plan,
-            plan_snapshot_id.0, // Pass u64
-            plan_committed_ids_u64_set.clone(),
-            super::planner::ScanShape::SqlRow,
-        )?;
 
         // Get the table schema to find the primary key column
         let schema_arc = self

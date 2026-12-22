@@ -215,8 +215,8 @@ on future writes. Ordinary NULL predicates return no lookup keys. Lookups
 return ordered integer PKs using the checked fixed-scale key range; canonical locator
 admission rejects malformed or duplicate locators. This v2 callback
 does not install a SQL index; the separate v3 catalog below adds
-authoritative ownership, bounded DDL and committed read-only
-secondary-index access for eligible SELECT predicates.
+authoritative ownership, bounded DDL and committed secondary-index
+access for eligible SELECT and implicit UPDATE/DELETE predicates.
 
 ### Reviewed vendor logical projection import v1
 
@@ -324,7 +324,7 @@ implementation are shared with v2's callback snapshot. Limits are
 bound the derived build, not the whole WAL replay, primary-index rebuild,
 SQL materialization or total peak memory.
 
-The v3 read-access planner automatically selects the committed named
+The v3 committed-access planner automatically selects the named
 index only for a healthy, idle profile and an exact owner table/column
 with one admitted Decimal comparison or NULL predicate. Active
 transactions, absent/inapplicable indexes and other admitted SELECT
@@ -348,8 +348,15 @@ check reject stale or foreign caches before even zero-hit or broad-scan
 decisions. The producing stamp and snapshot are one immutable capsule,
 not independently mutable fields. Missing or mismatched selected rows
 are errors, not silently discarded rows. The index returns at most 1,024 row locators, not a
-bound on total result bytes. UPDATE and DELETE do not route through
-this secondary-index access path. Inline UNIQUE, general index catalog,
+bound on total result bytes. An eligible implicit UPDATE or DELETE
+prevalidates the complete matching set of canonical, unprojected rows
+under that same committed guard before beginning its physical writer.
+Only the existing UPDATE key-validation and DELETE before-image paths
+apply changes, followed by the same commit-time index rebuild,
+uniqueness validation and poison/rollback lifecycle. Explicit active
+transactions and broad/inapplicable predicates retain the ordinary
+scan/primary path. Mutations use the same conservative selection
+threshold, not a guarantee of their optimal cost. Inline UNIQUE, general index catalog,
 arbitrary SQL DDL, concurrent writer or arbitrary vendor parity is not claimed.
 
 Leased opens and staged import destination roots reject established

@@ -1,5 +1,5 @@
-//! Read-only access planner for the bounded leased Decimal catalog.
-//! The generic legacy/mutation optimizer is deliberately not changed.
+//! Committed access planner for the bounded leased Decimal catalog.
+//! Active transactions and broad predicates retain the generic execution path.
 use super::decimal_catalog::DecimalCatalog;
 use super::profile_rows::decode_profile_row_for_schema;
 use super::utils::legacy_sql_primary_key;
@@ -7,10 +7,11 @@ use super::QueryExecutor;
 use crate::core::common::types::ColumnType;
 use crate::core::common::OxidbError;
 use crate::core::execution::operators::{filter::FilterOperator, project::project_tuple};
+use crate::core::execution::{ExecutionOperator, Tuple};
 use crate::core::indexing::{decimal_key::DecimalIndexComparison, decimal_snapshot::DecimalLookup};
 use crate::core::optimizer::Expression;
 use crate::core::query::commands::{
-    ConditionValue, SelectColumnSpec, SqlConditionTree, SqlSimpleCondition,
+    Command, ConditionValue, SelectColumnSpec, SqlConditionTree, SqlSimpleCondition,
 };
 use crate::core::storage::engine::traits::KeyValueStore;
 use crate::core::types::{DataType, Schema};
@@ -24,12 +25,57 @@ enum DecimalReadSelector<'a> {
 }
 
 /// Private access plan, tied to the current committed cache and exact WHERE
-/// predicate. It is never used as an update/delete locator.
+/// predicate. Full verified rows can also feed the existing mutation planner
+/// before an implicit physical transaction starts.
 pub(crate) struct NamedDecimalRead<'a> {
     catalog: &'a DecimalCatalog,
     selector: DecimalReadSelector<'a>,
     count: usize,
     predicate: &'a SqlSimpleCondition,
+}
+
+/// Complete, verified committed rows for exactly one implicit mutation.
+/// Privately constructed before beginning that transaction; consumed once by
+/// the existing UPDATE/DELETE pipeline rather than becoming a new write path.
+pub(crate) struct ValidatedDecimalRows(Option<Vec<Tuple>>);
+
+impl ExecutionOperator for ValidatedDecimalRows {
+    fn execute(
+        &mut self,
+    ) -> Result<Box<dyn Iterator<Item = Result<Tuple, OxidbError>> + Send + Sync>, OxidbError> {
+        let rows = self.0.take().ok_or_else(|| {
+            OxidbError::Internal("Indexed mutation input already consumed".into())
+        })?;
+        Ok(Box::new(rows.into_iter().map(Ok)))
+    }
+}
+
+impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S> {
+    pub(crate) fn prepare_named_decimal_mutation(
+        &self,
+        command: &Command,
+    ) -> Result<Option<ValidatedDecimalRows>, OxidbError> {
+        let (table, condition) = match command {
+            Command::Update { source, condition, .. } => (source, condition),
+            Command::SqlDelete { table_name, condition } => (table_name, condition),
+            _ => return Ok(None),
+        };
+        let Some(plan) = self.plan_named_decimal_read(table, condition.as_ref())? else {
+            return Ok(None);
+        };
+        let schema = self
+            .get_table_schema(table)?
+            .ok_or_else(|| OxidbError::TableNotFound(table.clone()))?;
+        let committed = self
+            .transaction_manager
+            .get_committed_tx_ids_snapshot()
+            .into_iter()
+            .map(|id| id.0)
+            .collect();
+        self.execute_named_decimal_read(plan, &schema, &SelectColumnSpec::All, &committed)
+            .map(|rows| ValidatedDecimalRows(Some(rows)))
+            .map(Some)
+    }
 }
 
 impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
