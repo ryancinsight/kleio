@@ -30,6 +30,10 @@ impl HashIndex {
     ///
     /// The actual index file will be named `[name].[DEFAULT_INDEX_FILE_EXTENSION]`
     /// within the `base_path`.
+    pub(crate) fn new_empty(name: String, base_path: &Path) -> Self {
+        let file_path = base_path.join(format!("{name}.{DEFAULT_INDEX_FILE_EXTENSION}"));
+        Self { name, store: HashMap::new(), file_path }
+    }
     pub fn new(name: String, base_path: &Path) -> Result<Self, OxidbError> {
         // Changed
         let mut file_path = base_path.to_path_buf();

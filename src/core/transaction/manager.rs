@@ -14,7 +14,7 @@ pub struct TransactionManager {
     next_transaction_id: CommonTransactionId,
     pub(crate) current_active_transaction_id: Option<CommonTransactionId>, // Made pub(crate)
     committed_tx_ids: Vec<CommonTransactionId>,
-    wal_writer: WalWriter,
+    wal_writer: Option<WalWriter>,
     log_manager: Arc<LogManager>,
 }
 
@@ -29,7 +29,7 @@ impl Default for TransactionManager {
             next_transaction_id: CommonTransactionId(1), // Initialize with TransactionId struct
             current_active_transaction_id: None,
             committed_tx_ids: Vec::new(),
-            wal_writer,
+            wal_writer: Some(wal_writer),
             log_manager,
         }
     }
@@ -43,11 +43,62 @@ impl TransactionManager {
             next_transaction_id: CommonTransactionId(1), // Initialize with TransactionId struct
             current_active_transaction_id: None,
             committed_tx_ids: Vec::new(),
-            wal_writer,
+            wal_writer: Some(wal_writer),
             log_manager,
         }
     }
 
+    pub(crate) fn new_external(log_manager: Arc<LogManager>) -> Self {
+        Self {
+            active_transactions: HashMap::new(),
+            next_transaction_id: CommonTransactionId(1),
+            current_active_transaction_id: None,
+            committed_tx_ids: Vec::new(),
+            wal_writer: None,
+            log_manager,
+        }
+    }
+    pub(crate) fn initialize_physical_epoch(&mut self, committed: Vec<u64>, next: u64) {
+        self.committed_tx_ids = committed.into_iter().map(CommonTransactionId).collect();
+        self.committed_tx_ids.sort_unstable();
+        self.next_transaction_id = CommonTransactionId(next);
+    }
+
+    /// Begin a metadata-only transaction. Physical WAL owns all durable decisions.
+    pub(crate) fn begin_external(&mut self) -> Result<Transaction, IoError> {
+        if self.wal_writer.is_some()
+            || self.current_active_transaction_id.is_some()
+            || self.next_transaction_id.0 == u64::MAX
+        {
+            return Err(IoError::other("Cannot start nested transaction or exhausted ID epoch"));
+        }
+        let id = self.generate_tx_id();
+        let transaction = Transaction::new(id);
+        self.active_transactions.insert(id, transaction.clone());
+        self.current_active_transaction_id = Some(id);
+        Ok(transaction)
+    }
+
+    /// Finish only after the physical store confirms its durable marker.
+    pub(crate) fn finish_external(
+        &mut self,
+        tx_id: CommonTransactionId,
+        committed: bool,
+    ) -> Result<(), IoError> {
+        if self.wal_writer.is_some() || self.current_active_transaction_id != Some(tx_id) {
+            return Err(IoError::other("Physical decision does not match external transaction"));
+        }
+        let mut transaction = self.take_for_completion(tx_id, "physical decision")?;
+        transaction.set_state(if committed {
+            TransactionState::Committed
+        } else {
+            TransactionState::Aborted
+        });
+        if committed {
+            self.add_committed_tx_id(tx_id);
+        }
+        Ok(())
+    }
     pub fn generate_tx_id(&mut self) -> CommonTransactionId {
         let id = self.next_transaction_id;
         self.next_transaction_id += 1_u64; // Explicitly use u64 for AddAssign
@@ -74,8 +125,14 @@ impl TransactionManager {
         };
         transaction.prev_lsn = lsn;
 
-        self.wal_writer.add_record(&begin_log_record)?; // This can fail
-        self.wal_writer.flush()?; // Ensure WAL is written for tests
+        self.wal_writer
+            .as_mut()
+            .ok_or_else(|| IoError::other("No logical WAL in physical authority"))?
+            .add_record(&begin_log_record)?; // This can fail
+        self.wal_writer
+            .as_mut()
+            .ok_or_else(|| IoError::other("No logical WAL in physical authority"))?
+            .flush()?; // Ensure WAL is written for tests
 
         self.active_transactions.insert(id, transaction.clone());
         self.current_active_transaction_id = Some(id);
@@ -103,7 +160,10 @@ impl TransactionManager {
             let lsn = self.log_manager.next_lsn();
             let begin_log_record = LogRecord::BeginTransaction { lsn, tx_id: transaction.id };
             transaction.prev_lsn = lsn;
-            self.wal_writer.add_record(&begin_log_record)?;
+            self.wal_writer
+                .as_mut()
+                .ok_or_else(|| IoError::other("No logical WAL in physical authority"))?
+                .add_record(&begin_log_record)?;
         } else {
             // For Tx0 (auto-commit), its conceptual "begin" doesn't need a log record in TM's WAL.
             // Its operations will be logged, then a Commit/Rollback for Tx0.
@@ -120,7 +180,7 @@ impl TransactionManager {
 
         // For Tx0 auto-commit, immediate flush might be debated, but for safety/testing:
         // if tx_id == CommonTransactionId(0) { // Flushing moved to execute_command logic if needed
-        //     self.wal_writer.flush()?;
+        //     self.wal_writer.as_mut().ok_or_else(|| IoError::other("No logical WAL in physical authority"))?.flush()?;
         // }
 
         self.active_transactions.insert(tx_id, transaction.clone());
@@ -174,7 +234,10 @@ impl TransactionManager {
         };
 
         // Attempt to write to WAL.
-        self.wal_writer.add_record(&commit_log_record)?;
+        self.wal_writer
+            .as_mut()
+            .ok_or_else(|| IoError::other("No logical WAL in physical authority"))?
+            .add_record(&commit_log_record)?;
 
         // If WAL write is successful, then proceed to update transaction state
         transaction.prev_lsn = lsn; // Update transaction's prev_lsn to this commit record's LSN
@@ -214,8 +277,14 @@ impl TransactionManager {
 
         // Attempt to write to WAL. If this fails, the transaction is still considered aborted locally.
         // The recovery process would handle inconsistencies if the abort record isn't durable.
-        self.wal_writer.add_record(&abort_log_record)?;
-        self.wal_writer.flush()?; // Ensure WAL is written for tests
+        self.wal_writer
+            .as_mut()
+            .ok_or_else(|| IoError::other("No logical WAL in physical authority"))?
+            .add_record(&abort_log_record)?;
+        self.wal_writer
+            .as_mut()
+            .ok_or_else(|| IoError::other("No logical WAL in physical authority"))?
+            .flush()?; // Ensure WAL is written for tests
 
         transaction.prev_lsn = lsn; // Update transaction's prev_lsn to this abort record's LSN
         transaction.set_state(TransactionState::Aborted);

@@ -13,23 +13,7 @@ pub(crate) fn translate_bound_ast<T: BindValue>(
     ast_statement: ast::Statement,
     params: &[T],
 ) -> Result<Command, OxidbError> {
-    // These query shapes are not implemented end to end by the ordinary SELECT executor.
-    // A bound statement must not silently execute with a different predicate or row set.
-    if matches!(&ast_statement, ast::Statement::Select(select) if
-        !select.joins.is_empty()
-        || select.group_by.is_some()
-        || select.having.is_some()
-        || select.order_by.is_some()
-        || select.limit.is_some()
-        || (select.columns.len() > 1
-            && select.columns.iter().any(|col| matches!(col, ast::SelectColumn::Asterisk)))
-        || select.columns.iter().any(|col| matches!(col,
-            ast::SelectColumn::AggregateFunction { .. } | ast::SelectColumn::QualifiedAsterisk(_))))
-    {
-        return Err(OxidbError::NotImplemented {
-            feature: "parameterized SELECT clause".to_string(),
-        });
-    }
+    validate_select_shape(&ast_statement, false)?;
     let mut binder = Binder { params: Some(params), bound: 0 };
     let command = translate_statement(ast_statement, &mut binder)?;
     if binder.bound != params.len() {
@@ -44,6 +28,36 @@ pub(crate) fn translate_bound_ast<T: BindValue>(
     Ok(command)
 }
 
+/// Validate before translation discards syntax not represented by Command.
+/// Legacy unbound parsing is intentionally unchanged. Both parameter binding
+/// and the transactional profile reject query shapes not executed end to end.
+pub(crate) fn validate_select_shape(
+    statement: &ast::Statement,
+    strict_profile: bool,
+) -> Result<(), OxidbError> {
+    if matches!(statement, ast::Statement::Select(select) if
+        !select.joins.is_empty()
+        || select.group_by.is_some()
+        || select.having.is_some()
+        || select.order_by.is_some()
+        || select.limit.is_some()
+        || (strict_profile && select.from_clause.alias.is_some())
+        || (select.columns.len() > 1
+            && select.columns.iter().any(|col| matches!(col, ast::SelectColumn::Asterisk)))
+        || select.columns.iter().any(|col| matches!(col,
+            ast::SelectColumn::AggregateFunction { .. } | ast::SelectColumn::QualifiedAsterisk(_))))
+    {
+        return Err(OxidbError::NotImplemented {
+            feature: if strict_profile {
+                "transactional profile SELECT clause"
+            } else {
+                "parameterized SELECT clause"
+            }
+            .into(),
+        });
+    }
+    Ok(())
+}
 pub(crate) trait BindValue {
     fn to_bound_value(&self) -> DataType;
 }

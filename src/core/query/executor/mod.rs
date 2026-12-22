@@ -16,6 +16,7 @@ pub mod delete_execution; // Added delete_execution
 pub mod executor;
 pub mod planner;
 pub mod processors;
+pub(crate) mod profile_rows;
 pub mod select_execution;
 #[cfg(test)]
 pub mod tests;
