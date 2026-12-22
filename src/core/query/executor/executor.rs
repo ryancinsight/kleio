@@ -363,9 +363,12 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         table_name: String,
         condition: Option<crate::core::query::commands::SqlConditionTree>,
     ) -> Result<crate::core::query::executor::types::ExecutionResult, OxidbError> {
-        // Delegate to the specific DELETE handler in delete_execution.rs
-        // This keeps executor.rs clean and follows separation of concerns
-        self.handle_delete(table_name, condition)
+        // Public SQL entry points must run admission and own exactly one
+        // transaction boundary. The private dispatcher calls handle_delete.
+        self.execute_command(crate::core::query::commands::Command::SqlDelete {
+            table_name,
+            condition,
+        })
     }
 
     /// Parse and bind a SQL statement, then execute the resulting typed command.
@@ -556,6 +559,47 @@ mod tests {
                 crate::core::query::parser::parse_query("DELETE FROM a WHERE id=2").unwrap()
             )
             .is_err());
+    }
+    #[test]
+    fn public_sql_delete_cannot_bypass_admission_or_transaction() {
+        use crate::core::common::types::Decimal;
+        use crate::core::query::commands::{ConditionValue, SqlConditionTree, SqlSimpleCondition};
+        use crate::core::types::DataType;
+        let (mut executor, _dir) = create_test_executor();
+        for sql in [
+            "CREATE TABLE safe (id INTEGER PRIMARY KEY, amount INTEGER)",
+            "INSERT INTO safe VALUES (1,10)",
+        ] {
+            executor
+                .execute_command(crate::core::query::parser::parse_query(sql).unwrap())
+                .unwrap();
+        }
+        let key = super::super::utils::legacy_sql_primary_key("safe", "id", &DataType::Integer(1));
+        let before = executor.get(&key).unwrap().unwrap();
+        let predicate = |value| {
+            Some(SqlConditionTree::Comparison(SqlSimpleCondition {
+                column: "id".into(),
+                operator: "=".into(),
+                value: ConditionValue::Literal(value),
+            }))
+        };
+        assert!(executor
+            .handle_sql_delete(
+                "safe".into(),
+                predicate(DataType::Decimal(Decimal::parse_literal("1.0").unwrap()))
+            )
+            .is_err());
+        assert_eq!(executor.get(&key).unwrap(), Some(before.clone()));
+        executor.execute_command(crate::core::query::commands::Command::BeginTransaction).unwrap();
+        executor.handle_sql_delete("safe".into(), predicate(DataType::Integer(1))).unwrap();
+        assert!(executor.get(&key).unwrap().is_none());
+        executor
+            .execute_command(crate::core::query::commands::Command::RollbackTransaction)
+            .unwrap();
+        assert_eq!(executor.get(&key).unwrap(), Some(before));
+        executor.handle_sql_delete("safe".into(), predicate(DataType::Integer(1))).unwrap();
+        assert!(executor.get(&key).unwrap().is_none());
+        drop(executor);
     }
     #[test]
     fn public_command_processor_cannot_bypass_decimal_admission() {

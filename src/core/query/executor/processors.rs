@@ -250,7 +250,7 @@ impl Command {
                 Ok(ExecutionResult::Updated { count: values.len() }) // Return rows affected
             }
             Self::SqlDelete { table_name, condition } => {
-                executor.handle_sql_delete(table_name.clone(), condition.clone())
+                executor.handle_delete(table_name.clone(), condition.clone())
             }
             Self::SimilaritySearch {
                 table_name: _table_name,

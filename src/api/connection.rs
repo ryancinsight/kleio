@@ -857,6 +857,57 @@ mod tests {
     }
 
     #[test]
+    fn public_delete_wrapper_preserves_leased_decimal_admission_and_wal() -> Result<(), OxidbError>
+    {
+        use crate::core::common::types::Decimal;
+        use crate::core::query::commands::{ConditionValue, SqlConditionTree, SqlSimpleCondition};
+        use crate::core::query::executor::ExecutionResult;
+        use crate::core::types::DataType;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("profile");
+        let mut conn = Connection::open_decimal_transactional(&path)?;
+        conn.execute("CREATE TABLE samples (id INTEGER PRIMARY KEY,amount DECIMAL(20,4))")?;
+        conn.execute("INSERT INTO samples VALUES (1,1.0000),(2,2.0000)")?;
+        let wal = path.join("rows.db.wal");
+        let before = std::fs::read(&wal)?;
+        let condition = |value| {
+            Some(SqlConditionTree::Comparison(SqlSimpleCondition {
+                column: "amount".into(),
+                operator: ">".into(),
+                value: ConditionValue::Literal(value),
+            }))
+        };
+        assert!(conn
+            .executor
+            .handle_sql_delete("samples".into(), condition(DataType::Integer(1)))
+            .is_err());
+        assert_eq!(std::fs::read(&wal)?, before);
+        let threshold = DataType::Decimal(Decimal::parse_literal("1.00001").unwrap());
+        conn.begin_transaction()?;
+        let tx = conn.executor.transaction_manager.current_active_transaction_id();
+        assert!(matches!(tx,Some(id) if id.0!=0));
+        assert_eq!(
+            conn.executor.handle_sql_delete("samples".into(), condition(threshold.clone()))?,
+            ExecutionResult::Updated { count: 1 }
+        );
+        assert_eq!(conn.executor.transaction_manager.current_active_transaction_id(), tx);
+        assert!(conn.query_first("SELECT id FROM samples WHERE id=2")?.is_none());
+        conn.rollback()?;
+        assert!(conn.query_first("SELECT id FROM samples WHERE id=2")?.is_some());
+        assert_eq!(
+            conn.executor.handle_sql_delete("samples".into(), condition(threshold))?,
+            ExecutionResult::Updated { count: 1 }
+        );
+        assert!(conn.executor.transaction_manager.current_active_transaction_id().is_none());
+        assert!(conn.query_first("SELECT id FROM samples WHERE id=2")?.is_none());
+        assert!(std::fs::read(&wal)?.starts_with(&before));
+        drop(conn);
+        let mut conn = Connection::open_decimal_transactional(&path)?;
+        assert!(conn.query_first("SELECT id FROM samples WHERE id=1")?.is_some());
+        assert!(conn.query_first("SELECT id FROM samples WHERE id=2")?.is_none());
+        Ok(())
+    }
+    #[test]
     fn test_parameterized_ast_transaction_uses_one_boundary() -> Result<(), OxidbError> {
         use crate::core::query::commands::Command;
         use crate::core::query::executor::ExecutionResult;
