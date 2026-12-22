@@ -15,7 +15,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut graph = GraphFactory::create_memory_graph()?;
 
     println!("  🏗️  Factory now returns Box<dyn GraphStore> with full capabilities:");
-    println!("     • GraphOperations: CRUD operations (add/get/remove nodes/edges)");
+    println!("     • GraphOperations: add/get/remove nodes and edges");
 
     // Add nodes
     let node1_data = GraphData::new("Person".to_string())
