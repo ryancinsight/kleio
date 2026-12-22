@@ -1,5 +1,7 @@
 # File Server Example - Final Summary
 
+> Historical development notes only. These descriptions do not certify the current demo API, authentication, uploads, downloads, sharing, or persistence. See [the current README](README.md) for the actual mounted routes and security limitations.
+
 ## ✅ Successfully Completed
 
 We successfully created a comprehensive file serving website example using OxiDB with the following components:
