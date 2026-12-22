@@ -166,3 +166,23 @@ nonprojected keys, additional expressions, explicit NULLS placement,
 LIMIT, compound query clauses and decimal indexes remain fail-closed.
 This does not close #70: versioned source import, decimal index semantics
 and hosted qualification are still required.
+### Fixed-scale index-key provider qualification
+
+The lower-level DecimalIndexKeyCodec encodes a validated declared-scale
+coefficient into sixteen sign-flipped big-endian bytes, whose lexicographic
+ordering matches signed coefficient order. Exact decode rejects foreign
+lengths/precision; NULL produces no ordinary comparison key. All six
+ordinary comparison operators translate to zero, one or two disjoint
+inclusive ranges. Negative off-grid thresholds use mathematical floor,
+not truncation toward zero; thresholds outside the declared coefficient
+domain are resolved before scaling can overflow. No index is created by
+the codec and no row/metadata format is changed.
+
+The synthetic tests drive the existing Blink tree provider across splits,
+duplicate nonunique keys, equality/range lookup and persisted reopen. This
+is not a SQL secondary-index implementation: no catalog ownership,
+authoritative rebuild/rollback integration, unique constraint or raw
+foreign index admission is added. The SQL profile still rejects Decimal
+index and uniqueness DDL; an empty ordinary comparison cannot select NULL
+through this codec. SQL index eligibility requires compatible authoritative
+locator and transaction lifecycle changes.
