@@ -300,3 +300,36 @@ fn vendor_corpus_is_preserved_as_typed_sql_payloads_after_reopen() {
         assert_eq!((restored.coefficient(), restored.scale()), (coefficient, scale));
     }
 }
+
+#[test]
+fn decimal_not_null_admission_preserves_committed_rows() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v2");
+    let mut db = Connection::open_decimal_transactional(&path).unwrap();
+    create(&mut db);
+    db.execute("INSERT INTO measures VALUES (1,1.0000,'original')").unwrap();
+    let wal = path.join("rows.db.wal");
+    let before = std::fs::read(&wal).unwrap();
+    for sql in [
+        "INSERT INTO measures VALUES (2,NULL,'bad')",
+        "INSERT INTO measures (id,memo) VALUES (3,'missing')",
+        "UPDATE measures SET amount=NULL WHERE id=1",
+        "INSERT INTO measures VALUES (2,2.0000,'candidate'),(3,NULL,'bad')",
+    ] {
+        assert!(db.execute(sql).is_err(), "{sql}");
+        assert_eq!(amount(&mut db, 1), Some(decimal("1.0000")));
+        assert!(amount(&mut db, 2).is_none());
+        assert!(amount(&mut db, 3).is_none());
+    }
+    assert!(db
+        .execute_with_params("UPDATE measures SET amount=? WHERE id=1", &[Value::Null])
+        .is_err());
+    let after = std::fs::read(&wal).unwrap();
+    assert!(after.starts_with(&before), "existing WAL bytes changed");
+    eprintln!("NOT NULL rejected writes: WAL before={} after={}", before.len(), after.len());
+    drop(db);
+    let mut db = Connection::open_decimal_transactional(&path).unwrap();
+    assert_eq!(amount(&mut db, 1), Some(decimal("1.0000")));
+    assert!(amount(&mut db, 2).is_none());
+    assert!(amount(&mut db, 3).is_none());
+}

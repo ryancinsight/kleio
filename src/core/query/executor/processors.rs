@@ -270,13 +270,10 @@ impl Command {
             Self::DropTable { table_name, if_exists } => {
                 executor.handle_drop_table(table_name.clone(), *if_exists)
             }
-            Self::ParameterizedSql { statement, parameters } => {
-                crate::core::query::sql::translator::translate_bound_ast(
-                    statement.clone(),
-                    parameters,
-                )?
-                .process(executor)
-            }
+            // execute_command must translate and admit bound statements before dispatch.
+            Self::ParameterizedSql { .. } => Err(OxidbError::Execution(
+                "Internal invariant: untranslated parameterized SQL reached dispatcher".into(),
+            )),
         }
     }
 }
