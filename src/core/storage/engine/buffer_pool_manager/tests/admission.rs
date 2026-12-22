@@ -1,0 +1,277 @@
+use super::*;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
+
+#[derive(Debug, PartialEq, Eq)]
+struct PoolState {
+    map: HashMap<CommonPageId, usize>,
+    free: VecDeque<usize>,
+    fifo: VecDeque<usize>,
+    frames: Vec<(Option<CommonPageId>, u32, bool, [u8; PAGE_SIZE])>,
+}
+
+fn snapshot(pool: &BufferPoolManager) -> PoolState {
+    PoolState {
+        map: pool.page_table.clone(),
+        free: pool.free_list.clone(),
+        fifo: pool.replacer_queue.clone(),
+        frames: pool
+            .frames
+            .iter()
+            .map(|frame| {
+                let frame = frame.lock().unwrap();
+                let data = *frame.data.read().unwrap_or_else(|poison| poison.into_inner());
+                (frame.page_id, frame.pin_count, frame.is_dirty, data)
+            })
+            .collect(),
+    }
+}
+
+#[test]
+fn held_guards_fail_fast_before_any_buffer_or_disk_publication() {
+    for mode in [
+        "flush_dirty_write",
+        "fetch_clean_read",
+        "fetch_dirty_read",
+        "fetch_dirty_write",
+        "new_dirty_read",
+        "new_clean_write",
+    ] {
+        let (mut pool, disk, file) = setup_bpm(2);
+        let (old, data) = pool.new_page().unwrap();
+        let dirty = !mode.contains("clean");
+        if dirty {
+            data.write().unwrap()[0] = 42;
+        }
+        pool.unpin_page(old, dirty).unwrap();
+        let (sibling, sibling_data) = pool.new_page().unwrap();
+        sibling_data.write().unwrap()[0] = 77;
+        pool.unpin_page(sibling, true).unwrap();
+        let target = disk.lock().unwrap().allocate_page().unwrap();
+        disk.lock().unwrap().write_page(target, &[99; PAGE_SIZE]).unwrap();
+        let before = snapshot(&pool);
+        let disk_before = std::fs::read(file.path()).unwrap();
+        let pool = Arc::new(Mutex::new(pool));
+
+        let read_guard;
+        let write_guard;
+        if mode.ends_with("read") {
+            read_guard = Some(data.read().unwrap());
+            write_guard = None;
+        } else {
+            write_guard = Some(data.write().unwrap());
+            read_guard = None;
+        }
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (result_tx, result_rx) = mpsc::channel();
+        let worker_pool = Arc::clone(&pool);
+        let worker = std::thread::spawn(move || {
+            let mut pool = worker_pool.lock().unwrap();
+            entered_tx.send(()).unwrap();
+            let start = Instant::now();
+            let result = if mode.starts_with("flush") {
+                pool.flush_page(old)
+            } else if mode.starts_with("new") {
+                pool.new_page().map(|_| ())
+            } else {
+                pool.fetch_page(target).map(|_| ())
+            };
+            result_tx.send((result, start.elapsed())).unwrap();
+        });
+        let entered = entered_rx.recv_timeout(Duration::from_secs(5));
+        let result = result_rx.recv_timeout(Duration::from_secs(2));
+        let disk_while_held = std::fs::read(file.path()).unwrap();
+        // Release before asserting; the watchdog cannot strand a regressed
+        // worker that has accidentally blocked on the page guard.
+        drop(read_guard);
+        drop(write_guard);
+        worker.join().unwrap();
+        assert!(entered.is_ok());
+        let (result, elapsed) = result.expect("operation returned before page-guard release");
+        eprintln!("busy mode={mode} elapsed={elapsed:?}");
+        assert!(matches!(result, Err(OxidbError::LockConflict { .. })), "{mode}: {result:?}");
+        assert_eq!(disk_before, disk_while_held, "disk changed before Busy: {mode}");
+        assert_eq!(disk_before, std::fs::read(file.path()).unwrap(), "disk changed: {mode}");
+
+        let mut pool = pool.lock().unwrap();
+        assert_eq!(snapshot(&pool), before, "metadata, queues, mapping or data changed: {mode}");
+        assert!(Arc::ptr_eq(&pool.frames[before.map[&old]].lock().unwrap().data, &data));
+        if mode.starts_with("flush") {
+            pool.flush_page(old).unwrap();
+            assert!(!pool.frames[before.map[&old]].lock().unwrap().is_dirty);
+            assert_eq!(pool.page_table, before.map);
+            assert_eq!(pool.replacer_queue, before.fifo);
+        } else {
+            let (loaded, arc) = if mode.starts_with("new") {
+                let (id, arc) = pool.new_page().unwrap();
+                assert_eq!(id, CommonPageId(target.0 + 1), "Busy consumed a page ID");
+                assert_eq!(*arc.read().unwrap(), [0; PAGE_SIZE]);
+                (id, arc)
+            } else {
+                let arc = pool.fetch_page(target).unwrap();
+                assert_eq!(*arc.read().unwrap(), [99; PAGE_SIZE]);
+                (target, arc)
+            };
+            assert!(!pool.page_table.contains_key(&old));
+            assert_eq!(pool.page_table[&loaded], before.map[&old]);
+            assert_eq!(pool.replacer_queue, VecDeque::from([before.map[&sibling]]));
+            assert!(Arc::ptr_eq(&arc, &data));
+            assert_eq!(pool.frames[before.map[&old]].lock().unwrap().pin_count, 1);
+            let expected_len =
+                disk_before.len() + if mode.starts_with("new") { PAGE_SIZE } else { 0 };
+            assert_eq!(std::fs::metadata(file.path()).unwrap().len(), expected_len as u64);
+        }
+        let mut bytes = [0u8; PAGE_SIZE];
+        disk.lock().unwrap().read_page(old, &mut bytes).unwrap();
+        assert_eq!(bytes[0], if dirty { 42 } else { 0 });
+        assert_eq!(sibling_data.read().unwrap()[0], 77);
+        assert!(pool.frames[before.map[&sibling]].lock().unwrap().is_dirty);
+    }
+}
+
+#[test]
+fn compatible_dirty_reader_and_clean_writer_flush_semantics_remain() {
+    let (mut pool, disk, _file) = setup_bpm(1);
+    let (page, data) = pool.new_page().unwrap();
+    data.write().unwrap()[0] = 42;
+    pool.unpin_page(page, true).unwrap();
+    let read = data.read().unwrap();
+    pool.flush_page(page).unwrap();
+    assert_eq!(read[0], 42);
+    drop(read);
+    assert!(!pool.frames[pool.page_table[&page]].lock().unwrap().is_dirty);
+    let write = data.write().unwrap();
+    pool.flush_page(page).unwrap(); // clean page needs no data lock
+    drop(write);
+    let mut bytes = [0; PAGE_SIZE];
+    disk.lock().unwrap().read_page(page, &mut bytes).unwrap();
+    assert_eq!(bytes[0], 42);
+}
+
+#[test]
+fn poisoned_page_rejected_without_remap_or_disk_write() {
+    let (mut pool, disk, file) = setup_bpm(1);
+    let (old, data) = pool.new_page().unwrap();
+    data.write().unwrap()[0] = 42;
+    pool.unpin_page(old, true).unwrap();
+    let target = disk.lock().unwrap().allocate_page().unwrap();
+    let victim = Arc::clone(&data);
+    let poison = std::thread::spawn(move || {
+        let _guard = victim.write().unwrap();
+        assert!(false, "synthetic page lock poison");
+    });
+    assert!(poison.join().is_err());
+    let before = snapshot(&pool);
+    let disk_before = std::fs::read(file.path()).unwrap();
+    assert!(matches!(pool.fetch_page(old), Err(OxidbError::Lock(_))));
+    assert!(matches!(pool.fetch_page(target), Err(OxidbError::Lock(_))));
+    assert!(matches!(pool.flush_page(old), Err(OxidbError::Lock(_))));
+    assert!(matches!(pool.new_page(), Err(OxidbError::Lock(_))));
+    assert_eq!(snapshot(&pool), before);
+    assert_eq!(std::fs::read(file.path()).unwrap(), disk_before);
+    // The test knows the synthetic bytes; the production pool does not clear
+    // poisoned locks itself or infer recovery.
+    data.clear_poison();
+    assert_eq!(pool.new_page().unwrap().0, CommonPageId(target.0 + 1));
+    let mut bytes = [0; PAGE_SIZE];
+    disk.lock().unwrap().read_page(old, &mut bytes).unwrap();
+    assert_eq!(bytes[0], 42);
+}
+
+#[test]
+fn partial_read_and_real_write_failure_leave_exact_fifo_and_retry_id() {
+    for mode in ["partial_read", "dirty_writeback", "dirty_flush", "dirty_new", "clean_new"] {
+        let (mut pool, disk, file) = setup_bpm(2);
+        let (old, data) = pool.new_page().unwrap();
+        let dirty = mode != "clean_new";
+        if dirty {
+            data.write().unwrap()[0] = 42;
+        }
+        pool.unpin_page(old, dirty).unwrap();
+        let (sibling, _) = pool.new_page().unwrap();
+        pool.unpin_page(sibling, false).unwrap();
+        let target = disk.lock().unwrap().allocate_page().unwrap();
+        disk.lock().unwrap().write_page(target, &[99; PAGE_SIZE]).unwrap();
+        let before = snapshot(&pool);
+        if mode == "partial_read" {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(file.path())
+                .unwrap()
+                .set_len(target.0 * PAGE_SIZE as u64 + 128)
+                .unwrap();
+        }
+        let disk_before = std::fs::read(file.path()).unwrap();
+        let original = if mode != "partial_read" {
+            Some(disk.lock().unwrap().swap_file_for_test(std::fs::File::open(file.path()).unwrap()))
+        } else {
+            None
+        };
+        let result = if mode.ends_with("new") {
+            pool.new_page().map(|_| ())
+        } else if mode == "dirty_flush" {
+            pool.flush_page(old)
+        } else {
+            pool.fetch_page(target).map(|_| ())
+        };
+        if let Some(original) = original {
+            disk.lock().unwrap().swap_file_for_test(original);
+        }
+        assert!(matches!(result, Err(OxidbError::Io(_))), "{mode}: {result:?}");
+        assert_eq!(snapshot(&pool), before, "pool changed: {mode}");
+        assert_eq!(std::fs::read(file.path()).unwrap(), disk_before, "disk changed: {mode}");
+        if mode == "partial_read" {
+            disk.lock().unwrap().write_page(target, &[99; PAGE_SIZE]).unwrap();
+        }
+        if mode.ends_with("new") {
+            let (id, arc) = pool.new_page().unwrap();
+            assert_eq!(id, CommonPageId(target.0 + 1), "failed I/O consumed ID");
+            assert_eq!(*arc.read().unwrap(), [0; PAGE_SIZE]);
+        } else if mode == "dirty_flush" {
+            pool.flush_page(old).unwrap();
+            assert!(!pool.frames[pool.page_table[&old]].lock().unwrap().is_dirty);
+        } else {
+            assert_eq!(*pool.fetch_page(target).unwrap().read().unwrap(), [99; PAGE_SIZE]);
+            assert!(!pool.page_table.contains_key(&old));
+            assert!(pool.page_table.contains_key(&sibling));
+        }
+        let mut bytes = [0; PAGE_SIZE];
+        disk.lock().unwrap().read_page(old, &mut bytes).unwrap();
+        assert_eq!(bytes[0], if dirty { 42 } else { 0 });
+    }
+}
+
+#[test]
+fn poisoned_clean_flush_is_noop_and_busy_capacity_does_not_allocate() {
+    let (mut pool, disk, file) = setup_bpm(1);
+    let (old, data) = pool.new_page().unwrap();
+    // No frame can be selected while old is pinned; even this preflight
+    // error must not consume or initialize a new disk page.
+    let before = snapshot(&pool);
+    let disk_before = std::fs::read(file.path()).unwrap();
+    assert!(matches!(pool.new_page(), Err(OxidbError::BufferPool(_))));
+    assert_eq!(snapshot(&pool), before);
+    assert_eq!(std::fs::read(file.path()).unwrap(), disk_before);
+    pool.unpin_page(old, false).unwrap();
+    let victim = Arc::clone(&data);
+    assert!(std::thread::spawn(move || {
+        let _guard = victim.write().unwrap();
+        assert!(false, "synthetic clean page poison");
+    })
+    .join()
+    .is_err());
+    let before = snapshot(&pool);
+    pool.flush_page(old).unwrap(); // clean no-op needs no data access
+    assert!(matches!(pool.fetch_page(old), Err(OxidbError::Lock(_))));
+    assert!(matches!(pool.new_page(), Err(OxidbError::Lock(_))));
+    assert_eq!(snapshot(&pool), before);
+    assert_eq!(std::fs::read(file.path()).unwrap(), disk_before);
+    data.clear_poison();
+    let (next, arc) = pool.new_page().unwrap();
+    assert_eq!(next, CommonPageId(old.0 + 1));
+    assert_eq!(*arc.read().unwrap(), [0; PAGE_SIZE]);
+    assert_eq!(std::fs::metadata(file.path()).unwrap().len(), 2 * PAGE_SIZE as u64);
+    let mut stored = [1; PAGE_SIZE];
+    disk.lock().unwrap().read_page(next, &mut stored).unwrap();
+    assert_eq!(stored, [0; PAGE_SIZE]);
+}

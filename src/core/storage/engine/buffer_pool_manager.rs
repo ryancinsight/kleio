@@ -3,7 +3,7 @@ use super::page::PAGE_SIZE; // PageId removed from here
 use crate::core::common::types::PageId as CommonPageId; // Using alias to avoid conflict if super::page::PageId is different
 use crate::core::common::OxidbError;
 use std::collections::{HashMap, VecDeque};
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, MutexGuard, RwLock, TryLockError};
 // Removed use std::usize; as it's implicitly available
 
 #[derive(Debug)]
@@ -43,6 +43,29 @@ pub struct BufferPoolManager {
     // pool_size: usize, // Removed unused field
 }
 
+#[derive(Clone, Copy)]
+enum VictimSource {
+    Free,
+    Replacement(usize),
+}
+
+#[derive(Clone, Copy)]
+enum PageRequest {
+    Existing(CommonPageId),
+    New,
+}
+
+fn admission_error<T>(resource: &str, error: TryLockError<T>) -> OxidbError {
+    match error {
+        TryLockError::WouldBlock => {
+            OxidbError::LockConflict { message: format!("Buffer pool {resource} is busy") }
+        }
+        TryLockError::Poisoned(_) => {
+            OxidbError::Lock(format!("Buffer pool {resource} is poisoned"))
+        }
+    }
+}
+
 impl BufferPoolManager {
     /// Number of pages resident in this pool, pinned or unpinned.
     #[must_use]
@@ -68,104 +91,111 @@ impl BufferPoolManager {
         }
     }
 
-    fn find_victim_frame_index(&mut self) -> Option<usize> {
-        // 1. Try free_list first
-        if let Some(frame_idx) = self.free_list.pop_front() {
-            return Some(frame_idx);
+    /// Select the first FIFO-eligible frame without changing either queue.
+    /// Admission and disk I/O can fail before publication.
+    fn find_victim_frame<'a>(
+        frames: &'a [Mutex<Frame>],
+        free_list: &VecDeque<usize>,
+        replacer_queue: &VecDeque<usize>,
+    ) -> Result<(usize, VictimSource, MutexGuard<'a, Frame>), OxidbError> {
+        let lock = |idx: usize| {
+            frames[idx].try_lock().map_err(|error| admission_error("frame metadata", error))
+        };
+        if let Some(&frame_idx) = free_list.front() {
+            return Ok((frame_idx, VictimSource::Free, lock(frame_idx)?));
         }
-
-        // 2. Try replacer_queue (FIFO for unpinned frames)
-        // Iterate a number of times equal to current queue length to check each frame once
-        for _ in 0..self.replacer_queue.len() {
-            if let Some(frame_idx) = self.replacer_queue.pop_front() {
-                let frame_guard = self.frames[frame_idx]
-                    .lock()
-                    .expect("Buffer pool frame lock poisoned for victim selection");
-                if frame_guard.pin_count == 0 {
-                    // Found a victim
-                    // Drop the guard before returning, though it would drop anyway
-                    drop(frame_guard);
-                    return Some(frame_idx);
-                }
-                // It's pinned, add it back to the end of the queue
-                self.replacer_queue.push_back(frame_idx);
-            } else {
-                // Should not happen if loop condition is based on replacer_queue.len()
-                // but as a safeguard, if queue is empty, break.
-                break;
+        for (position, &frame_idx) in replacer_queue.iter().enumerate() {
+            let frame = lock(frame_idx)?;
+            if frame.pin_count == 0 {
+                return Ok((frame_idx, VictimSource::Replacement(position), frame));
             }
         }
-
-        // No suitable frame found in replacer_queue
-        None
+        Err(OxidbError::BufferPool("No free or unpinned frames available".into()))
     }
 
+    /// Admit a victim's exclusive data guard before touching disk or
+    /// publishing any map/queue changes. The same guard persists across
+    /// dirty writeback and replacement: no read-to-write gap.
+    fn install_page(
+        &mut self,
+        request: PageRequest,
+    ) -> Result<(CommonPageId, Arc<RwLock<[u8; PAGE_SIZE]>>), OxidbError> {
+        let (frame_idx, source, mut frame) =
+            Self::find_victim_frame(&self.frames, &self.free_list, &self.replacer_queue)?;
+        let Frame { page_id, data, pin_count, is_dirty } = &mut *frame;
+        if *pin_count != 0
+            || (*is_dirty && page_id.is_none())
+            || matches!(source, VictimSource::Free) != page_id.is_none()
+            || page_id.is_some_and(|old| self.page_table.get(&old) != Some(&frame_idx))
+        {
+            return Err(OxidbError::BufferPool("Inconsistent victim frame metadata".into()));
+        }
+        let mut current = data.try_write().map_err(|error| admission_error("page data", error))?;
+        let mut incoming = [0u8; PAGE_SIZE];
+
+        // Disk I/O remains synchronous. The existing page-read path stages
+        // incoming bytes before dirty writeback so a failed read cannot
+        // publish or write back an unrelated victim.
+        let mut disk = self
+            .disk_manager
+            .lock()
+            .map_err(|_| OxidbError::Lock("Buffer pool disk manager is poisoned".into()))?;
+        if let PageRequest::Existing(requested) = request {
+            disk.read_page(requested, &mut incoming)?;
+        }
+        if let (true, Some(old)) = (*is_dirty, *page_id) {
+            disk.write_page(old, &*current)?;
+        }
+        let new_page_id = match request {
+            PageRequest::Existing(requested) => requested,
+            // Allocation initializes the new disk page to zero. Admission
+            // precedes allocation; no redundant read of its known zeros.
+            PageRequest::New => disk.allocate_page()?,
+        };
+        drop(disk);
+
+        // After successful I/O, publish once while retaining the data guard.
+        // The caller exclusively owns the pool, so the selected queue index
+        // has not changed since discovery.
+        match source {
+            VictimSource::Free => {
+                self.free_list.pop_front();
+            }
+            VictimSource::Replacement(position) => {
+                self.replacer_queue.remove(position);
+            }
+        }
+        if let Some(old) = *page_id {
+            self.page_table.remove(&old);
+        }
+        *current = incoming;
+        *page_id = Some(new_page_id);
+        *pin_count = 1;
+        *is_dirty = false;
+        self.page_table.insert(new_page_id, frame_idx);
+        drop(current);
+        Ok((new_page_id, Arc::clone(data)))
+    }
+
+    /// Return a pinned page. Existing mapped pages keep the shared pin
+    /// semantics; a miss returns LockConflict if the selected FIFO victim
+    /// has an outstanding data guard, without mutating pool or disk.
     pub fn fetch_page(
         &mut self,
         page_id: CommonPageId,
     ) -> Result<Arc<RwLock<[u8; PAGE_SIZE]>>, OxidbError> {
-        // 1. Check if page is already in buffer pool
         if let Some(&frame_idx) = self.page_table.get(&page_id) {
-            let mut frame = self.frames[frame_idx].lock().unwrap();
+            let mut frame = self.frames[frame_idx]
+                .try_lock()
+                .map_err(|error| admission_error("frame metadata", error))?;
+            if frame.data.is_poisoned() {
+                return Err(OxidbError::Lock("Buffer pool page data is poisoned".into()));
+            }
             frame.pin_count += 1;
-
-            // Remove from replacer_queue if it was there, as it's now pinned.
-            // This is a bit inefficient (linear scan), but for typical pool sizes and queue lengths, it might be acceptable.
-            // A more efficient way would be to have a way to directly remove or mark elements in replacer_queue,
-            // or use a different data structure for replacer_queue that supports efficient removal.
-            // For FIFO, VecDeque::retain is an option.
-            let original_len = self.replacer_queue.len();
             self.replacer_queue.retain(|&idx| idx != frame_idx);
-            // If an element was removed, it means it was in the queue.
-            // If not, it was either not in the queue or already processed (e.g. if it was pinned multiple times).
-            // This check isn't strictly necessary for correctness of retain, but good for understanding.
-            assert!(self.replacer_queue.len() <= original_len);
-
             return Ok(Arc::clone(&frame.data));
         }
-
-        // 2. Page not in buffer pool (cache miss) - find a victim frame
-        let victim_frame_idx = self.find_victim_frame_index().ok_or_else(|| {
-            OxidbError::BufferPool("No free or unpinned frames available".to_string())
-        })?;
-
-        let mut victim_frame = self.frames[victim_frame_idx].lock().unwrap();
-
-        // Stage the incoming bytes before changing the victim or publishing its mapping.
-        // Reading directly into the old buffer would lose its contents on a partial read.
-        let mut incoming = [0u8; PAGE_SIZE];
-        let io_result = (|| {
-            self.disk_manager.lock().unwrap().read_page(page_id, &mut incoming)?;
-            if let (true, Some(old_page_id)) = (victim_frame.is_dirty, victim_frame.page_id) {
-                let data_guard = victim_frame.data.read().unwrap();
-                self.disk_manager.lock().unwrap().write_page(old_page_id, &*data_guard)?;
-            }
-            Ok::<(), OxidbError>(())
-        })();
-        if let Err(error) = io_result {
-            if victim_frame.page_id.is_some() {
-                self.replacer_queue.push_front(victim_frame_idx);
-            } else {
-                self.free_list.push_front(victim_frame_idx);
-            }
-            return Err(error);
-        }
-
-        if let Some(old_page_id) = victim_frame.page_id {
-            self.page_table.remove(&old_page_id);
-        }
-        *victim_frame.data.write().unwrap() = incoming;
-        victim_frame.page_id = Some(page_id);
-        victim_frame.pin_count = 1;
-        victim_frame.is_dirty = false;
-
-        // 7. Add new page_id to page_table and return the data Arc
-        self.page_table.insert(page_id, victim_frame_idx);
-
-        // Frame is pinned (pin_count = 1), so it should not be added to replacer_queue yet.
-        // It will be added when unpinned.
-
-        Ok(Arc::clone(&victim_frame.data))
+        self.install_page(PageRequest::Existing(page_id)).map(|(_, data)| data)
     }
 
     /// Unpins a page in the buffer pool
@@ -185,7 +215,9 @@ impl BufferPoolManager {
             ))
         })?;
 
-        let mut frame = self.frames[*frame_idx].lock().unwrap();
+        let mut frame = self.frames[*frame_idx]
+            .try_lock()
+            .map_err(|error| admission_error("frame metadata", error))?;
 
         if frame.pin_count == 0 {
             return Err(OxidbError::BufferPool(format!(
@@ -207,7 +239,7 @@ impl BufferPoolManager {
             // For strict FIFO, it should be added. If it's already there, it means something
             // else (like a previous unpin) already made it a candidate.
             // A simple FIFO queue typically just adds it. If it's processed while pinned,
-            // find_victim_frame_index handles that.
+            // stale entries are checked without reordering during selection.
             if !self.replacer_queue.contains(frame_idx) {
                 // Added a check to prevent duplicates, might be overly cautious or not needed depending on strict FIFO interpretation
                 self.replacer_queue.push_back(*frame_idx);
@@ -225,26 +257,30 @@ impl BufferPoolManager {
     /// Returns `OxidbError::BufferPool` if:
     /// - Page ID in frame doesn't match expected page ID
     /// - Disk write operation fails
+    /// A dirty page held by a writer returns LockConflict without clearing
+    /// its dirty bit; a poisoned page lock is a distinct Lock error.
     pub fn flush_page(&mut self, page_id: CommonPageId) -> Result<(), OxidbError> {
         if let Some(&frame_idx) = self.page_table.get(&page_id) {
-            let mut frame = self.frames[frame_idx].lock().unwrap();
+            let mut frame = self.frames[frame_idx]
+                .try_lock()
+                .map_err(|error| admission_error("frame metadata", error))?;
 
-            if frame.is_dirty {
-                // Ensure page_id in frame matches, though it should if it's in page_table
-                if frame.page_id == Some(page_id) {
-                    {
-                        // Scope for data_guard
-                        let data_guard = frame.data.read().unwrap();
-                        self.disk_manager.lock().unwrap().write_page(page_id, &*data_guard)?;
-                    } // data_guard is dropped here
-                    frame.is_dirty = false;
-                } else {
-                    // This would be an inconsistent state
+            let Frame { page_id: mapped, data, is_dirty, .. } = &mut *frame;
+            if *is_dirty {
+                if *mapped != Some(page_id) {
                     return Err(OxidbError::BufferPool(format!(
                         "Page ID mismatch in frame: expected {:?}, found {:?} for frame {}",
-                        page_id, frame.page_id, frame_idx
+                        page_id, mapped, frame_idx
                     )));
                 }
+                let data_guard =
+                    data.try_read().map_err(|error| admission_error("page data", error))?;
+                self.disk_manager
+                    .lock()
+                    .map_err(|_| OxidbError::Lock("Buffer pool disk manager is poisoned".into()))?
+                    .write_page(page_id, &*data_guard)?;
+                // Publish clean status while the bytes remain read-locked.
+                *is_dirty = false;
             }
         }
         // If page_id not in page_table, it's considered not in the pool or already evicted.
@@ -260,22 +296,11 @@ impl BufferPoolManager {
     /// # Errors
     /// Returns `OxidbError` if:
     /// - Page allocation in disk manager fails
-    /// - Fetching the new page into buffer pool fails
+    /// - Buffer admission fails (including busy/poison before disk allocation)
+    /// Successful dirty writeback followed by an allocation I/O failure may
+    /// still have reached disk; pool publication itself is failure-atomic.
     pub fn new_page(&mut self) -> Result<(CommonPageId, Arc<RwLock<[u8; PAGE_SIZE]>>), OxidbError> {
-        let new_page_id = self.disk_manager.lock().unwrap().allocate_page()?;
-
-        // Fetching the page will:
-        // - Find a victim frame (possibly flushing it if dirty).
-        // - Read the (zeroed) data of new_page_id from disk into the frame.
-        // - Pin the frame (pin_count = 1).
-        // - Add it to the page_table.
-        let page_data_arc = self.fetch_page(new_page_id)?;
-
-        // The page is initially not dirty when fetched (even if it's new and zeroed).
-        // If the caller modifies it, they should unpin it with is_dirty = true.
-        // fetch_page sets is_dirty = false for the newly fetched page.
-
-        Ok((new_page_id, page_data_arc))
+        self.install_page(PageRequest::New)
     }
 
     pub fn flush_all_pages(&mut self) -> Result<(), OxidbError> {
@@ -293,6 +318,7 @@ impl BufferPoolManager {
 
 #[cfg(test)]
 mod tests {
+    mod admission;
     use super::*;
     use crate::core::storage::engine::disk_manager::DiskManager;
     use tempfile::NamedTempFile;
