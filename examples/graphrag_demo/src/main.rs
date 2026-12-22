@@ -65,8 +65,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let eve_node = graph.get_node(temp_node_id)?;
     println!("  ✅ Verification - Eve node exists after commit: {}", eve_node.is_some());
 
-    // Demonstrate optimized clustering coefficient calculation
-    println!("\n📊 Demonstrating optimized clustering coefficient...");
+    // Demonstrate clustering coefficient calculation with a known graph
+    println!("\nDemonstrating clustering coefficient calculation");
     demonstrate_clustering_coefficient().await?;
 
     println!("Graph operations completed successfully!");
@@ -81,9 +81,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("  ✓ Entity metadata and relationship management");
     println!("  ✓ Similarity retrieval and separate reasoning node paths");
     println!("  ✓ Comprehensive GraphStore capabilities (Operations + Query + Transaction)");
-    println!("  ✓ Optimized clustering coefficient calculation (O(k³) → O(k×k_avg))");
-    println!("  ✓ Efficient persistent storage with proper error handling");
-    println!("  ✓ SOLID design principles throughout");
+    println!("  - Clustering coefficients checked against known graph values");
+    println!("  - Persistent graph auto-flush and close/reopen round trips");
 
     Ok(())
 }
@@ -233,7 +232,7 @@ async fn demonstrate_clustering_coefficient() -> Result<(), Box<dyn std::error::
     graph.add_edge(node1, node4, friendship.clone(), None)?;
     graph.add_edge(node1, node5, friendship.clone(), None)?;
 
-    println!("  📈 Calculating clustering coefficients with optimized O(k×k_avg) algorithm...");
+    println!("  Computing clustering coefficients for the known graph");
 
     // Define get_neighbors function for the algorithm
     let get_neighbors = |node_id: kleio::core::graph::NodeId| -> Result<
@@ -263,6 +262,16 @@ async fn demonstrate_clustering_coefficient() -> Result<(), Box<dyn std::error::
     // Calculate average clustering coefficient
     let all_nodes = vec![node1, node2, node3, node4, node5];
     let avg_clustering = GraphMetrics::average_clustering_coefficient(&all_nodes, get_neighbors)?;
+    for (actual, expected) in [
+        (clustering1, 1.0 / 6.0),
+        (clustering2, 1.0),
+        (clustering3, 1.0),
+        (clustering4, 0.0),
+        (clustering5, 0.0),
+        (avg_clustering, 13.0 / 30.0),
+    ] {
+        assert!((actual - expected).abs() < 1e-12);
+    }
     println!("    • Average clustering coefficient: {:.3}", avg_clustering);
 
     Ok(())
@@ -270,7 +279,7 @@ async fn demonstrate_clustering_coefficient() -> Result<(), Box<dyn std::error::
 
 async fn demonstrate_comprehensive_persistence() -> Result<(), Box<dyn std::error::Error>> {
     use kleio::core::graph::storage::PersistentGraphStore;
-    use kleio::core::graph::GraphFactory;
+    use kleio::core::graph::{GraphFactory, GraphOperations};
 
     let temp_dir = tempfile::tempdir()?;
     let storage_path = temp_dir.path().join("demo_comprehensive_graph.db");
@@ -281,8 +290,23 @@ async fn demonstrate_comprehensive_persistence() -> Result<(), Box<dyn std::erro
     );
     println!("     🏗️  Factory returns Box<dyn GraphStore> - NOT just GraphOperations!");
 
-    // Create persistent store with auto-flush every 3 operations (for comparison)
-    let _store = PersistentGraphStore::with_auto_flush(temp_dir.path().join("auto_flush.db"), 3)?;
+    // Verify the configured auto-flush threshold on disposable storage.
+    let auto_path = temp_dir.path().join("auto_flush.db");
+    let mut auto_store = PersistentGraphStore::with_auto_flush(&auto_path, 3)?;
+    let first = auto_store.add_node(GraphData::new("fixture".into()))?;
+    let second = auto_store.add_node(GraphData::new("fixture".into()))?;
+    assert!(auto_store.is_dirty());
+    assert!(!auto_path.exists());
+    let third = auto_store.add_node(GraphData::new("fixture".into()))?;
+    assert!(!auto_store.is_dirty());
+    assert!(auto_path.is_file());
+    drop(auto_store);
+    let auto_reopened = GraphFactory::create_persistent_graph(&auto_path)?;
+    for id in [first, second, third] {
+        assert!(auto_reopened.get_node(id)?.is_some());
+    }
+    drop(auto_reopened);
+    println!("  Auto-flush threshold and reopen verified (3 operations)");
 
     // But also demonstrate that the factory method gives us full capabilities
     let mut factory_store = GraphFactory::create_persistent_graph(&storage_path)?;
@@ -291,11 +315,11 @@ async fn demonstrate_comprehensive_persistence() -> Result<(), Box<dyn std::erro
 
     // Test GraphOperations
     let node1_data = GraphData::new("company".to_string())
-        .with_property("name".to_string(), Value::Text("Oxidb Corp".to_string()))
+        .with_property("name".to_string(), Value::Text("Kleio Corp".to_string()))
         .with_property("founded".to_string(), Value::Integer(2024));
 
     let node2_data = GraphData::new("product".to_string())
-        .with_property("name".to_string(), Value::Text("Oxidb Database".to_string()))
+        .with_property("name".to_string(), Value::Text("Kleio Database".to_string()))
         .with_property("version".to_string(), Value::Text("1.0".to_string()));
 
     let node3_data = GraphData::new("feature".to_string())
@@ -316,11 +340,11 @@ async fn demonstrate_comprehensive_persistence() -> Result<(), Box<dyn std::erro
     // Test GraphQuery capabilities (NOW ACCESSIBLE via factory!)
     println!("  🔍 Testing GraphQuery capabilities (previously inaccessible)...");
 
-    let oxidb_nodes =
-        factory_store.find_nodes_by_property("name", &Value::Text("Oxidb Database".to_string()))?;
+    let database_nodes =
+        factory_store.find_nodes_by_property("name", &Value::Text("Kleio Database".to_string()))?;
     println!(
-        "    ✅ find_nodes_by_property: Found {} nodes with name 'Oxidb Database'",
-        oxidb_nodes.len()
+        "    ✅ find_nodes_by_property: Found {} nodes with name 'Kleio Database'",
+        database_nodes.len()
     );
 
     let path = factory_store.find_shortest_path(node1_id, node3_id)?;
@@ -363,19 +387,11 @@ async fn demonstrate_comprehensive_persistence() -> Result<(), Box<dyn std::erro
         .get_neighbors(node2_id, kleio::core::graph::traversal::TraversalDirection::Both)?;
     println!("    📊 Database has {} connections", db_neighbors.len());
 
-    // Use transaction to safely update multiple nodes
-    factory_store.begin_transaction()?;
-
-    // Find all company nodes and update their status
+    // The graph API supports property queries; property updates are not exposed.
     let company_nodes =
-        factory_store.find_nodes_by_property("name", &Value::Text("Oxidb Corp".to_string()))?;
-    for &company_id in &company_nodes {
-        // In a real scenario, you'd update properties here
-        println!("    🏢 Processing company node: {}", company_id);
-    }
-
-    factory_store.commit_transaction()?;
-    println!("    ✅ Batch update transaction completed");
+        factory_store.find_nodes_by_property("name", &Value::Text("Kleio Corp".to_string()))?;
+    assert_eq!(company_nodes, vec![node1_id]);
+    println!("    Company property lookup verified (no update operation)");
 
     println!("  🧹 Cleaning up demo files...");
     drop(factory_store);
