@@ -495,3 +495,48 @@ fn named_sql_indexed_mutation_vs_scan() {
         Connection::open_indexed_decimal_transactional(dir.path().join("profile")).unwrap();
     assert_eq!(db.query_all("SELECT id FROM samples").unwrap().len(), 256);
 }
+
+#[test]
+#[ignore = "manual bounded observer allocation and latency receipt"]
+fn committed_snapshot_receipt_and_observer_cost() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("profile");
+    let mut db = Connection::open_indexed_decimal_transactional(&path).unwrap();
+    let key = [0x73; 32]; // synthetic benchmark only
+    db.execute("CREATE TABLE Ledger (id INTEGER PRIMARY KEY,amount DECIMAL(20,4),memo TEXT)")
+        .unwrap();
+    db.begin_transaction().unwrap();
+    for id in 0_i64..256 {
+        let amount = Decimal::from_coefficient(i128::from(id) * 10_000, 4).unwrap();
+        db.execute_with_params(
+            "INSERT INTO Ledger VALUES (?,?,?)",
+            &[Value::Integer(id), Value::Decimal(amount), Value::Text("x".repeat(256))],
+        )
+        .unwrap();
+    }
+    db.commit().unwrap();
+    db.execute("CREATE INDEX AmountIndex ON Ledger (amount)").unwrap();
+    db.execute("UPDATE Ledger SET memo='updated' WHERE amount<32").unwrap();
+    db.begin_transaction().unwrap();
+    db.execute("DELETE FROM Ledger WHERE amount<16").unwrap();
+    let wal = std::fs::metadata(path.join("rows.db.wal")).unwrap().len();
+    for _ in 0..5 {
+        let (receipt, ns, allocs, bytes) = measure(|| db.committed_snapshot_receipt(&key).unwrap());
+        eprintln!("snapshot stage=issue wal_bytes={wal} receipt_bytes={} ns={ns} allocation_calls={allocs} requested_bytes={bytes}",receipt.len());
+        let (snapshot, ns, allocs, bytes) =
+            measure(|| kleio::CommittedSnapshot::open(&path, &receipt, &key).unwrap());
+        let rows = &snapshot.table("Ledger").unwrap().rows;
+        assert_eq!(rows.len(), 256);
+        for (id, row) in (0_i64..256).zip(rows) {
+            assert_eq!(row.values[0], Value::Integer(id));
+            let Value::Decimal(amount) = row.values[1] else { panic!("expected Decimal") };
+            assert_eq!((amount.coefficient(), amount.scale()), (i128::from(id) * 10_000, 4));
+            assert_eq!(
+                row.values[2],
+                Value::Text(if id < 32 { "updated".into() } else { "x".repeat(256) })
+            );
+        }
+        eprintln!("snapshot stage=observe wal_bytes={wal} rows=256 ns={ns} allocation_calls={allocs} requested_bytes={bytes}");
+    }
+    db.rollback().unwrap();
+}
