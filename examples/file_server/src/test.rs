@@ -47,10 +47,34 @@ pub fn test_routes() -> Router {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::{
+        body::{to_bytes, Body},
+        http::Request,
+    };
+    use tower::ServiceExt;
 
     #[tokio::test]
     async fn test_handlers_compile() {
         let app = test_routes();
-        // If this compiles, our handlers are valid
+        for (path, expected) in [
+            ("/", "Hello, World!"),
+            ("/json", "Hello from JSON"),
+            ("/result", "Hello from Result"),
+            ("/custom", "Hello with custom error"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let body = to_bytes(response.into_body(), 1024).await.unwrap();
+            if path == "/" {
+                assert_eq!(body.as_ref(), expected.as_bytes());
+            } else {
+                let payload: TestPayload = serde_json::from_slice(&body).unwrap();
+                assert_eq!(payload.message, expected);
+            }
+        }
     }
 }

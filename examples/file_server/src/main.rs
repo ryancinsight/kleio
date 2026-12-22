@@ -5,6 +5,7 @@ mod handlers;
 mod api;
 mod minimal;
 mod models;
+#[cfg(test)]
 mod test;
 mod working;
 
@@ -12,7 +13,6 @@ use anyhow::Result;
 use axum::Router;
 use std::net::SocketAddr;
 use tower_http::services::ServeDir;
-use tracing_subscriber;
 
 #[tokio::main]
 async fn main() -> Result<()> {
