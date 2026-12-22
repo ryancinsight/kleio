@@ -54,6 +54,8 @@ state, so live cutover needs explicit checks for both.
   the `Checksum` trait (`update`, `finalize`) for incremental hashing.
   The former const constructor/finalizer and Debug surface are not retained.
 
+The [bounded DECIMAL groundwork](decimal-profile-v1.md) documents the exact value and transport preflight qualified separately for #70; SQL/catalog and importer integration remain gated.
+
 Every provider migration needs a deletion ledger, feature graph and exact-head
 tests. Report allocations per operation, peak and retained memory, I/O volume
 and throughput separately. Do not use real user data in repository artifacts.
