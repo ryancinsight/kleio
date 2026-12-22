@@ -110,15 +110,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rows = measure(&mut conn, &metrics, "SELECT id, amount FROM orders WHERE amount > 50.0")?;
     assert!(rows.is_empty());
     let rows = measure(&mut conn, &metrics, "SELECT id, amount FROM orders WHERE amount > 30.0")?;
-    let mut order_ids = rows
-        .into_iter()
-        .map(|row| match row.values.as_slice() {
-            [Value::Integer(id), Value::Float(amount)] if *amount > 30.0 => Ok(*id),
-            _ => Err("Unexpected order row"),
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    order_ids.sort_unstable();
-    assert_eq!(order_ids, (21..=50).collect::<Vec<_>>());
+    validate_positive_orders(rows)?;
 
     // Demonstrate the intended calculations without calling them SQL execution.
     let range_count = lower_bound.iter().filter(|(_, age)| *age <= 35).count();
@@ -143,13 +135,20 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // Record measured successful queries explicitly into the shared formatter.
-    // Connection-level automatic instrumentation and storage/transaction counters
-    // are not established by this benchmark.
-    let report = metrics.generate_report()?;
-    assert_eq!(report.query_analysis.total_queries, 5);
-    println!("\nExplicit read timing report (synthetic rows, not automatic connection profiling):\n{report}");
-    println!("Storage and transaction counters are not measured by this example.");
+    // Use the shared measured query analysis, not its default unmeasured
+    // transaction/storage/throughput fields or overall recommendations.
+    let measured = metrics.generate_report()?.query_analysis;
+    assert_eq!(measured.total_queries, 5);
+    assert!(measured.fastest_query_time <= measured.average_execution_time);
+    assert!(measured.average_execution_time <= measured.slowest_query_time);
+    println!(
+        "\nExplicit read timing summary (synthetic rows, not automatic connection profiling):"
+    );
+    println!("  Measured queries: {}", measured.total_queries);
+    println!("  Minimum: {:?}", measured.fastest_query_time);
+    println!("  Maximum: {:?}", measured.slowest_query_time);
+    println!("  Average: {:?}", measured.average_execution_time);
+    println!("Storage, transactions and throughput are not measured by this example.");
     Ok(())
 }
 
@@ -166,6 +165,31 @@ fn measure(
     Ok(rows)
 }
 
+fn validate_positive_orders(rows: Vec<Row>) -> Result<(), Box<dyn std::error::Error>> {
+    let mut orders = rows
+        .into_iter()
+        .map(|row| match row.values.as_slice() {
+            [Value::Integer(id), Value::Float(amount)] if amount.is_finite() => Ok((*id, *amount)),
+            _ => Err("Unexpected order row"),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    orders.sort_unstable_by_key(|(id, _)| *id);
+    let expected_ids = (21..=50).collect::<Vec<_>>();
+    if orders.iter().map(|(id, _)| *id).ne(expected_ids) {
+        return Err("Unexpected order IDs in positive amount query".into());
+    }
+    for (id, actual) in orders {
+        let expected = 19.99 + id as f64 * 0.5;
+        // Permit only a few binary64 rounding units for JSON numeric round trips,
+        // far below one cent in this fixture.
+        let tolerance = 8.0 * f64::EPSILON * expected.abs();
+        if (actual - expected).abs() > tolerance {
+            return Err(format!("Order {id}: expected {expected}, got {actual}").into());
+        }
+    }
+    Ok(())
+}
+
 fn integer_pairs(rows: Vec<Row>) -> Result<Vec<(i64, i64)>, Box<dyn std::error::Error>> {
     let mut result = rows
         .into_iter()
@@ -180,6 +204,21 @@ fn integer_pairs(rows: Vec<Row>) -> Result<Vec<(i64, i64)>, Box<dyn std::error::
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn order_oracle_rejects_wrong_amount_with_correct_id_and_threshold() {
+        use super::{validate_positive_orders, Row, Value};
+        let rows = (21_i64..=50)
+            .map(|id| Row {
+                values: vec![Value::Integer(id), Value::Float(19.99 + id as f64 * 0.5)],
+            })
+            .collect::<Vec<_>>();
+        assert!(validate_positive_orders(rows.clone()).is_ok());
+        let mut wrong = rows;
+        // Still above 30 and ID unchanged; the old oracle accepted this mutation.
+        wrong[0].values[1] = Value::Float(42.0);
+        assert!(validate_positive_orders(wrong).is_err());
+    }
+
     #[test]
     fn synthetic_demo_checks_supported_workloads_and_rejects_unimplemented_sql() {
         super::main().unwrap();
