@@ -16,6 +16,21 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use super::persistence; // For load_data_from_disk, save_data_to_disk (will be pub(super))
 use super::recovery; // For replay_wal_into_cache (will be pub(super))
 
+/// Legacy physical storage for a single, exclusively owned database/WAL pair.
+///
+/// The caller must prevent concurrent opens for writing and serialize all
+/// checkpoint calls, including calls sharing an immutable reference. This
+/// type does not acquire an interprocess lease. A nonzero transaction ID is
+/// retired after its terminal marker, or after recovery discards its
+/// abandoned writes. Reuse is admissible only in a fresh WAL epoch after a
+/// successfully removed WAL and complete termination of the prior owner.
+/// The checkpoint contains committed rows, not historical transaction IDs.
+/// Legacy snapshot readers still supply their committed-ID sets explicitly;
+/// this low-level contract does not establish SQL transaction correctness.
+///
+/// A readable valid prefix with an invalid WAL tail is intentionally
+/// nonwritable and noncheckpointable. Original bytes must be retained for
+/// explicit repair or migration.
 #[derive(Debug)]
 pub struct SimpleFileKvStore {
     pub(super) file_path: PathBuf, // Made pub(super) for access from persistence/recovery
