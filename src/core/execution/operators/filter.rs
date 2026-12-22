@@ -80,6 +80,7 @@ impl FilterOperator {
                     "!=" => Ok(left_val != right_val),
                     ">" => match (left_val, right_val) {
                         (DataType::Integer(a), DataType::Integer(b)) => Ok(a > b),
+                        (DataType::Decimal(a), DataType::Decimal(b)) => Ok(a > b),
                         (DataType::Float(a), DataType::Float(b)) => Ok(a > b),
                         (DataType::String(a), DataType::String(b)) => Ok(a > b),
                         // Handle mixed numeric types
@@ -89,6 +90,7 @@ impl FilterOperator {
                     },
                     "<" => match (left_val, right_val) {
                         (DataType::Integer(a), DataType::Integer(b)) => Ok(a < b),
+                        (DataType::Decimal(a), DataType::Decimal(b)) => Ok(a < b),
                         (DataType::Float(a), DataType::Float(b)) => Ok(a < b),
                         (DataType::String(a), DataType::String(b)) => Ok(a < b),
                         // Handle mixed numeric types
@@ -98,6 +100,7 @@ impl FilterOperator {
                     },
                     ">=" => match (left_val, right_val) {
                         (DataType::Integer(a), DataType::Integer(b)) => Ok(a >= b),
+                        (DataType::Decimal(a), DataType::Decimal(b)) => Ok(a >= b),
                         (DataType::Float(a), DataType::Float(b)) => Ok(a >= b),
                         (DataType::String(a), DataType::String(b)) => Ok(a >= b),
                         // Handle mixed numeric types
@@ -107,6 +110,7 @@ impl FilterOperator {
                     },
                     "<=" => match (left_val, right_val) {
                         (DataType::Integer(a), DataType::Integer(b)) => Ok(a <= b),
+                        (DataType::Decimal(a), DataType::Decimal(b)) => Ok(a <= b),
                         (DataType::Float(a), DataType::Float(b)) => Ok(a <= b),
                         (DataType::String(a), DataType::String(b)) => Ok(a <= b),
                         // Handle mixed numeric types

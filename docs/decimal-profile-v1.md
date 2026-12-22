@@ -132,8 +132,18 @@ The native v2 tests cover actual SQL inserts/updates, the five #68 synthetic
 vendor rows as typed bound SQL, exact high-end adjacent coefficients after
 clean reopen, independent process-exit commit/rollback/abandon recovery,
 index lookup on the existing integer key, transactional DDL rollback and
-nullable Decimal payloads. Unsupported Decimal predicates/SQL ORDER BY,
-decimal PK/UNIQUE/index, mixed/rounded numeric coercion, and arbitrary
-vendor import remain rejected or unimplemented. This does not close #70:
-versioned source import, decimal query ordering/index semantics and hosted
-qualification are still required.
+nullable Decimal payloads. V2 simple WHERE predicates on one Decimal
+payload column support =, !=, <, <=, >, >= and IS [NOT] NULL for SELECT,
+UPDATE and DELETE. Numeric literal thresholds retain their exact scale;
+typed Decimal parameters also need not fit the column write descriptor.
+For example, 9999999999999999.99985 is strictly between adjacent scale-4
+values. Comparisons are exact, never routed through binary float. WHERE
+keeps only TRUE; ordinary comparisons involving NULL are UNKNOWN and
+exclude the row. IS NULL and IS NOT NULL require literal NULL syntax.
+Other primary-key predicates retain the existing admission contract.
+Compound and mixed-type comparisons, column-to-column comparisons, SQL
+ORDER BY, decimal PK/UNIQUE/index, rounded numeric coercion, and arbitrary
+vendor import remain rejected or unimplemented. Predicate filtering uses
+the shared existing row scan and filter; no decimal index is introduced.
+This does not close #70: versioned source import, decimal query
+ordering/index semantics and hosted qualification are still required.

@@ -4,7 +4,7 @@ use crate::core::common::types::TransactionId;
 use crate::core::common::OxidbError;
 use crate::core::query::commands::Command;
 
-use crate::core::query::sql::translator::{translate_bound_ast, validate_select_shape};
+use crate::core::query::sql::translator::{translate_bound_ast_mode, validate_select_shape};
 use crate::core::storage::engine::traits::KeyValueStore; // Required for TransactionId(0)
 
 impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S> {
@@ -21,7 +21,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
                 if self.decimal_profile {
                     self.bind_decimal_literals(&mut statement)?;
                 }
-                translate_bound_ast(statement, &parameters)?
+                translate_bound_ast_mode(statement, &parameters, self.decimal_profile)?
             }
             command => command,
         };
@@ -125,6 +125,34 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
         let missing = || {
             OxidbError::ConstraintViolation("Unknown or incomplete decimal target column".into())
         };
+        // Unlike assignment values, predicate thresholds need not fit the
+        // column's declared scale or precision: exact mathematical ordering
+        // against any representable Decimal is well-defined.
+        let bind_predicate =
+            |condition: &mut Option<crate::core::query::sql::ast::ConditionTree>,
+             schema: &crate::core::types::Schema|
+             -> Result<(), OxidbError> {
+                use crate::core::common::types::Decimal;
+                use crate::core::query::sql::ast::ConditionTree;
+                if let Some(ConditionTree::Comparison(condition)) = condition {
+                    let column = schema
+                        .columns
+                        .iter()
+                        .find(|col| col.name == condition.column)
+                        .ok_or_else(missing)?;
+                    if matches!(column.data_type, ColumnType::Decimal(_)) {
+                        if let AstExpressionValue::Literal(AstLiteralValue::Number(text)) =
+                            &condition.value
+                        {
+                            let exact = Decimal::parse_literal(text)
+                                .map_err(|e| OxidbError::ConstraintViolation(e.to_string()))?;
+                            condition.value =
+                                AstExpressionValue::Literal(AstLiteralValue::Decimal(exact));
+                        }
+                    }
+                }
+                Ok(())
+            };
         match statement {
             Statement::Insert(insert) => {
                 let schema = self.get_table_schema(&insert.table_name)?.ok_or_else(missing)?;
@@ -156,6 +184,16 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
                         .ok_or_else(missing)?;
                     bind(&mut assignment.value, &col.data_type)?;
                 }
+                bind_predicate(&mut update.condition, &schema)?;
+            }
+            Statement::Select(select) => {
+                let schema =
+                    self.get_table_schema(&select.from_clause.name)?.ok_or_else(missing)?;
+                bind_predicate(&mut select.condition, &schema)?;
+            }
+            Statement::Delete(delete) => {
+                let schema = self.get_table_schema(&delete.table_name)?.ok_or_else(missing)?;
+                bind_predicate(&mut delete.condition, &schema)?;
             }
             _ => {}
         }
@@ -184,6 +222,29 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
                         }
                     }
                     Err(unsupported())
+                }
+                Some(SqlConditionTree::Comparison(c)) if self.decimal_profile => {
+                    let column = schema
+                        .columns
+                        .iter()
+                        .find(|col| col.name == c.column)
+                        .ok_or_else(unsupported)?;
+                    if !matches!(
+                        column.data_type,
+                        crate::core::common::types::ColumnType::Decimal(_)
+                    ) {
+                        return Err(unsupported());
+                    }
+                    match (&c.value, c.operator.as_str()) {
+                        (
+                            ConditionValue::Literal(DataType::Decimal(_) | DataType::Null),
+                            "=" | "!=" | "<" | ">" | "<=" | ">=",
+                        )
+                        | (ConditionValue::Literal(DataType::Null), "IS NULL" | "IS NOT NULL") => {
+                            Ok(())
+                        }
+                        _ => Err(unsupported()),
+                    }
                 }
                 _ => Err(unsupported()),
             }

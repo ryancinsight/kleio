@@ -378,7 +378,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
             let mut ast =
                 crate::core::query::parser::parse_decimal_statement(statement, parameters.len())?;
             self.bind_decimal_literals(&mut ast)?;
-            crate::core::query::sql::translator::translate_bound_ast(ast, parameters)?
+            crate::core::query::sql::translator::translate_bound_ast_mode(ast, parameters, true)?
         } else if self.physical_authority {
             crate::core::query::parser::parse_query_with_params_transactional(
                 statement, parameters,

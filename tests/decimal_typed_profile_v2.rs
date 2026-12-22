@@ -71,7 +71,8 @@ fn v2_rejects_unqualified_decimal_semantics_and_bad_batches_before_wal_mutation(
         "INSERT INTO measures VALUES (2,10000000000000000.0000,'overflow')",
         "INSERT INTO measures VALUES (2,'1.0000','text')",
         "UPDATE measures SET amount=1.00001 WHERE id=1",
-        "SELECT id FROM measures WHERE amount=1.0000",
+        "SELECT id FROM measures WHERE amount=id",
+        "SELECT id FROM measures WHERE amount=1.0000 AND id=1",
         "SELECT id FROM measures ORDER BY amount",
     ] {
         assert!(db.execute(sql).is_err(), "{sql}");
@@ -172,7 +173,9 @@ fn decimal_worker() {
         return;
     };
     let path = std::path::PathBuf::from(raw_path);
-    assert!(matches!(mode.as_str(), "commit" | "rollback" | "abandon"));
+    let (predicate, decision) =
+        mode.strip_prefix("predicate-").map_or((false, mode.as_str()), |decision| (true, decision));
+    assert!(matches!(decision, "commit" | "rollback" | "abandon"));
     let parent = path.parent().unwrap();
     assert_eq!(path.file_name().unwrap(), "profile");
     assert!(parent
@@ -187,11 +190,16 @@ fn decimal_worker() {
     create(&mut db);
     db.execute("INSERT INTO measures VALUES (1,9999999999999999.9999,'original')").unwrap();
     db.execute("BEGIN").unwrap();
-    db.execute("UPDATE measures SET amount=9999999999999999.9998 WHERE id=1").unwrap();
+    let update = if predicate {
+        "UPDATE measures SET amount=9999999999999999.9998 WHERE amount>9999999999999999.99985"
+    } else {
+        "UPDATE measures SET amount=9999999999999999.9998 WHERE id=1"
+    };
+    assert_eq!(db.execute_update(update).unwrap(), 1);
     db.execute("INSERT INTO measures VALUES (2,-0.0100,'signed')").unwrap();
     assert_eq!(amount(&mut db, 1).unwrap().coefficient(), 99_999_999_999_999_999_998);
     assert_eq!(amount(&mut db, 2).unwrap().coefficient(), -100);
-    match mode.as_str() {
+    match decision {
         "commit" => {
             db.execute("COMMIT").unwrap();
         }
@@ -211,6 +219,9 @@ fn independent_decimal_commit_rollback_abandon_subprocess_reopen_oracle() {
         ("commit", 99_999_999_999_999_999_998_i128, Some(-100_i128)),
         ("rollback", 99_999_999_999_999_999_999_i128, None),
         ("abandon", 99_999_999_999_999_999_999_i128, None),
+        ("predicate-commit", 99_999_999_999_999_999_998_i128, Some(-100_i128)),
+        ("predicate-rollback", 99_999_999_999_999_999_999_i128, None),
+        ("predicate-abandon", 99_999_999_999_999_999_999_i128, None),
     ] {
         let dir = tempfile::Builder::new().prefix("kleio-decimal-crash-").tempdir().unwrap();
         std::fs::write(
@@ -337,4 +348,197 @@ fn decimal_not_null_admission_preserves_committed_rows() {
     assert_eq!(amount(&mut db, 1), Some(decimal("1.0000")));
     assert!(amount(&mut db, 2).is_none());
     assert!(amount(&mut db, 3).is_none());
+}
+
+fn predicate_ids(rows: Vec<kleio::api::types::Row>) -> Vec<i64> {
+    let mut ids: Vec<_> = rows
+        .into_iter()
+        .map(|row| {
+            let [Value::Integer(id)] = row.values.as_slice() else {
+                panic!("unexpected projection");
+            };
+            *id
+        })
+        .collect();
+    ids.sort_unstable();
+    ids
+}
+
+#[test]
+fn leased_decimal_predicates_match_independent_exact_row_oracle() {
+    use kleio::api::types::QueryResult;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v2");
+    let mut db = Connection::open_decimal_transactional(&path).unwrap();
+    db.execute("CREATE TABLE samples (id INTEGER PRIMARY KEY,amount DECIMAL(20,4),memo TEXT)")
+        .unwrap();
+    db.execute("INSERT INTO samples VALUES (1,-0.0100,'neg'),(2,0.0000,'zero'),(3,9999999999999999.9998,'low'),(4,9999999999999999.9999,'high'),(5,NULL,'null')").unwrap();
+    let cases: [(&str, &[i64]); 15] = [
+        ("amount=9999999999999999.9999", &[4]),
+        ("amount!=9999999999999999.9999", &[1, 2, 3]),
+        ("amount<9999999999999999.99985", &[1, 2, 3]),
+        ("amount>9999999999999999.99985", &[4]),
+        ("amount<=9999999999999999.9998", &[1, 2, 3]),
+        ("amount>=9999999999999999.9998", &[3, 4]),
+        ("amount=-0.01", &[1]),
+        ("amount>=0", &[2, 3, 4]),
+        ("amount<10000000000000000", &[1, 2, 3, 4]),
+        ("amount>99999999999999999999999999999999999999", &[]),
+        ("amount=NULL", &[]),
+        ("amount!=NULL", &[]),
+        ("amount<NULL", &[]),
+        ("amount IS NULL", &[5]),
+        ("amount IS NOT NULL", &[1, 2, 3, 4]),
+    ];
+    for (pred, expected) in cases {
+        let sql = format!("SELECT id FROM samples WHERE {pred}");
+        assert_eq!(predicate_ids(db.query_all(&sql).unwrap()), expected, "{pred}");
+    }
+    let bound_threshold = Decimal::parse_literal("9999999999999999.99985").unwrap();
+    let value = Value::Decimal(bound_threshold);
+    let QueryResult::Data(data) =
+        db.execute_with_params("SELECT id FROM samples WHERE amount>?", &[value]).unwrap()
+    else {
+        panic!("expected rows");
+    };
+    assert_eq!(predicate_ids(data.rows), vec![4]);
+    let QueryResult::Data(data) =
+        db.execute_with_params("SELECT id FROM samples WHERE amount<=?", &[Value::Null]).unwrap()
+    else {
+        panic!("expected rows");
+    };
+    assert!(data.rows.is_empty());
+    let wal = path.join("rows.db.wal");
+    let before = std::fs::read(&wal).unwrap();
+    for sql in [
+        "SELECT id FROM samples WHERE amount=id",
+        "SELECT id FROM samples WHERE amount<1 AND id=1",
+        "SELECT id FROM samples WHERE NOT amount=0",
+        "SELECT id FROM samples WHERE amount='0'",
+        "SELECT id FROM samples ORDER BY amount",
+        "SELECT id FROM samples WHERE amount>999999999999999999999999999999999999999",
+        "UPDATE samples SET memo='bad' WHERE amount=0 OR id=2",
+        "DELETE FROM samples WHERE amount=id",
+    ] {
+        assert!(db.execute(sql).is_err(), "{sql}");
+    }
+    for value in [Value::Float(0.0), Value::Integer(0), Value::Text("0".into())] {
+        assert!(db
+            .execute_with_params("SELECT id FROM samples WHERE amount>=?", &[value])
+            .is_err());
+    }
+    assert_eq!(std::fs::read(&wal).unwrap(), before);
+    db.execute("BEGIN").unwrap();
+    assert_eq!(db.execute_update("UPDATE samples SET memo='changed' WHERE amount>=0").unwrap(), 3);
+    assert_eq!(
+        db.execute_update("DELETE FROM samples WHERE amount>9999999999999999.99985").unwrap(),
+        1
+    );
+    assert_eq!(
+        predicate_ids(db.query_all("SELECT id FROM samples WHERE amount>=0").unwrap()),
+        vec![2, 3]
+    );
+    db.execute("ROLLBACK").unwrap();
+    assert_eq!(
+        predicate_ids(db.query_all("SELECT id FROM samples WHERE amount>=0").unwrap()),
+        vec![2, 3, 4]
+    );
+    assert_eq!(
+        db.query_first("SELECT memo FROM samples WHERE id=4").unwrap().unwrap().values,
+        vec![Value::Text("high".into())]
+    );
+    db.execute("BEGIN").unwrap();
+    assert_eq!(
+        db.execute_with_params(
+            "UPDATE samples SET amount=0.0000 WHERE amount<=?",
+            &[Value::Decimal(Decimal::parse_literal("-0.01").unwrap())]
+        )
+        .unwrap()
+        .row_count(),
+        1
+    );
+    assert_eq!(db.execute_update("DELETE FROM samples WHERE amount IS NULL").unwrap(), 1);
+    db.execute("COMMIT").unwrap();
+    drop(db);
+    let mut db = Connection::open_decimal_transactional(&path).unwrap();
+    assert_eq!(
+        predicate_ids(db.query_all("SELECT id FROM samples WHERE amount=0").unwrap()),
+        vec![1, 2]
+    );
+    assert_eq!(
+        predicate_ids(
+            db.query_all("SELECT id FROM samples WHERE amount>=9999999999999999.9998").unwrap()
+        ),
+        vec![3, 4]
+    );
+    assert!(db.query_first("SELECT id FROM samples WHERE id=5").unwrap().is_none());
+    assert_eq!(
+        db.query_first("SELECT memo FROM samples WHERE id=4").unwrap().unwrap().values,
+        vec![Value::Text("high".into())]
+    );
+}
+
+#[test]
+fn signed_38_digit_decimal_bound_predicate_oracle() {
+    use kleio::api::types::QueryResult;
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Connection::open_decimal_transactional(dir.path().join("v2")).unwrap();
+    db.execute("CREATE TABLE extreme (id INTEGER PRIMARY KEY,amount DECIMAL(38,0))").unwrap();
+    let max = 10_i128.pow(38) - 1;
+    let inputs = [-max, -max + 1, -1, 0, 1, max - 1, max];
+    for (index, amount) in inputs.iter().copied().enumerate() {
+        db.execute_with_params(
+            "INSERT INTO extreme VALUES (?,?)",
+            &[
+                Value::Integer(index as i64),
+                Value::Decimal(Decimal::from_coefficient(amount, 0).unwrap()),
+            ],
+        )
+        .unwrap();
+    }
+    db.execute("INSERT INTO extreme VALUES (7,NULL)").unwrap();
+    // Independent integer-order oracle for each sign and neighboring magnitude,
+    // since all source coefficients have scale zero.
+    for threshold in inputs {
+        for op in ["=", "!=", "<", "<=", ">", ">="] {
+            let expected: Vec<_> = inputs
+                .iter()
+                .copied()
+                .enumerate()
+                .filter_map(|(index, value)| {
+                    let matches = match op {
+                        "=" => value == threshold,
+                        "!=" => value != threshold,
+                        "<" => value < threshold,
+                        "<=" => value <= threshold,
+                        ">" => value > threshold,
+                        ">=" => value >= threshold,
+                        _ => unreachable!(),
+                    };
+                    matches.then_some(index as i64)
+                })
+                .collect();
+            let sql = format!("SELECT id FROM extreme WHERE amount{op}?");
+            let QueryResult::Data(data) = db
+                .execute_with_params(
+                    &sql,
+                    &[Value::Decimal(Decimal::from_coefficient(threshold, 0).unwrap())],
+                )
+                .unwrap()
+            else {
+                panic!("expected typed rows")
+            };
+            assert_eq!(predicate_ids(data.rows), expected, "{op} {threshold}");
+        }
+    }
+    // A scale-38 threshold cannot be encoded as an integral column value, yet
+    // mathematical ordering must still include all negative integers and zero.
+    let tiny = Decimal::parse_literal("0.00000000000000000000000000000000000001").unwrap();
+    let QueryResult::Data(data) = db
+        .execute_with_params("SELECT id FROM extreme WHERE amount<?", &[Value::Decimal(tiny)])
+        .unwrap()
+    else {
+        panic!("expected typed rows")
+    };
+    assert_eq!(predicate_ids(data.rows), vec![0, 1, 2, 3]);
 }

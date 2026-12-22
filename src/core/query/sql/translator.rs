@@ -7,15 +7,26 @@ use crate::core::types::{DataType, VectorData}; // Added VectorData
 
 pub fn translate_ast_to_command(ast_statement: ast::Statement) -> Result<Command, OxidbError> {
     validate_select_shape(&ast_statement, false)?;
-    translate_statement(ast_statement, &mut Binder { params: None::<&[Value]>, bound: 0 })
+    translate_statement(
+        ast_statement,
+        &mut Binder { params: None::<&[Value]>, bound: 0, allow_decimal_predicate: false },
+    )
 }
 
 pub(crate) fn translate_bound_ast<T: BindValue>(
     ast_statement: ast::Statement,
     params: &[T],
 ) -> Result<Command, OxidbError> {
+    translate_bound_ast_mode(ast_statement, params, false)
+}
+
+pub(crate) fn translate_bound_ast_mode<T: BindValue>(
+    ast_statement: ast::Statement,
+    params: &[T],
+    allow_decimal_predicate: bool,
+) -> Result<Command, OxidbError> {
     validate_select_shape(&ast_statement, false)?;
-    let mut binder = Binder { params: Some(params), bound: 0 };
+    let mut binder = Binder { params: Some(params), bound: 0, allow_decimal_predicate };
     let command = translate_statement(ast_statement, &mut binder)?;
     if binder.bound != params.len() {
         return Err(OxidbError::InvalidInput {
@@ -79,6 +90,7 @@ impl BindValue for DataType {
 struct Binder<'a, T> {
     params: Option<&'a [T]>,
     bound: usize,
+    allow_decimal_predicate: bool,
 }
 
 impl<T: BindValue> Binder<'_, T> {
@@ -379,20 +391,24 @@ fn translate_condition_tree_to_sql_condition_tree(
                     commands::ConditionValue::Literal(translate_literal(literal_val)?)
                 }
                 ast::AstExpressionValue::Parameter(index) => {
-                    if ast_cond.operator != "=" {
+                    let value = binder.bind(*index)?;
+                    let exact_predicate = binder.allow_decimal_predicate
+                        && matches!(value, DataType::Decimal(_) | DataType::Null);
+                    if ast_cond.operator != "=" && !exact_predicate {
                         return Err(OxidbError::NotImplemented {
                             feature: "bound non-equality predicate".to_string(),
                         });
                     }
-                    let value = binder.bind(*index)?;
                     // The SELECT optimizer re-literalizes predicates; guard types it may reinterpret.
-                    if !matches!(
-                        value,
-                        DataType::Integer(_)
-                            | DataType::String(_)
-                            | DataType::Boolean(_)
-                            | DataType::Null
-                    ) {
+                    if !exact_predicate
+                        && !matches!(
+                            value,
+                            DataType::Integer(_)
+                                | DataType::String(_)
+                                | DataType::Boolean(_)
+                                | DataType::Null
+                        )
+                    {
                         return Err(OxidbError::NotImplemented {
                             feature: format!("bound {} predicate", value.type_name()),
                         });
@@ -571,7 +587,7 @@ mod tests {
             });
         match translate_condition_tree_to_sql_condition_tree(
             &ast_cond_tree,
-            &mut Binder { params: None::<&[Value]>, bound: 0 },
+            &mut Binder { params: None::<&[Value]>, bound: 0, allow_decimal_predicate: false },
         ) {
             Ok(res_cond_tree) => assert_eq!(res_cond_tree, expected_sql_cond_tree),
             Err(e) => assert!(false, "Translation failed: {:?}", e),
@@ -593,7 +609,7 @@ mod tests {
             });
         match translate_condition_tree_to_sql_condition_tree(
             &ast_cond_tree,
-            &mut Binder { params: None::<&[Value]>, bound: 0 },
+            &mut Binder { params: None::<&[Value]>, bound: 0, allow_decimal_predicate: false },
         ) {
             Ok(res_cond_tree) => assert_eq!(res_cond_tree, expected_sql_cond_tree),
             Err(e) => assert!(false, "Translation failed: {:?}", e),
@@ -615,7 +631,7 @@ mod tests {
             });
         match translate_condition_tree_to_sql_condition_tree(
             &ast_cond_tree,
-            &mut Binder { params: None::<&[Value]>, bound: 0 },
+            &mut Binder { params: None::<&[Value]>, bound: 0, allow_decimal_predicate: false },
         ) {
             Ok(res_cond_tree) => assert_eq!(res_cond_tree, expected_sql_cond_tree),
             Err(e) => assert!(false, "Translation failed: {:?}", e),
@@ -635,7 +651,7 @@ mod tests {
             value: DataType::String("new@example.com".to_string()),
         };
         assert!(
-            matches!(translate_assignment_to_sql_assignment(&ast_assign, &mut Binder { params: None::<&[Value]>, bound: 0 }), Ok(ref res_assign) if *res_assign == expected_sql_assign)
+            matches!(translate_assignment_to_sql_assignment(&ast_assign, &mut Binder { params: None::<&[Value]>, bound: 0, allow_decimal_predicate: false }), Ok(ref res_assign) if *res_assign == expected_sql_assign)
         );
     }
 
@@ -650,7 +666,7 @@ mod tests {
             value: DataType::Boolean(true),
         };
         assert!(
-            matches!(translate_assignment_to_sql_assignment(&ast_assign, &mut Binder { params: None::<&[Value]>, bound: 0 }), Ok(ref res_assign) if *res_assign == expected_sql_assign)
+            matches!(translate_assignment_to_sql_assignment(&ast_assign, &mut Binder { params: None::<&[Value]>, bound: 0, allow_decimal_predicate: false }), Ok(ref res_assign) if *res_assign == expected_sql_assign)
         );
     }
 
