@@ -45,6 +45,18 @@ pub struct SimpleFileKvStore {
 }
 
 impl SimpleFileKvStore {
+    /// Borrow visible rows from the existing authority without cloning the
+    /// full store. The caller retains the read guard for this iterator.
+    pub(crate) fn visible_rows<'a>(
+        &'a self,
+        snapshot_id: u64,
+        committed_ids: &'a HashSet<u64>,
+    ) -> impl Iterator<Item = (&'a [u8], &'a [u8])> + Clone + 'a {
+        self.cache.iter().filter_map(move |(key, versions)| {
+            visible_version(versions, snapshot_id, committed_ids)
+                .map(|value| (key.as_slice(), value.as_slice()))
+        })
+    }
     /// Creates a new `SimpleFileKvStore` instance.
     pub fn new(path: impl AsRef<Path>) -> Result<Self, OxidbError> {
         Self::new_with_mode(path.as_ref(), false, false)
@@ -423,12 +435,8 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
         committed_ids: &HashSet<u64>,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, OxidbError> {
         Ok(self
-            .cache
-            .iter()
-            .filter_map(|(key, versions)| {
-                visible_version(versions, snapshot_id, committed_ids)
-                    .map(|value| (key.clone(), value.clone()))
-            })
+            .visible_rows(snapshot_id, committed_ids)
+            .map(|(key, value)| (key.to_vec(), value.to_vec()))
             .collect())
     }
 

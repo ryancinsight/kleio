@@ -68,6 +68,16 @@ pub(crate) fn collect_profile_schemas_mode(
     rows: &[(Vec<u8>, Vec<u8>)],
     allow_decimal: bool,
 ) -> Result<BTreeMap<String, Schema>, OxidbError> {
+    collect_profile_schemas_iter(
+        rows.iter().map(|(key, bytes)| (key.as_slice(), bytes.as_slice())),
+        allow_decimal,
+    )
+}
+
+pub(crate) fn collect_profile_schemas_iter<'a>(
+    rows: impl Iterator<Item = (&'a [u8], &'a [u8])>,
+    allow_decimal: bool,
+) -> Result<BTreeMap<String, Schema>, OxidbError> {
     let mut schemas = BTreeMap::new();
     for (key, bytes) in rows {
         if let Some(table) = key.strip_prefix(b"schema:") {

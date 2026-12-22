@@ -1,3 +1,5 @@
+mod decimal_snapshot;
+pub use decimal_snapshot::DecimalIndexSnapshot;
 mod migration;
 mod profile_admission;
 pub use migration::LegacyMigrationReceipt;
