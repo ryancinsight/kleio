@@ -368,3 +368,29 @@ fn profile_rejects_foreign_index_contents_before_admission() {
     assert!(Connection::open_transactional(&path).is_err());
     assert_eq!(std::fs::read(&foreign).unwrap(), b"preserve");
 }
+
+#[test]
+fn profile_table_scans_use_exact_canonical_namespace() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("prefix");
+    let mut db = Connection::open_transactional(&profile).unwrap();
+    db.execute("CREATE TABLE a (id INTEGER PRIMARY KEY,name TEXT)").unwrap();
+    db.execute("CREATE TABLE ab (id INTEGER PRIMARY KEY,name TEXT)").unwrap();
+    db.execute("INSERT INTO a VALUES (1,'first')").unwrap();
+    db.execute("INSERT INTO ab VALUES (1,'second'),(2,'other')").unwrap();
+    for reopen in 0..2 {
+        assert_eq!(rows(&mut db, "SELECT id,name FROM a"), BTreeMap::from([(1, "first".into())]));
+        assert_eq!(
+            rows(&mut db, "SELECT id,name FROM ab"),
+            BTreeMap::from([(1, "second".into()), (2, "other".into())])
+        );
+        assert_eq!(
+            rows(&mut db, "SELECT id,name FROM a WHERE id=1"),
+            BTreeMap::from([(1, "first".into())])
+        );
+        if reopen == 0 {
+            drop(db);
+            db = Connection::open_transactional(&profile).unwrap();
+        }
+    }
+}

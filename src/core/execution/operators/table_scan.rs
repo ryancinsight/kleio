@@ -11,6 +11,7 @@ pub struct TableScanOperator<S: KeyValueStore<Key, Vec<u8>>> {
     /// The underlying key-value store instance, wrapped for thread-safe access.
     store: Arc<RwLock<S>>,
     snapshot_visibility: bool,
+    canonical_profile: bool,
     /// The name of the table to scan. Currently unused in execute but kept for context.
     #[allow(dead_code)]
     table_name: String,
@@ -30,8 +31,21 @@ impl<S: KeyValueStore<Key, Vec<u8>>> TableScanOperator<S> {
         snapshot_id: u64,
         committed_ids: Arc<HashSet<u64>>,
     ) -> Self {
-        Self { store, table_name, schema, snapshot_id, committed_ids, snapshot_visibility: false }
+        Self {
+            store,
+            table_name,
+            schema,
+            snapshot_id,
+            committed_ids,
+            snapshot_visibility: false,
+            canonical_profile: false,
+        }
     }
+    pub(crate) fn with_canonical_profile(mut self) -> Self {
+        self.canonical_profile = true;
+        self
+    }
+
     pub(crate) fn with_snapshot_visibility(mut self) -> Self {
         self.snapshot_visibility = true;
         self
@@ -55,6 +69,7 @@ impl<S: KeyValueStore<Key, Vec<u8>> + 'static> ExecutionOperator for TableScanOp
 
         let table_name = self.table_name.clone();
         let schema = self.schema.clone();
+        let canonical_prefix = self.canonical_profile.then(|| format!("{table_name}_pk_"));
         let iterator = all_kvs.into_iter().filter_map(move |(key_bytes, value_bytes)| {
             // Filter out schema keys (and potentially other internal metadata)
             if key_bytes.starts_with(b"_schema_") {
@@ -63,7 +78,7 @@ impl<S: KeyValueStore<Key, Vec<u8>> + 'static> ExecutionOperator for TableScanOp
 
             // Filter by table name - keys should start with the table name
             let key_str = String::from_utf8_lossy(&key_bytes);
-            if !key_str.starts_with(&table_name) {
+            if !key_str.starts_with(canonical_prefix.as_deref().unwrap_or(&table_name)) {
                 return None; // Skip entries from other tables
             }
 

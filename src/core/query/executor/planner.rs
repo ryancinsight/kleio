@@ -68,6 +68,11 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
                     snapshot_id,
                     committed_ids,
                 );
+                let operator = if self.physical_authority {
+                    operator.with_canonical_profile()
+                } else {
+                    operator
+                };
                 let operator = if let ScanShape::SqlRow = scan_shape {
                     operator.with_snapshot_visibility()
                 } else {
