@@ -1,6 +1,7 @@
 use crate::core::common::traits::{DataDeserializer, DataSerializer};
 use crate::core::common::types::Lsn; // Added Lsn
-use crate::core::common::{crc32, OxidbError};
+use crate::core::common::OxidbError;
+use consus_compression::Crc32;
 use std::fs::OpenOptions;
 use std::io::{BufWriter, Read, Write};
 use std::path::{Path, PathBuf}; // Corrected path for traits
@@ -64,9 +65,8 @@ impl DataSerializer<Self> for WalEntry {
             }
         }
 
-        let mut hasher = crc32::Hasher::new();
-        hasher.update(&buffer);
-        let checksum = hasher.finalize();
+        // Legacy WAL stores the IEEE (not Castagnoli) CRC in little-endian order.
+        let checksum = Crc32::compute_slice(&buffer);
 
         writer.write_all(&buffer)?;
         writer.write_all(&checksum.to_le_bytes())?;
@@ -78,6 +78,130 @@ impl DataSerializer<Self> for WalEntry {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    use consus_compression::Checksum;
+
+    #[test]
+    fn crc32_empty_input() {
+        assert_eq!(Crc32::compute_slice(&[]), 0);
+    }
+
+    #[test]
+    fn crc32_known_values() {
+        assert_eq!(Crc32::compute_slice(b"123456789"), 0xCBF4_3926);
+        assert_eq!(
+            Crc32::compute_slice(b"The quick brown fox jumps over the lazy dog"),
+            0x414F_A339
+        );
+    }
+
+    #[test]
+    fn crc32_incremental_hashing() {
+        let mut crc = Crc32::new();
+        for chunk in [b"Hello".as_slice(), b", ", b"World!"] {
+            crc.update(chunk);
+        }
+        assert_eq!(crc.finalize(), Crc32::compute_slice(b"Hello, World!"));
+    }
+
+    #[test]
+    fn crc32_verify_expected_checksum() {
+        let checksum = Crc32::compute_slice(b"Test data");
+        assert_eq!(Crc32::compute_slice(b"Test data"), checksum);
+        assert_ne!(Crc32::compute_slice(b"Test data"), checksum.wrapping_add(1));
+    }
+
+    #[test]
+    fn crc32_matches_independent_bitwise_reference() {
+        // Test-only bit-at-a-time oracle, not the production lookup table.
+        fn reference(data: &[u8]) -> u32 {
+            let mut crc = u32::MAX;
+            for &byte in data {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+                }
+            }
+            !crc
+        }
+
+        let mut data = [0; 1024];
+        let mut state = 123456789u32;
+        for byte in &mut data {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            *byte = (state >> 24) as u8;
+        }
+        for end in 0..=data.len() {
+            let input = &data[..end];
+            let expected = reference(input);
+            assert_eq!(Crc32::compute_slice(input), expected);
+            let mut crc = Crc32::new();
+            for chunk in input.chunks(17) {
+                crc.update(chunk);
+            }
+            assert_eq!(crc.finalize(), expected);
+        }
+    }
+
+    #[test]
+    fn legacy_wal_bytes_and_checksum_rejection() {
+        // Independently generated with Python struct (<BQQ, >Q byte lengths)
+        // and zlib.crc32. Include all four record types and non-ASCII payloads.
+        let cases: [(WalEntry, &[u8]); 4] = [
+            (
+                WalEntry::Put {
+                    lsn: 0x0102_0304_0506_0708,
+                    transaction_id: 0x1112_1314_1516_1718,
+                    key: vec![0x6b, 0x00, 0xff],
+                    value: vec![0x80, 0x76],
+                },
+                &[
+                    0x01, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0x18, 0x17, 0x16, 0x15,
+                    0x14, 0x13, 0x12, 0x11, 0, 0, 0, 0, 0, 0, 0, 3, 0x6b, 0, 0xff, 0, 0, 0, 0, 0,
+                    0, 0, 2, 0x80, 0x76, 0x81, 0x82, 0x10, 0xb6,
+                ],
+            ),
+            (
+                WalEntry::Delete { lsn: 5, transaction_id: 6, key: vec![] },
+                &[
+                    2, 5, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0x4e, 0xba, 0x1b, 0xc2,
+                ],
+            ),
+            (
+                WalEntry::TransactionCommit { lsn: 7, transaction_id: 8 },
+                &[3, 7, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0xf9, 0x49, 0x69, 0xb4],
+            ),
+            (
+                WalEntry::TransactionRollback { lsn: 9, transaction_id: 10 },
+                &[4, 9, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0x64, 0xc4, 0x5c, 0xf6],
+            ),
+        ];
+        for (entry, expected) in cases {
+            let mut actual = Vec::new();
+            WalEntry::serialize(&entry, &mut actual).unwrap();
+            assert_eq!(actual, expected);
+            assert_eq!(WalEntry::deserialize(&mut Cursor::new(expected)).unwrap(), entry);
+
+            let mut corrupt_positions = vec![1, 9, expected.len() - 1];
+            if matches!(&entry, WalEntry::Put { .. }) {
+                corrupt_positions.extend([25, 37]); // First key and final value bytes.
+            }
+            for index in corrupt_positions {
+                let mut corrupt = expected.to_vec();
+                corrupt[index] ^= 1;
+                assert!(matches!(
+                    WalEntry::deserialize(&mut Cursor::new(corrupt)),
+                    Err(OxidbError::Deserialization(message))
+                        if message == "WAL entry checksum mismatch"
+                ));
+            }
+
+            for length in 0..expected.len() {
+                assert!(WalEntry::deserialize(&mut Cursor::new(&expected[..length])).is_err());
+            }
+        }
+    }
 
     #[test]
     fn test_wal_entry_serialize_deserialize() {
@@ -337,9 +461,7 @@ impl DataDeserializer<Self> for WalEntry {
         reader.read_exact(&mut checksum_bytes).map_err(|e| map_eof_error(e, "checksum"))?;
         let expected_checksum = u32::from_le_bytes(checksum_bytes);
 
-        let mut hasher = crc32::Hasher::new();
-        hasher.update(&data_to_checksum);
-        let calculated_checksum = hasher.finalize();
+        let calculated_checksum = Crc32::compute_slice(&data_to_checksum);
 
         if expected_checksum != calculated_checksum {
             return Err(OxidbError::Deserialization("WAL entry checksum mismatch".to_string()));

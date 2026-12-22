@@ -45,7 +45,14 @@ state, so live cutover needs explicit checks for both.
 - **Aequitas:** reuse quantities where a real measurement exists. Use checked
   domain types for page IDs, LSNs and transaction IDs; preserve encoded widths.
 - **Consus:** delegate supported scientific file formats at the boundary; keep the
-  relational catalog, WAL/recovery, pages and SQL execution in Kleio.
+  relational catalog, WAL/recovery, pages and SQL execution in Kleio. Physical
+  WAL checksums now use the provider's IEEE CRC-32 with optional codecs disabled,
+  retaining the original encoded bytes. The unpublished experimental
+  `kleio::core::common::crc32` module is removed: use
+  `consus_compression::Crc32::compute_slice(data)` for whole slices, compare
+  the resulting value to verify a checksum, or use `Crc32::new()` with
+  the `Checksum` trait (`update`, `finalize`) for incremental hashing.
+  The former const constructor/finalizer and Debug surface are not retained.
 
 Every provider migration needs a deletion ledger, feature graph and exact-head
 tests. Report allocations per operation, peak and retained memory, I/O volume

@@ -412,6 +412,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b05b61dc5112cbb17e4b6cd61790d9845d13888356391624cbe7e41efeac1e75"
 
 [[package]]
+name = "consus-compression"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "456f9fa3aa759881ca9fa96f6baf4d48b92a11e496e9f949618577e31ecd4139"
+dependencies = [
+ "byteorder",
+ "consus-core",
+]
+
+[[package]]
+name = "consus-core"
+version = "0.5.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "bbfdf79c009f4d1519e9a7b1525df1b7b69e395fff2ec492a3d5996b9246d98c"
+dependencies = [
+ "byteorder",
+ "smallvec",
+ "zerocopy",
+]
+
+[[package]]
 name = "core-foundation"
 version = "0.9.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -628,8 +649,8 @@ dependencies = [
  "chrono",
  "futures",
  "jsonwebtoken",
- "mime_guess",
  "kleio-db",
+ "mime_guess",
  "serde",
  "serde_json",
  "tokio",
@@ -1242,6 +1263,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "kleio-db"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "approx",
+ "async-trait",
+ "chrono",
+ "clap",
+ "consus-compression",
+ "criterion",
+ "getrandom 0.2.16",
+ "rand",
+ "regex",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "serde_with",
+ "tempfile",
+ "tokio",
+ "toml",
+ "uuid",
+ "wasm-bindgen",
+ "wasm-bindgen-futures",
+ "web-sys",
+]
+
+[[package]]
 name = "lazy_static"
 version = "1.5.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1422,32 +1470,6 @@ name = "overload"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "b15813163c1d831bf4a13c3610c05c0d03b39feb07f7e09fa234dac9b15aaf39"
-
-[[package]]
-name = "kleio-db"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "approx",
- "async-trait",
- "chrono",
- "clap",
- "criterion",
- "getrandom 0.2.16",
- "rand",
- "regex",
- "reqwest",
- "serde",
- "serde_json",
- "serde_with",
- "tempfile",
- "tokio",
- "toml",
- "uuid",
- "wasm-bindgen",
- "wasm-bindgen-futures",
- "web-sys",
-]
 
 [[package]]
 name = "oxidb_datatype_constraint_tests"
