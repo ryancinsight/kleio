@@ -71,10 +71,11 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
         let optimized_select_plan =
             self.optimizer.optimize_with_indexes(initial_select_plan, &self.index_manager)?;
 
-        let select_execution_tree = self.build_execution_tree(
+        let select_execution_tree = self.build_tree(
             optimized_select_plan,
             plan_snapshot_id.0, // Pass u64
             plan_committed_ids_u64_set.clone(),
+            super::planner::ScanShape::SqlRow,
         )?;
 
         // Get the table schema to find the primary key column

@@ -26,6 +26,35 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
             return Err(OxidbError::AlreadyExists { name: format!("Table '{table_name}'") });
         }
 
+        if columns.iter().filter(|col| col.is_primary_key).count() > 1 {
+            return Err(OxidbError::NotImplemented {
+                feature: "Composite legacy primary keys require a reviewed migration".into(),
+            });
+        }
+        // The old index naming convention is not injective when identifiers
+        // contain underscores. Reject collisions before writing any schema.
+        let mut names = std::collections::HashSet::new();
+        let manager = self
+            .index_manager
+            .read()
+            .map_err(|e| OxidbError::LockTimeout(format!("index read: {e}")))?;
+        for col in &columns {
+            if !super::utils::unambiguous_legacy_namespace(&table_name, &col.name)
+                || !names.insert(&col.name)
+            {
+                return Err(OxidbError::ConstraintViolation(
+                    "Ambiguous or duplicate SQL identifier".into(),
+                ));
+            }
+            if (col.is_primary_key || col.is_unique)
+                && manager.get_index(&format!("idx_{table_name}_{}", col.name)).is_some()
+            {
+                return Err(OxidbError::ConstraintViolation(
+                    "SQL index namespace already occupied".into(),
+                ));
+            }
+        }
+        drop(manager);
         let schema_to_store = crate::core::types::schema::Schema::new(columns);
 
         // Serialize the Schema object. Assuming JSON serialization for now.
@@ -143,6 +172,58 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
 
         let schema = schema_arc.as_ref();
 
+        // Resolve every owned row before removing any index or row.
+        let primary = schema.columns.iter().find(|col| col.is_primary_key);
+        if table_name.contains("_pk_")
+            || primary.is_some_and(|col| {
+                !super::utils::unambiguous_legacy_namespace(&table_name, &col.name)
+            })
+        {
+            return Err(OxidbError::Storage("DROP TABLE cannot prove the legacy namespace".into()));
+        }
+        let prefix = primary.map_or_else(
+            || format!("{table_name}_"),
+            |col| format!("{table_name}_pk_{}_", col.name),
+        );
+        let committed_ids = self
+            .transaction_manager
+            .get_committed_tx_ids_snapshot()
+            .into_iter()
+            .map(|id| id.0)
+            .collect();
+        let keys_to_delete = {
+            let store = self
+                .store
+                .read()
+                .map_err(|e| OxidbError::LockTimeout(format!("store read: {e}")))?;
+            let mut keys = Vec::new();
+            for (key, bytes) in store.scan_visible(0, &committed_ids)? {
+                let Some(suffix) = key.strip_prefix(prefix.as_bytes()) else {
+                    continue;
+                };
+                if primary.is_none()
+                    && std::str::from_utf8(suffix)
+                        .ok()
+                        .and_then(|s| uuid::Uuid::parse_str(s).ok())
+                        .is_none()
+                {
+                    continue;
+                }
+                let crate::core::types::DataType::Map(row) =
+                    crate::core::common::serialization::deserialize_data_type(&bytes)?
+                else {
+                    return Err(OxidbError::Storage("DROP TABLE found an unowned row".into()));
+                };
+                if let Some(col) = primary {
+                    let value = row.0.get(col.name.as_bytes()).ok_or_else(|| {
+                        OxidbError::Storage("DROP TABLE row lacks primary key".into())
+                    })?;
+                    super::utils::validate_primary_locator(&table_name, col, value, &key)?;
+                }
+                keys.push(key);
+            }
+            keys
+        };
         // 2. Drop associated indexes
         {
             let mut index_manager = self.index_manager.write().map_err(|e| {
@@ -151,59 +232,46 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
                 ))
             })?;
 
-            // Iterate over columns to find indexes created for PKs or Unique constraints
-            for col_def in &schema.columns {
-                if col_def.is_primary_key || col_def.is_unique {
-                    let index_name = format!("idx_{}_{}", table_name, col_def.name);
-
-                    if let Err(e) = index_manager.drop_index(&index_name) {
-                        // Log warning but continue? Or fail?
-                        // If index file deletion fails, it might be an issue.
-                        // But if index is just not found in map, it's fine.
-                        eprintln!("Warning: Failed to drop index '{index_name}': {e}");
-                    }
+            let names = schema
+                .columns
+                .iter()
+                .filter(|col| col.is_primary_key || col.is_unique)
+                .map(|col| format!("idx_{table_name}_{}", col.name))
+                .collect::<Vec<_>>();
+            if names.iter().any(|name| index_manager.get_index(name).is_none()) {
+                return Err(OxidbError::Index(
+                    "DROP TABLE cannot validate all owned indexes".into(),
+                ));
+            }
+            for name in names {
+                index_manager.drop_index(&name)?;
+            }
+        }
+        // 3. Delete all data rows associated with the table
+        {
+            let mut store = self
+                .store
+                .write()
+                .map_err(|e| OxidbError::LockTimeout(format!("store write: {e}")))?;
+            let tx = Transaction::new(TransactionId(0));
+            for key in keys_to_delete {
+                if !store.delete(&key, &tx, self.log_manager.next_lsn(), &committed_ids)? {
+                    return Err(OxidbError::Storage(
+                        "DROP TABLE row disappeared after validation".into(),
+                    ));
                 }
             }
-        }
-
-        // 3. Delete all data rows associated with the table
-        let prefix = format!("{}_", table_name).into_bytes();
-
-        {
-            let mut store = self.store.write().map_err(|e| {
-                OxidbError::LockTimeout(format!(
-                    "Failed to acquire write lock on store for drop table: {e}"
-                ))
-            })?;
-
-            // Scan all keys and identify those matching the table prefix
-            // Note: This is inefficient for large stores but required given current KeyValueStore trait limitations
-            let keys_to_delete: Vec<Vec<u8>> = store
-                .scan()?
-                .into_iter()
-                .filter(|(k, _)| k.starts_with(&prefix))
-                .map(|(k, _)| k)
-                .collect();
-
-            // Use a system transaction (ID 0) for these deletions
-            let tx = Transaction::new(TransactionId(0));
-            let lsn = self.log_manager.next_lsn();
-            let committed_ids = self
-                .transaction_manager
-                .get_committed_tx_ids_snapshot()
-                .into_iter()
-                .map(|id| id.0)
-                .collect();
-
-            for key in keys_to_delete {
-                store.delete(&key, &tx, lsn, &committed_ids)?;
+            if !store.delete(
+                &Self::schema_key(&table_name),
+                &tx,
+                self.log_manager.next_lsn(),
+                &committed_ids,
+            )? {
+                return Err(OxidbError::Storage(
+                    "DROP TABLE schema disappeared after validation".into(),
+                ));
             }
-
-            // Delete the schema key
-            let schema_key = Self::schema_key(&table_name);
-            store.delete(&schema_key, &tx, lsn, &committed_ids)?;
         }
-
         // 4. Clean up auto-increment state
         // Need to find and remove keys in `auto_increment_state` that start with "{table_name}."
         let keys_to_remove: Vec<String> = self

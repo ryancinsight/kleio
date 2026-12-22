@@ -1,4 +1,4 @@
-# Experimental transactional profile v1 (not legacy migration)
+# Experimental transactional profile v1
 
 `Connection::open_transactional(directory)` is an opt-in, append-only physical
 WAL profile for synthetic/local qualification. It is not an automatic upgrade
@@ -71,3 +71,73 @@ schemas, a non-first integer primary key, a value above 2^53, NULL, signed value
 and Unicode text. It verifies preservation and subsequent unique insertion in
 a reopened migrated profile. Malformed/foreign inputs must not create a
 destination root.
+## Legacy explicit transactions
+
+The transitional default API preserves the legacy zero-transaction
+autocommit records and snapshot format. Explicit nonzero DML writes and
+decisions now share the physical WAL; rollback restores the preceding rows
+and derived index entries. Explicit legacy CREATE/DROP and persistent index
+writes during an active transaction are rejected rather than producing an
+unrecoverable partial change. This is not a general legacy recovery upgrade:
+the default API has no enforced exclusive writer lease, and historical
+autocommit/secondary-index persistence is not proven to be authoritative.
+Use the detached reviewed-snapshot migration for the narrowly qualified
+leased profile. Do not read a concurrently written legacy database.
+## Default legacy reopen and constraints (canonical integer catalog)
+
+The transitional default API now rebuilds in-memory primary and secondary
+UNIQUE indexes from transaction-visible rows rather than loading potentially
+stale SQL index bytes. Reopening a canonical catalog is qualified for one
+non-null integer primary key, integer/text columns without auto-increment,
+simple ASCII identifiers (underscores allowed except the historical
+"_pk_" delimiter), exact row locators and noncolliding index names. Empty
+SQL catalogs and non-SQL stores retain their existing raw-store route.
+
+A legacy file whose SQL schema or stored rows cannot prove this contract
+is rejected on reopen; it is not silently converted, and the failed admission
+does not checkpoint the source or remove its retained WAL. Unknown files
+under the legacy index directory or symlinks are also rejected. Matching old
+index files are not trusted or rewritten by recovery itself. A successful
+explicit persist may regenerate those derived files using the existing
+legacy persistence API.
+
+Text primary keys remain usable for newly opened/live legacy sessions where
+the old locator is not already occupied. The historical text codec can alias
+different strings, so text-key reopen is deliberately rejected, even where
+the original session had no observed collision. Keep the source unchanged;
+review/export typed content using the originating application, then import it
+under a new verified canonical integer-key schema. The bounded
+reviewed-snapshot migration rejects such text-key sources; there is no
+automatic conversion or proof of historical record ownership.
+
+Constraint validation checks the visible canonical row set; duplicate INSERT
+rows, duplicate/unknown column assignments, and multi-target UPDATEs that
+would assign one non-null UNIQUE value to several rows fail before data/index
+mutation. NULL remains admissible more than once in nullable UNIQUE columns.
+This does not make legacy transaction-zero implicit writes failure-atomic
+under I/O failure, qualify secondary uniqueness outside the documented typed
+subset, repair arbitrary historical formats, or assert general database
+parity. The default legacy writer is still single-owner by contract without
+an enforced lease. Use the leased profile for its explicitly qualified
+physical transaction and migration boundaries.
+
+Canonical INTEGER/TEXT payload types are checked before either implicit or
+explicit INSERT/UPDATE can acknowledge a row. The "_pk_" delimiter is
+reserved in both table and column names. Composite legacy primary keys are
+rejected before a schema is written. Existing pending checkpoint staging
+(".tmp", even if parseable) blocks legacy SQL connection admission before
+the loader promotes or removes anything. Duplicate checkpoint keys and
+symlink/nonregular checkpoint or physical WAL paths are also rejected.
+Preserve all candidates for a reviewed recovery decision; no automatic
+promotion is authorized by this SQL route. The low-level historical
+SimpleFileKvStore::new recovery contract is unchanged and is not the
+qualified SQL admission route.
+SQL row mutations use the same legacy canonical locator encoder and typed
+ownership validator as indexed reads. Ambiguous raw text locators and
+multiple reserved delimiters are rejected; valid text-key live sessions
+retain the historical codec, not a new migration format. DELETE validates
+all selected row locators before deleting, preserves the stored before-image
+for undo, and rejects missing or foreign indexed locators. DROP TABLE
+checks exact owned rows and required indexes before mutation; explicit
+legacy DROP remains unsupported. This guards ordinary ownership and
+validation failures, not implicit transaction-zero I/O atomicity.

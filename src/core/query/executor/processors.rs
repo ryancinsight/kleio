@@ -45,6 +45,10 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> CommandProcesso
                     .current_active_transaction_id()
                     .unwrap_or(crate::core::common::types::TransactionId(0));
 
+                // Prepare all rows and reject batch conflicts before changing data or indexes.
+                let mut prepared = Vec::with_capacity(values.len());
+                let mut batch_keys = std::collections::HashSet::new();
+                let mut batch_unique = std::collections::HashSet::new();
                 for row_values_to_insert in values {
                     let mut row_map_data = std::collections::HashMap::new();
                     let mut pk_value_opt: Option<DataType> = None;
@@ -55,6 +59,15 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> CommandProcesso
                         if insert_column_names.len() != row_values_to_insert.len() {
                             return Err(OxidbError::Execution(
                                 "Column count does not match value count for INSERT.".to_string(),
+                            ));
+                        }
+                        let mut names = std::collections::HashSet::new();
+                        if insert_column_names.iter().any(|name| {
+                            !names.insert(name)
+                                || !schema.columns.iter().any(|col| col.name == *name)
+                        }) {
+                            return Err(OxidbError::ConstraintViolation(
+                                "Unknown or duplicate INSERT column".into(),
                             ));
                         }
                         for (col_name, value) in
@@ -106,6 +119,19 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> CommandProcesso
                             .cloned()
                             .unwrap_or(DataType::Null); // Treat missing columns in map as Null for constraint checks
 
+                        // Canonical integer/text catalogs must not write values
+                        // their own strict recovery format would reject.
+                        if matches!(col_def.data_type, ColumnType::Integer | ColumnType::Text)
+                            && !super::profile_rows::profile_value_matches(
+                                &col_def.data_type,
+                                &value_for_column,
+                            )
+                        {
+                            return Err(OxidbError::ConstraintViolation(format!(
+                                "Invalid type for {}.{}",
+                                table_name, col_def.name
+                            )));
+                        }
                         // NOT NULL Check
                         if !col_def.is_nullable && value_for_column == DataType::Null {
                             return Err(OxidbError::ConstraintViolation(format!(
@@ -121,6 +147,13 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> CommandProcesso
                                 // Standard SQL: Multiple NULLs allowed in UNIQUE column, but not for PK.
                                 // PK nullability is already handled by is_nullable = false for PKs.
                             } else {
+                                if !batch_unique
+                                    .insert((col_def.name.as_str(), value_for_column.clone()))
+                                {
+                                    return Err(OxidbError::ConstraintViolation(
+                                        "Duplicate UNIQUE value in INSERT batch".into(),
+                                    ));
+                                }
                                 // For INSERT, current_row_pk_bytes is None as there's no "current row" yet.
                                 executor.check_uniqueness(
                                     table_name,
@@ -147,6 +180,14 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> CommandProcesso
                         format!("{}_{}", table_name, uuid::Uuid::new_v4()).into_bytes()
                     };
 
+                    if !batch_keys.insert(kv_key.clone()) || executor.get(&kv_key)?.is_some() {
+                        return Err(OxidbError::ConstraintViolation(
+                            "Duplicate or ambiguous canonical row locator".into(),
+                        ));
+                    }
+                    prepared.push((kv_key, row_map_data));
+                }
+                for (kv_key, row_map_data) in prepared {
                     // Use the owned row for indexing before moving it to storage.
                     for col_def in &schema.columns {
                         if col_def.is_primary_key || col_def.is_unique {

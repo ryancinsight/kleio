@@ -109,7 +109,17 @@ pub fn datatype_to_ast_literal(data_type: &DataType) -> Result<AstLiteralValue, 
 }
 
 /// The persisted SQL key encoding used by INSERT. Keep legacy bytes unchanged.
-pub(super) fn legacy_sql_primary_key(table: &str, column: &str, value: &DataType) -> Vec<u8> {
+pub(super) fn unambiguous_legacy_namespace(table: &str, column: &str) -> bool {
+    let identifier = |name: &str| {
+        !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    };
+    identifier(table)
+        && identifier(column)
+        && !table.contains("_pk_")
+        && !column.contains("_pk_")
+        && column != "_kv_key"
+}
+pub(crate) fn legacy_sql_primary_key(table: &str, column: &str, value: &DataType) -> Vec<u8> {
     if let DataType::String(text) = value {
         if column == "_kv_key" {
             return text.as_bytes().to_vec();
@@ -124,35 +134,40 @@ pub(super) fn legacy_sql_primary_key(table: &str, column: &str, value: &DataType
 }
 
 /// Validate an indexed candidate against the table's PK and the original filter.
-pub(super) fn checked_indexed_update_key(
+pub(crate) fn validate_primary_locator(
+    table: &str,
+    primary: &crate::core::common::types::ColumnDef,
+    value: &DataType,
+    key: &[u8],
+) -> Result<(), OxidbError> {
+    let invalid = || OxidbError::Execution("SQL row locator ownership could not be proven".into());
+    let marker = b"_pk_";
+    if !unambiguous_legacy_namespace(table, &primary.name)
+        || !super::profile_rows::profile_value_matches(&primary.data_type, value)
+        || value == &DataType::Null
+        || key.windows(marker.len()).filter(|window| *window == marker).count() != 1
+        || key != legacy_sql_primary_key(table, &primary.name, value)
+    {
+        return Err(invalid());
+    }
+    Ok(())
+}
+
+pub(crate) fn checked_indexed_update_key(
     table: &str,
     primary: &crate::core::common::types::ColumnDef,
     predicate: &crate::core::optimizer::SimplePredicate,
     key: Vec<u8>,
     row: &crate::core::types::JsonSafeMap,
 ) -> Result<Vec<u8>, OxidbError> {
-    use crate::core::common::types::ColumnType;
-    let invalid =
-        || OxidbError::Execution("Indexed UPDATE could not validate its row locator".into());
-    let primary_value = row.0.get(primary.name.as_bytes()).ok_or_else(invalid)?;
-    let primary_type_matches = matches!(
-        (&primary.data_type, primary_value),
-        (ColumnType::Integer, DataType::Integer(_))
-            | (ColumnType::Text, DataType::String(_))
-            | (ColumnType::Boolean, DataType::Boolean(_))
-            | (ColumnType::Float, DataType::Float(_))
-            | (ColumnType::Blob, DataType::RawBytes(_))
-            | (ColumnType::Vector(_), DataType::Vector(_))
-    );
-    let marker = b"_pk_";
-    // Raw text keys are unscoped. Multiple markers permit more than one
-    // table boundary in the legacy encoding. Neither can prove ownership.
-    if !primary_type_matches
-        || (primary.name == "_kv_key" && matches!(primary_value, DataType::String(_)))
-        || !key.strip_prefix(table.as_bytes()).is_some_and(|suffix| suffix.starts_with(marker))
-        || key.windows(marker.len()).filter(|window| *window == marker).count() != 1
-        || key != legacy_sql_primary_key(table, &primary.name, primary_value)
-        || predicate.operator != "="
+    let invalid = || {
+        OxidbError::Execution(
+            "Indexed SQL mutation could not validate its row locator or predicate".into(),
+        )
+    };
+    let value = row.0.get(primary.name.as_bytes()).ok_or_else(invalid)?;
+    validate_primary_locator(table, primary, value, &key)?;
+    if predicate.operator != "="
         || predicate.value == DataType::Null
         || row.0.get(predicate.column.as_bytes()) != Some(&predicate.value)
     {
@@ -160,7 +175,6 @@ pub(super) fn checked_indexed_update_key(
     }
     Ok(key)
 }
-
 #[cfg(test)]
 mod indexed_update_locator_tests {
     use super::*;

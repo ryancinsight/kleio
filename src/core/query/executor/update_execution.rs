@@ -13,16 +13,6 @@ use std::collections::{HashMap, HashSet}; // Removed AstLiteralValue
 use std::sync::Arc; // Import the helper
 
 impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S> {
-    /// Efficiently format key string using iterator combinators
-    /// Reduces allocations and improves performance for key generation
-    fn format_key_string(table_name: &str, pk_column_name: &str, pk_value: &DataType) -> String {
-        format!("{table_name}_pk_{pk_column_name}_{pk_value:?}")
-            .chars()
-            .filter(|&c| c != '(' && c != ')' && c != '"')
-            .collect::<String>()
-            .replace("Integer", "")
-            .replace("String", "")
-    }
     /// Handles an UPDATE command.
     /// This involves:
     /// 1. Planning and executing a SELECT-like sub-query to find rows matching the condition.
@@ -120,12 +110,12 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
             .ok_or_else(|| OxidbError::TableNotFound(source_table_name.clone()))?;
 
         // Find the primary key column index and name using iterator
-        let (pk_index, pk_column_name) = schema
+        let pk_index = schema
             .columns
             .iter()
             .enumerate()
             .find(|(_, col)| col.is_primary_key)
-            .map(|(idx, col)| (idx, col.name.clone()))
+            .map(|(idx, _)| idx)
             .ok_or_else(|| OxidbError::Internal("Table has no primary key column".to_string()))?;
 
         // Use efficient error handling with try_fold to avoid collecting partial results on error
@@ -170,20 +160,12 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
                     )));
                 }
 
-                // Construct the key from table name and primary key value using same format as INSERT
-                let pk_value = &tuple[pk_index];
-                let key_string = if pk_column_name == "_kv_key" {
-                    // Special convention: if PK column is named _kv_key and is String, use its value directly
-                    match pk_value {
-                        DataType::String(s) => s.clone(),
-                        _ => Self::format_key_string(&source_table_name, &pk_column_name, pk_value),
-                    }
-                } else {
-                    // Standard PK-based key generation using efficient helper method
-                    Self::format_key_string(&source_table_name, &pk_column_name, pk_value)
-                };
-
-                acc.push(key_string.into_bytes());
+                let primary = &schema.columns[pk_index];
+                let value = &tuple[pk_index];
+                let key =
+                    super::utils::legacy_sql_primary_key(&source_table_name, &primary.name, value);
+                super::utils::validate_primary_locator(&source_table_name, primary, value, &key)?;
+                acc.push(key);
                 Ok(acc)
             },
         )?;
@@ -199,6 +181,56 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
             OxidbError::Execution(format!("Table '{source_table_name}' not found for UPDATE."))
         })?;
         let schema = schema_arc.as_ref();
+        // Validate the complete target set before changing the first row.
+        // An assignment here is one literal shared by every selected row.
+        let mut assigned = HashSet::new();
+        for assignment in &assignments_cmd {
+            let column =
+                schema.columns.iter().find(|col| col.name == assignment.column).ok_or_else(
+                    || OxidbError::ConstraintViolation("Unknown UPDATE column".into()),
+                )?;
+            if !assigned.insert(&column.name) {
+                return Err(OxidbError::ConstraintViolation("Duplicate UPDATE column".into()));
+            }
+            let value = &assignment.value;
+            if matches!(
+                column.data_type,
+                crate::core::common::types::ColumnType::Integer
+                    | crate::core::common::types::ColumnType::Text
+            ) && !super::profile_rows::profile_value_matches(&column.data_type, value)
+            {
+                return Err(OxidbError::ConstraintViolation(format!(
+                    "Invalid type for {source_table_name}.{}",
+                    column.name
+                )));
+            }
+            if value == &DataType::Null && !column.is_nullable {
+                return Err(OxidbError::ConstraintViolation("NOT NULL constraint failed".into()));
+            }
+            if column.is_primary_key
+                && keys_to_update.iter().any(|key| {
+                    super::utils::legacy_sql_primary_key(&source_table_name, &column.name, value)
+                        != *key
+                })
+            {
+                return Err(OxidbError::NotImplemented {
+                    feature: "Legacy PRIMARY KEY relocation requires a reviewed migration".into(),
+                });
+            }
+            if column.is_unique && value != &DataType::Null {
+                if keys_to_update.len() > 1 {
+                    return Err(OxidbError::ConstraintViolation(
+                        "UPDATE would duplicate a UNIQUE value across rows".into(),
+                    ));
+                }
+                self.check_uniqueness(
+                    &source_table_name,
+                    &column.name,
+                    value,
+                    keys_to_update.first(),
+                )?;
+            }
+        }
 
         for key in keys_to_update {
             let current_op_tx_id: TransactionId;
@@ -234,7 +266,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
             let current_value_bytes_opt = self
                 .store
                 .read()
-                .expect("Failed to acquire read lock on store for update")
+                .map_err(|e| OxidbError::LockTimeout(format!("store read: {e}")))?
                 .get(&key, current_op_tx_id.0, &committed_ids_for_get_u64_set)?;
 
             if let Some(current_value_bytes) = current_value_bytes_opt {
@@ -242,6 +274,16 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
 
                 if let DataType::Map(JsonSafeMap(ref mut map_data)) = current_data_type {
                     // Use JsonSafeMap
+                    let primary = &schema.columns[pk_index];
+                    let value = map_data.get(primary.name.as_bytes()).ok_or_else(|| {
+                        OxidbError::Storage("UPDATE row lacks its primary key".into())
+                    })?;
+                    super::utils::validate_primary_locator(
+                        &source_table_name,
+                        primary,
+                        value,
+                        &key,
+                    )?;
                     // Apply assignments to a temporary map to check constraints first
                     let mut temp_updated_map_data = map_data.clone();
                     for assignment_cmd in &assignments_cmd {
@@ -333,11 +375,12 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
                                             self.transaction_manager.get_active_transaction_mut()
                                         {
                                             active_tx_mut.add_undo_operation(
-                                                UndoOperation::IndexRevertInsert {
-                                                    // To revert delete, we insert
+                                                UndoOperation::IndexRevertDelete {
+                                                    // Restore the value removed from the index.
                                                     index_name: index_name.clone(),
                                                     key: key.clone(),
-                                                    value_for_index: old_serialized_column_value,
+                                                    old_value_for_index:
+                                                        old_serialized_column_value,
                                                 },
                                             );
                                         }
@@ -362,12 +405,11 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
                                             self.transaction_manager.get_active_transaction_mut()
                                         {
                                             active_tx_mut.add_undo_operation(
-                                                UndoOperation::IndexRevertDelete {
-                                                    // To revert insert, we delete
+                                                UndoOperation::IndexRevertInsert {
+                                                    // Remove the value added to the index.
                                                     index_name, // index_name is moved here
                                                     key: key.clone(),
-                                                    old_value_for_index:
-                                                        new_serialized_column_value, // This is the value that was inserted
+                                                    value_for_index: new_serialized_column_value,
                                                 },
                                             );
                                         }
@@ -427,13 +469,13 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
                         {
                             // These are for the "default_value_index", not the per-column ones.
                             active_tx_mut.add_undo_operation(UndoOperation::IndexRevertInsert {
-                                // To revert new value, insert it back
+                                // Remove the newly indexed value.
                                 index_name: "default_value_index".to_string(),
                                 key: key.clone(),
                                 value_for_index: updated_value_bytes.clone(),
                             });
                             active_tx_mut.add_undo_operation(UndoOperation::IndexRevertDelete {
-                                // To revert old value's deletion, delete it
+                                // Restore the old indexed value.
                                 index_name: "default_value_index".to_string(),
                                 key: key.clone(),
                                 old_value_for_index: current_value_bytes.clone(),

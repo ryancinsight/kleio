@@ -31,6 +31,12 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
         {
             return command.process(self);
         }
+        if !self.physical_authority
+            && self.transaction_manager.current_active_transaction_id().is_some_and(|id| id.0 != 0)
+            && matches!(command, Command::CreateTable { .. } | Command::DropTable { .. })
+        {
+            return Err(OxidbError::NotImplemented { feature: "Explicit legacy DDL is not durable; migrate to the leased transactional profile".into() });
+        }
         let mut requires_auto_commit = false;
         let is_transaction_management_command = matches!(
             command,
@@ -43,7 +49,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
             // If no active transaction and not a TxMgmt command, start Tx0 for auto-commit.
             // This directly calls TransactionManager's method to set active_transaction to Tx0.
             if self.physical_authority {
-                self.transaction_manager.begin_external()?;
+                self.transaction_manager.begin_physical()?;
             } else {
                 self.transaction_manager.begin_transaction_with_id(TransactionId(0))?;
             }
@@ -55,7 +61,12 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
         let result = command.process(self);
 
         if requires_auto_commit
-            || (self.physical_authority && result.is_err() && !is_transaction_management_command)
+            || (result.is_err()
+                && !is_transaction_management_command
+                && self
+                    .transaction_manager
+                    .current_active_transaction_id()
+                    .is_some_and(|id| id.0 != 0))
         {
             // If a temporary transaction (Tx0) was started for auto-commit.
             if result.is_ok() {

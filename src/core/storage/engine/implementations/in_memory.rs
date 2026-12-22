@@ -92,6 +92,10 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for InMemoryKvStore {
         self.get(key, snapshot_id, committed_ids).map(|opt| opt.is_some())
     }
 
+    fn supports_physical_decisions(&self) -> bool {
+        true
+    }
+
     fn log_wal_entry(&mut self, entry: &WalEntry) -> Result<(), OxidbError> {
         let (id, aborted) = match entry {
             WalEntry::TransactionCommit { transaction_id, .. } => (*transaction_id, false),

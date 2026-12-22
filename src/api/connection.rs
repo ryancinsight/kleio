@@ -174,7 +174,7 @@ impl Connection {
     /// Creates a connection with a specific config (internal helper)
     fn new_with_config(config: &Config) -> Result<Self, OxidbError> {
         let store_path = config.database_path();
-        let store = SimpleFileKvStore::new(store_path)?;
+        let store = SimpleFileKvStore::open_legacy_sql(&store_path)?;
 
         let wal_writer_config = crate::core::wal::writer::WalWriterConfig::default();
         let tm_wal_path = config.wal_path();

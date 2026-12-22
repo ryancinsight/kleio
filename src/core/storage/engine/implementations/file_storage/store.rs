@@ -41,15 +41,20 @@ pub struct SimpleFileKvStore {
     wal_healthy: AtomicBool,
     next_recovered_lsn: u64,
     lease: Option<std::fs::File>,
+    preserve_on_drop: bool,
 }
 
 impl SimpleFileKvStore {
     /// Creates a new `SimpleFileKvStore` instance.
     pub fn new(path: impl AsRef<Path>) -> Result<Self, OxidbError> {
-        Self::new_with_mode(path.as_ref(), false)
+        Self::new_with_mode(path.as_ref(), false, false)
     }
 
-    fn new_with_mode(path: &Path, strict: bool) -> Result<Self, OxidbError> {
+    pub(crate) fn open_legacy_sql(path: &Path) -> Result<Self, OxidbError> {
+        Self::new_with_mode(path, false, true)
+    }
+
+    fn new_with_mode(path: &Path, strict: bool, sql_legacy: bool) -> Result<Self, OxidbError> {
         // Changed
         let path_buf = path.to_path_buf();
 
@@ -73,7 +78,21 @@ impl SimpleFileKvStore {
 
         // load_data_from_disk and replay_wal_into_cache still need the explicitly derived wal_file_path
         // because they operate before the store's wal_writer might have created its file.
-        persistence::load_data_from_disk(&path_buf, &wal_file_path, &mut cache)?;
+        if sql_legacy {
+            persistence::load_sql_data_from_disk(&path_buf, &mut cache)?;
+            match std::fs::symlink_metadata(&wal_file_path) {
+                Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {}
+                Ok(_) => {
+                    return Err(OxidbError::Storage(
+                        "Legacy SQL WAL requires a regular file".into(),
+                    ))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        } else {
+            persistence::load_data_from_disk(&path_buf, &wal_file_path, &mut cache)?;
+        }
         let recovered = recovery::replay_wal_into_cache(&mut cache, &wal_file_path, strict)?;
 
         Ok(Self {
@@ -85,6 +104,7 @@ impl SimpleFileKvStore {
             wal_healthy: AtomicBool::new(!recovered.invalid_tail),
             next_recovered_lsn: recovered.next_lsn,
             lease: None,
+            preserve_on_drop: false,
         })
     }
 
@@ -102,7 +122,7 @@ impl SimpleFileKvStore {
                 "Transactional profile does not admit a legacy checkpoint".into(),
             ));
         }
-        let mut store = Self::new_with_mode(path, true)?;
+        let mut store = Self::new_with_mode(path, true, false)?;
         store.lease = Some(lease);
         if !store.wal_healthy.load(Ordering::Acquire) || store.next_recovered_lsn == u64::MAX {
             return Err(OxidbError::Storage(
@@ -310,6 +330,13 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
             self.committed.iter().chain(&self.retired_uncommitted).copied().max().unwrap_or(0);
         (self.committed.iter().copied().collect(), high.saturating_add(1))
     }
+    fn preserve_original_on_failed_open(&mut self) {
+        self.preserve_on_drop = true;
+    }
+    fn supports_physical_decisions(&self) -> bool {
+        true
+    }
+
     fn log_wal_entry(
         &mut self,
         entry: &super::super::super::wal::WalEntry,
@@ -432,7 +459,7 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
 impl Drop for SimpleFileKvStore {
     fn drop(&mut self) {
         // The leased profile recovers solely from its retained WAL.
-        if self.lease.is_some() {
+        if self.lease.is_some() || self.preserve_on_drop {
             return;
         }
         // The save_data_to_disk function (now in persistence module) should handle WAL clearing.
