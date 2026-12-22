@@ -558,6 +558,44 @@ mod tests {
             .is_err());
     }
     #[test]
+    fn public_command_processor_cannot_bypass_decimal_admission() {
+        use crate::core::common::types::{ColumnDef, ColumnType, DecimalType};
+        use crate::core::query::commands::Command;
+        use crate::core::query::executor::processors::CommandProcessor;
+        use crate::core::types::DataType;
+        let (mut executor, _dir) = create_test_executor();
+        let spec = DecimalType::new(20, 4).unwrap();
+        let command = Command::CreateTable {
+            table_name: "unsafeDecimal".into(),
+            columns: vec![
+                ColumnDef::primary_key("id".into(), ColumnType::Integer),
+                ColumnDef::new("amount".into(), ColumnType::Decimal(spec), false),
+            ],
+        };
+        assert!(command.process(&mut executor).is_err());
+        assert!(executor.get_table_schema("unsafeDecimal").unwrap().is_none());
+        let create = crate::core::query::parser::parse_query(
+            "CREATE TABLE safe (id INTEGER PRIMARY KEY, amount INTEGER)",
+        )
+        .unwrap();
+        create.process(&mut executor).unwrap();
+        let insert = Command::SqlInsert {
+            table_name: "safe".into(),
+            columns: None,
+            values: vec![vec![
+                DataType::Integer(1),
+                DataType::Decimal(spec.parse_exact("1.0000").unwrap()),
+            ]],
+        };
+        assert!(insert.process(&mut executor).is_err());
+        assert!(executor
+            .get(&super::super::utils::legacy_sql_primary_key("safe", "id", &DataType::Integer(1)))
+            .unwrap()
+            .is_none());
+        drop(executor);
+        drop(_dir);
+    }
+    #[test]
     fn test_executor_creation() {
         let (_executor, _temp_dir) = create_test_executor();
         // If we get here without panicking, the test passes

@@ -17,6 +17,17 @@ pub trait CommandProcessor<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 's
 // Implementation of CommandProcessor for the Command enum itself
 impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> CommandProcessor<S> for Command {
     fn process(&self, executor: &mut QueryExecutor<S>) -> Result<ExecutionResult, OxidbError> {
+        // Public callers must never bypass profile admission or transaction
+        // orchestration. The validated dispatch below is crate-private.
+        executor.execute_command(self.clone())
+    }
+}
+
+impl Command {
+    pub(super) fn process_validated<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
+        &self,
+        executor: &mut QueryExecutor<S>,
+    ) -> Result<ExecutionResult, OxidbError> {
         match self {
             Self::BeginTransaction => executor.handle_begin_transaction(),
             Self::CommitTransaction => executor.handle_commit_transaction(),

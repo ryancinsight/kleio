@@ -3,7 +3,7 @@ use super::{ExecutionResult, QueryExecutor};
 use crate::core::common::types::TransactionId;
 use crate::core::common::OxidbError;
 use crate::core::query::commands::Command;
-use crate::core::query::executor::processors::CommandProcessor;
+
 use crate::core::query::sql::translator::{translate_bound_ast, validate_select_shape};
 use crate::core::storage::engine::traits::KeyValueStore; // Required for TransactionId(0)
 
@@ -37,7 +37,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
             && matches!(command, Command::Select { .. })
             && self.transaction_manager.current_active_transaction_id().is_none()
         {
-            return command.process(self);
+            return command.process_validated(self);
         }
         if !self.physical_authority
             && self.transaction_manager.current_active_transaction_id().is_some_and(|id| id.0 != 0)
@@ -64,9 +64,9 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
             requires_auto_commit = true;
         }
 
-        // Delegate processing to the command itself (via CommandProcessor trait)
+        // Dispatch only after profile admission and transaction setup.
         // This will call the specific handle_... method in QueryExecutor or logic in processors.rs
-        let result = command.process(self);
+        let result = command.process_validated(self);
 
         if requires_auto_commit
             || (result.is_err()
