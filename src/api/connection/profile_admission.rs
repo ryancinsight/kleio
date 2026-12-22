@@ -124,3 +124,49 @@ pub(super) fn reject_leased_profile_ancestor(directory: &Path) -> Result<(), Oxi
     }
     Ok(())
 }
+
+/// Shared writer and observer admission of the exact established profile files.
+pub(super) fn validate_profile_entries(
+    path: &Path,
+    expected_manifest: &[u8],
+) -> Result<bool, OxidbError> {
+    let existing = path.join("manifest").exists();
+    for entry in std::fs::read_dir(path)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let kind = entry.file_type()?;
+        let allowed = (name == "writer.lock" && kind.is_file())
+            || (existing
+                && ((name == "manifest" || name == "rows.db.wal") && kind.is_file()
+                    || name == "indexes" && kind.is_dir()));
+        if !allowed || kind.is_symlink() {
+            return Err(OxidbError::Storage(
+                "Unknown file or symbolic link in transactional profile".into(),
+            ));
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            if entry.metadata()?.file_attributes() & 0x400 != 0 {
+                return Err(OxidbError::Storage("Reparse point in transactional profile".into()));
+            }
+        }
+        if name == "indexes" && kind.is_dir() && std::fs::read_dir(entry.path())?.next().is_some() {
+            return Err(OxidbError::Storage("Transactional index directory must be empty".into()));
+        }
+    }
+    if existing {
+        let manifest = path.join("manifest");
+        let metadata = fs::symlink_metadata(&manifest)?;
+        if ambiguous_manifest(&metadata) || metadata.len() != expected_manifest.len() as u64 {
+            return Err(OxidbError::Storage("Unknown transactional profile version".into()));
+        }
+        let mut file = fs::File::open(manifest)?;
+        let mut bytes = Vec::new();
+        file.by_ref().take(expected_manifest.len() as u64 + 1).read_to_end(&mut bytes)?;
+        if bytes != expected_manifest {
+            return Err(OxidbError::Storage("Unknown transactional profile version".into()));
+        }
+    }
+    Ok(existing)
+}

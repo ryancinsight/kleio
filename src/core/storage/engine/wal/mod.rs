@@ -400,6 +400,8 @@ mod tests {
 #[derive(Debug)]
 pub struct WalWriter {
     wal_file_path: PathBuf,
+    #[cfg(test)]
+    fail_next_sync: std::sync::atomic::AtomicBool,
 }
 
 impl WalWriter {
@@ -416,7 +418,16 @@ impl WalWriter {
         } else {
             wal_file_path_buf.set_extension("wal");
         }
-        Self { wal_file_path: wal_file_path_buf }
+        Self {
+            wal_file_path: wal_file_path_buf,
+            #[cfg(test)]
+            fail_next_sync: std::sync::atomic::AtomicBool::new(false),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_sync_for_test(&self) {
+        self.fail_next_sync.store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// Logs a `WalEntry` to the WAL file.
@@ -436,6 +447,12 @@ impl WalWriter {
         let mut writer = BufWriter::new(file);
         <WalEntry as DataSerializer<WalEntry>>::serialize(entry, &mut writer)?;
         writer.flush().map_err(OxidbError::Io)?;
+        #[cfg(test)]
+        if self.fail_next_sync.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            return Err(OxidbError::Io(io::Error::other(
+                "synthetic sync failure after complete WAL flush",
+            )));
+        }
         writer.get_ref().sync_all().map_err(OxidbError::Io)?;
 
         Ok(())
@@ -489,6 +506,18 @@ impl DataDeserializer<Self> for WalEntry {
     /// - `Err(OxidbError::Io)` for any I/O issues, including unexpected EOF.
     /// - `Err(OxidbError::Deserialization)` for checksum mismatches or unknown operation types.
     fn deserialize<R: Read>(reader: &mut R) -> Result<Self, OxidbError> {
+        Self::deserialize_bounded(reader, 1_000_000_000)
+    }
+}
+
+impl WalEntry {
+    /// Shared physical parser; bounded readers may choose a smaller payload
+    /// allocation limit without changing the wire format or CRC calculation.
+    pub(crate) fn deserialize_bounded<R: Read>(
+        reader: &mut R,
+        max_field_bytes: usize,
+    ) -> Result<Self, OxidbError> {
+        use crate::core::common::serialization::deserialize_bounded_bytes;
         let mut reader = ChecksumReader { inner: reader, crc: Crc32::new() };
         let mut operation_type_buffer = [0u8; 1];
         match reader.read_exact(&mut operation_type_buffer) {
@@ -513,10 +542,10 @@ impl DataDeserializer<Self> for WalEntry {
                     .map_err(|e| map_eof_error(e, "transaction ID for PUT"))?;
                 let transaction_id = u64::from_le_bytes(tx_id_bytes);
 
-                let key = <Vec<u8> as DataDeserializer<Vec<u8>>>::deserialize(&mut reader)
+                let key = deserialize_bounded_bytes(&mut reader, max_field_bytes)
                     .map_err(|e| map_deserialization_eof(e, "key for PUT operation"))?;
 
-                let value = <Vec<u8> as DataDeserializer<Vec<u8>>>::deserialize(&mut reader)
+                let value = deserialize_bounded_bytes(&mut reader, max_field_bytes)
                     .map_err(|e| map_deserialization_eof(e, "value for PUT operation"))?;
 
                 Self::Put { lsn, transaction_id, key, value }
@@ -534,7 +563,7 @@ impl DataDeserializer<Self> for WalEntry {
                     .map_err(|e| map_eof_error(e, "transaction ID for DELETE"))?;
                 let transaction_id = u64::from_le_bytes(tx_id_bytes);
 
-                let key = <Vec<u8> as DataDeserializer<Vec<u8>>>::deserialize(&mut reader)
+                let key = deserialize_bounded_bytes(&mut reader, max_field_bytes)
                     .map_err(|e| map_deserialization_eof(e, "key for DELETE operation"))?;
 
                 Self::Delete { lsn, transaction_id, key }

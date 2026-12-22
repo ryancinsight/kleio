@@ -7,7 +7,8 @@ mod connection;
 pub mod types;
 
 pub use connection::{
-    Connection, DecimalIndexSnapshot, LegacyMigrationReceipt, VendorMigrationReceipt,
+    CommittedSnapshot, Connection, DecimalIndexSnapshot, LegacyMigrationReceipt,
+    VendorMigrationReceipt,
 };
 pub use types::{QueryResult, Row};
 

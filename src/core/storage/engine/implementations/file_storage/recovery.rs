@@ -1,4 +1,4 @@
-use crate::core::common::{traits::DataDeserializer, OxidbError};
+use crate::core::common::OxidbError;
 use crate::core::storage::engine::{traits::VersionedValue, wal::WalEntry};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -29,8 +29,25 @@ pub(super) fn replay_wal_into_cache(
         }
         Err(error) => return Err(OxidbError::Io(error)),
     };
+    let mut wal_file = wal_file;
     let length = wal_file.metadata()?.len();
-    let mut reader = BufReader::new(wal_file.take(length));
+    let recovered = replay_prefix_into_cache(cache, &mut wal_file, length, strict, None)?;
+    if wal_file.metadata()?.len() < length {
+        return Err(OxidbError::Storage("Physical WAL was truncated during recovery".into()));
+    }
+    Ok(recovered)
+}
+
+/// Reuse the exact chronological two-pass decision replay for a read-only
+/// captured prefix. The historical file-store caller retains its old limits.
+fn replay_prefix_into_cache<R: Read + Seek>(
+    cache: &mut HashMap<Vec<u8>, Vec<VersionedValue<Vec<u8>>>>,
+    source: R,
+    length: u64,
+    strict: bool,
+    limits: Option<ObserverLimits>,
+) -> Result<RecoveredDecisions, OxidbError> {
+    let mut reader = BufReader::new(source.take(length));
     let mut committed = HashSet::new();
     let mut rolled_back = HashSet::new();
     let mut valid_records = 0u64;
@@ -45,7 +62,13 @@ pub(super) fn replay_wal_into_cache(
         if reader.fill_buf()?.is_empty() {
             break;
         }
-        match WalEntry::deserialize(&mut reader) {
+        if limits.is_some_and(|limits| valid_records >= limits.records) {
+            return Err(OxidbError::Storage("Snapshot WAL record limit exceeded".into()));
+        }
+        match WalEntry::deserialize_bounded(
+            &mut reader,
+            limits.map_or(1_000_000_000, |limits| limits.field_bytes),
+        ) {
             Ok(entry) => {
                 valid_records += 1;
                 let lsn = match &entry {
@@ -114,12 +137,18 @@ pub(super) fn replay_wal_into_cache(
         }
     }
 
-    let mut wal_file = reader.into_inner().into_inner();
-    wal_file.rewind()?;
-    let mut reader = BufReader::new(wal_file.take(length));
+    if limits.is_some() && invalid_tail {
+        return Err(OxidbError::Storage("Invalid captured snapshot WAL prefix".into()));
+    }
+    let mut source = reader.into_inner().into_inner();
+    source.rewind()?;
+    let mut reader = BufReader::new(source.take(length));
     let eligible = |id| (id == 0 || committed.contains(&id)) && !rolled_back.contains(&id);
     for _ in 0..valid_records {
-        match WalEntry::deserialize(&mut reader)? {
+        match WalEntry::deserialize_bounded(
+            &mut reader,
+            limits.map_or(1_000_000_000, |limits| limits.field_bytes),
+        )? {
             WalEntry::Put { key, value, transaction_id, .. } if eligible(transaction_id) => {
                 let versions = cache.entry(key).or_default();
                 expire_version(versions, transaction_id, &committed);
@@ -137,13 +166,68 @@ pub(super) fn replay_wal_into_cache(
             _ => {}
         }
     }
-    if reader.get_ref().get_ref().metadata()?.len() < length {
-        return Err(OxidbError::Storage("Physical WAL was truncated during recovery".into()));
-    }
     committed.retain(|id| *id != 0 && !rolled_back.contains(id));
     pending.extend(rolled_back.into_iter().filter(|id| *id != 0));
     pending.retain(|id| !committed.contains(id));
     Ok(RecoveredDecisions { committed, retired_uncommitted: pending, invalid_tail, next_lsn })
+}
+
+#[derive(Clone, Copy)]
+struct ObserverLimits {
+    records: u64,
+    field_bytes: usize,
+}
+
+pub(crate) const MAX_OBSERVER_WAL_BYTES: usize = 16 * 1024 * 1024;
+const OBSERVER_LIMITS: ObserverLimits =
+    ObserverLimits { records: 100_000, field_bytes: 1024 * 1024 };
+
+/// The observer parses one immutable, bounded byte capture. Every field
+/// allocation and record count is bounded before materializing a cache.
+/// No storage writer, file checkpoint, log or lease is constructed.
+pub(crate) struct ObservedWal {
+    cache: HashMap<Vec<u8>, Vec<VersionedValue<Vec<u8>>>>,
+    decisions: RecoveredDecisions,
+}
+
+impl ObservedWal {
+    pub(crate) fn decode(prefix: &[u8]) -> Result<Self, OxidbError> {
+        if prefix.len() > MAX_OBSERVER_WAL_BYTES {
+            return Err(OxidbError::Storage("Snapshot WAL byte limit exceeded".into()));
+        }
+        let mut cache = HashMap::new();
+        let decisions = replay_prefix_into_cache(
+            &mut cache,
+            std::io::Cursor::new(prefix),
+            prefix.len() as u64,
+            true,
+            Some(OBSERVER_LIMITS),
+        )?;
+        Ok(Self { cache, decisions })
+    }
+
+    pub(super) fn committed(&self) -> &HashSet<u64> {
+        &self.decisions.committed
+    }
+
+    pub(crate) fn latest_committed(&self) -> u64 {
+        self.decisions.committed.iter().copied().max().unwrap_or(0)
+    }
+
+    pub(crate) fn next_lsn(&self) -> u64 {
+        self.decisions.next_lsn
+    }
+
+    pub(crate) fn visible_rows(&self) -> impl Iterator<Item = (&[u8], &[u8])> + Clone {
+        self.cache.iter().filter_map(|(key, versions)| {
+            crate::core::storage::engine::traits::visible_version(
+                versions,
+                0,
+                &self.decisions.committed,
+            )
+            .map(|value| (key.as_slice(), value.as_slice()))
+        })
+    }
 }
 
 fn expire_version(

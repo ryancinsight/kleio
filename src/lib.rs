@@ -156,7 +156,7 @@ pub mod wasm;
 // Public API exports
 pub use crate::core::common::types::Value;
 pub use api::{
-    Connection, DecimalIndexSnapshot, LegacyMigrationReceipt, QueryResult, Row,
+    CommittedSnapshot, Connection, DecimalIndexSnapshot, LegacyMigrationReceipt, QueryResult, Row,
     VendorMigrationReceipt,
 };
 

@@ -146,3 +146,61 @@ for undo, and rejects missing or foreign indexed locators. DROP TABLE
 checks exact owned rows and required indexes before mutation; explicit
 legacy DROP remains unsupported. This guards ordinary ownership and
 validation failures, not implicit transaction-zero I/O atomicity.
+### Cooperative committed-prefix observer (experimental)
+
+An established leased v1, v2 or v3 writer may issue a bounded
+authenticated receipt using `Connection::committed_snapshot_receipt`.
+A separate process holding the receipt and the caller's trusted
+32-byte session key can call `CommittedSnapshot::open(profile, receipt,
+key)` while the original writer retains its exclusive lease. The observer
+does not open a mutable Connection, create a WAL, checkpoint, acquire
+the writer lock, or restore any indexes. Its immutable tables have
+canonical names, schema-order typed cells, and signed integer PK order,
+including empty-table schema, NULL and exact Decimal coefficient/scale.
+It is not a SQL read connection or a general concurrent isolation mode.
+
+The dedicated trusted IPC session key should be securely generated and
+exchanged separately from receipt bytes; no key is persisted by this API.
+The versioned receipt is HMAC-SHA256 authenticated and contains the
+canonical profile path, writer-known committed decision and next LSN,
+WAL prefix length, SHA-256 of its exact bytes, and file identity.
+Anyone given the shared key can mint receipts, so this is authentication
+within the cooperating trusted session, not a signature against that
+participant. No general hostile-peer, adversarial path-race, or
+power-loss guarantee is claimed. Stable Windows Rust supplies file
+creation time but not file index/volume serial; Unix also binds device
+and inode. On Windows a replacement with *identical* bytes and identity
+timestamp cannot be distinguished, though the authenticated content is
+the same. Changed-byte replacements and shorter files reject.
+
+A valid CRC commit record can be readable while its original writer is
+still in `sync_all`, or after an uncertain sync failure. Consequently
+the observer never guesses a latest committed revision directly from
+readable WAL bytes. At issuance the healthy leased writer resolves its
+existing file, opens it without create/truncate, syncs the same handle
+and captures the exact prefix; strict replay must agree with the
+acknowledged transaction manager and physical store's committed IDs,
+next LSN, and visible key/value bytes. A failed sync does not issue a
+receipt or leave that store writable. A complete physical marker found
+after recovery is only a recovered decision, not retrospective
+acknowledgement of the old failed call; successful resync and
+validation can issue a new receipt from the recovered current state.
+A receipt issued earlier continues to represent that historical
+boundary after later appends, rollback, abandonment, or uncertainty.
+An empty v1/v2 directory without an existing WAL cannot issue a
+receipt until the writer makes a physical record; v3 establishes its
+empty WAL during profile creation. An offline observer also requires
+a previously issued receipt; it cannot certify arbitrary disk bytes.
+
+The observer captures exactly the authenticated same-file prefix once
+and reuses the existing CRC parser and chronological two-pass decisions
+over that immutable buffer. Bad or incomplete records *within* the
+boundary fail closed; newer suffix bytes are not part of this snapshot.
+Bounds are 16 KiB receipt, 4 KiB UTF-8 canonical path, 16 MiB WAL prefix,
+1 MiB individual WAL field, 100,000 records, 10,000 visible row/schema/
+catalog entries, 256 tables and 64 columns per table. These cap the
+initial observer workload, not all writer histories or exact peak
+memory: the prefix capture, version replay, typed rows, schema and
+derived v3 catalog each allocate. The snapshot is read-only and no
+database file contents/paths change, although OS access timestamps
+may change on file reads.

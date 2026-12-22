@@ -152,6 +152,57 @@ impl SimpleFileKvStore {
         Ok(store)
     }
 
+    /// Only the live leased and healthy physical writer may attest a prefix.
+    pub(crate) fn observer_profile_path(&self) -> Result<&Path, OxidbError> {
+        if self.lease.is_none() || !self.wal_healthy.load(Ordering::Acquire) {
+            return Err(OxidbError::Storage(
+                "Snapshot receipt requires a healthy leased writer".into(),
+            ));
+        }
+        self.file_path
+            .parent()
+            .ok_or_else(|| OxidbError::Storage("Missing writer profile path".into()))
+    }
+
+    /// Settle the existing prefix under the writer lease, including a physical
+    /// decision recovered after an earlier uncertain sync. Failure must not
+    /// produce a receipt or permit another physical write on this handle.
+    pub(crate) fn sync_receipt_wal(&self, file: &std::fs::File) -> Result<(), OxidbError> {
+        self.observer_profile_path()?;
+        if let Err(error) = file.sync_all() {
+            self.wal_healthy.store(false, Ordering::Release);
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_wal_sync_for_test(&self) {
+        self.wal_writer.fail_next_sync_for_test();
+    }
+
+    pub(crate) fn verify_observed_wal(
+        &self,
+        observed: &recovery::ObservedWal,
+    ) -> Result<(), OxidbError> {
+        self.observer_profile_path()?;
+        if observed.next_lsn() != self.next_recovered_lsn
+            || observed.committed() != &self.committed
+            || observed.visible_rows().count() != self.visible_rows(0, &self.committed).count()
+            || !observed.visible_rows().all(|(key, value)| {
+                self.cache
+                    .get(key)
+                    .and_then(|versions| visible_version(versions, 0, &self.committed))
+                    .is_some_and(|actual| actual.as_slice() == value)
+            })
+        {
+            return Err(OxidbError::Storage(
+                "Captured WAL differs from acknowledged writer state".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub(crate) const fn recovered_lsn(&self) -> u64 {
         self.next_recovered_lsn
     }

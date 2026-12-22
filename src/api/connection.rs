@@ -4,7 +4,9 @@ pub use decimal_snapshot::DecimalIndexSnapshot;
 mod migration;
 mod vendor_import;
 pub use vendor_import::VendorMigrationReceipt;
+mod committed_snapshot;
 mod profile_admission;
+pub use committed_snapshot::CommittedSnapshot;
 pub use migration::LegacyMigrationReceipt;
 
 use crate::api::types::DataSet;
@@ -126,37 +128,13 @@ impl Connection {
                 "Transactional profile requires a real directory".into(),
             ));
         }
-        fn validate_entries(path: &Path, expected_manifest: &[u8]) -> Result<bool, OxidbError> {
-            let existing = path.join("manifest").exists();
-            for entry in std::fs::read_dir(path)? {
-                let entry = entry?;
-                let name = entry.file_name();
-                let kind = entry.file_type()?;
-                let allowed = (name == "writer.lock" && kind.is_file())
-                    || (existing
-                        && ((name == "manifest" || name == "rows.db.wal") && kind.is_file()
-                            || name == "indexes" && kind.is_dir()));
-                if name == "indexes"
-                    && kind.is_dir()
-                    && std::fs::read_dir(entry.path())?.next().is_some()
-                {
-                    return Err(OxidbError::Storage(
-                        "Transactional index directory must be empty".into(),
-                    ));
-                }
-                if !allowed || kind.is_symlink() {
-                    return Err(OxidbError::Storage(
-                        "Unknown file or symbolic link in transactional profile".into(),
-                    ));
-                }
-            }
-            if existing && std::fs::read(path.join("manifest"))? != expected_manifest {
-                return Err(OxidbError::Storage("Unknown transactional profile version".into()));
-            }
-            Ok(existing)
-        }
+        // Bind the lease and all subsequent physical operations to the
+        // resolved profile rather than a mutable caller working directory.
+        let canonical_path = path.canonicalize()?;
+        let path = canonical_path.as_path();
         // Reject unknown legacy data before creating even a lock file.
-        let existing_before_lock = validate_entries(path, manifest_bytes)?;
+        let existing_before_lock =
+            profile_admission::validate_profile_entries(path, manifest_bytes)?;
         // Open an existing v3 profile without repairing missing administrative
         // entries implicitly. Malformed admission cannot recreate these paths.
         if decimal_catalog_mode
@@ -178,7 +156,7 @@ impl Connection {
             .write(true)
             .open(&lock_path)?;
         lease.try_lock().map_err(|e| OxidbError::LockConflict { message: e.to_string() })?;
-        let existing = validate_entries(path, manifest_bytes)?;
+        let existing = profile_admission::validate_profile_entries(path, manifest_bytes)?;
         if existing {
             if std::fs::read(&manifest)? != manifest_bytes {
                 return Err(OxidbError::Storage("Unknown transactional profile version".into()));

@@ -114,15 +114,10 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         let store =
             self.store.read().map_err(|error| OxidbError::LockTimeout(error.to_string()))?;
         let rows = store.borrowed_visible_rows(snapshot_id, &committed)?;
-        let Some((_, bytes)) = rows.clone().find(|(key, _)| key.as_slice() == CATALOG_KEY) else {
+        let rows = rows.map(|(key, value)| (key.as_slice(), value.as_slice()));
+        let Some((descriptor, snapshot)) = checked_catalog(rows)? else {
             return Ok(None);
         };
-        let descriptor = DecimalIndexDescriptor::decode(bytes)?;
-        let snapshot =
-            build_snapshot(rows, true, &descriptor.table, &descriptor.column, descriptor.unique)?;
-        if snapshot.descriptor() != descriptor.spec {
-            return Err(index_error("Decimal catalog descriptor differs from its owning column"));
-        }
         let revision = self.transaction_manager.latest_committed_tx_id().max(snapshot_id);
         let committed = CommittedDecimalIndex {
             snapshot,
@@ -131,6 +126,32 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         };
         Ok(Some(DecimalCatalog { descriptor, committed }))
     }
+}
+
+/// One descriptor/owner/uniqueness validation for writer recovery and observers.
+fn checked_catalog<'a>(
+    rows: impl Iterator<Item = (&'a [u8], &'a [u8])> + Clone,
+) -> Result<Option<(DecimalIndexDescriptor, DecimalIndexSnapshot)>, OxidbError> {
+    let Some((_, bytes)) = rows.clone().find(|(key, _)| *key == CATALOG_KEY) else {
+        return Ok(None);
+    };
+    let descriptor = DecimalIndexDescriptor::decode(bytes)?;
+    let without_catalog = rows.filter(|(key, _)| *key != CATALOG_KEY);
+    let snapshot = build(
+        prepare(without_catalog, &descriptor.table, &descriptor.column, descriptor.unique)?,
+        &descriptor.table,
+        &descriptor.column,
+    );
+    if snapshot.descriptor() != descriptor.spec {
+        return Err(index_error("Decimal catalog descriptor differs from its owning column"));
+    }
+    Ok(Some((descriptor, snapshot)))
+}
+
+pub(crate) fn validate_observed_catalog<'a>(
+    rows: impl Iterator<Item = (&'a [u8], &'a [u8])> + Clone,
+) -> Result<(), OxidbError> {
+    checked_catalog(rows).map(|_| ())
 }
 
 fn build_snapshot<'a>(
