@@ -102,3 +102,38 @@ dependency or duplicate general-purpose decimal arithmetic is introduced.
 
 The remaining catalog, query, durability and importer work is required
 for #70 acceptance; this value/preflight increment alone does not close it.
+## Explicit leased v2 typed payload slice
+
+The separate open_decimal_transactional API uses manifest
+"KLEIO_SQL_TX_V2_DECIMAL"; it does not upgrade or reinterpret v1. Opening a
+v1 directory with v2, a v2 directory with v1, or using legacy Connection::open
+on the reserved leased rows.db path fails before row/WAL mutation.
+The low-level raw storage API remains separate and is not an SQL admission path.
+
+In v2 only, DECIMAL(p,s) or NUMERIC(p,s) may declare a non-primary, nonunique
+payload column with the checked bounded descriptor. The primary key remains
+a non-null INTEGER. V2 retains numeric lexemes and resolves DECIMAL column
+schema before ordinary translation. Explicit signed fixed-point literals
+allow exact zero-padding or removal of only insignificant zeroes; typed
+Decimal bound parameters require the declared scale and precision, with
+explicit exact rescaling available to the caller. Bound floats/text/integers
+do not become Decimal implicitly. Old parser modes and old SQL profiles
+continue rejecting DECIMAL DDL/admission.
+
+The appended Decimal adapter preserves the old JSON tags and old binary
+tags 0..6. New binary tag 7 uses a signed i128 little-endian coefficient
+and one checked scale byte; the row JSON stores the exact coefficient
+string plus scale and the catalog descriptor stores precision/scale.
+Query retrieval exposes Value::Decimal, and ValueView provides an exact
+scalar accessor; inferred type metadata uses the bounded maximum precision,
+not a substitute for the declared catalog precision.
+
+The native v2 tests cover actual SQL inserts/updates, the five #68 synthetic
+vendor rows as typed bound SQL, exact high-end adjacent coefficients after
+clean reopen, independent process-exit commit/rollback/abandon recovery,
+index lookup on the existing integer key, transactional DDL rollback and
+nullable Decimal payloads. Unsupported Decimal predicates/SQL ORDER BY,
+decimal PK/UNIQUE/index, mixed/rounded numeric coercion, and arbitrary
+vendor import remain rejected or unimplemented. This does not close #70:
+versioned source import, decimal query ordering/index semantics and hosted
+qualification are still required.
