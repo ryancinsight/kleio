@@ -37,7 +37,8 @@ pub(crate) fn validate_select_shape(
     strict_profile: bool,
 ) -> Result<(), OxidbError> {
     if matches!(statement, ast::Statement::Select(select) if
-        !select.joins.is_empty()
+        select.columns.is_empty()
+        || !select.joins.is_empty()
         || select.group_by.is_some()
         || select.having.is_some()
         || select.order_by.is_some()

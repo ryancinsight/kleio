@@ -128,3 +128,29 @@ fn direct_select_command_with_order_or_limit_is_rejected_before_transactions() {
         }
     );
 }
+
+#[test]
+fn empty_public_select_ast_is_not_reinterpreted_as_wildcard() {
+    use kleio::core::query::commands::{Command, SelectColumnSpec};
+    use kleio::core::query::sql::ast::{SelectColumn, SelectStatement, Statement, TableReference};
+    use kleio::core::query::sql::translator::translate_ast_to_command;
+    let ast = SelectStatement {
+        columns: Vec::new(),
+        from_clause: TableReference { name: "records".into(), alias: None },
+        joins: Vec::new(),
+        condition: None,
+        group_by: None,
+        having: None,
+        order_by: None,
+        limit: None,
+    };
+    assert!(matches!(
+        translate_ast_to_command(Statement::Select(ast.clone())),
+        Err(OxidbError::NotImplemented { .. })
+    ));
+    let wildcard = SelectStatement { columns: vec![SelectColumn::Asterisk], ..ast };
+    assert!(matches!(
+        translate_ast_to_command(Statement::Select(wildcard)),
+        Ok(Command::Select { columns: SelectColumnSpec::All, .. })
+    ));
+}
