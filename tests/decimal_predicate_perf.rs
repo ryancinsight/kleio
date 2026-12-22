@@ -29,7 +29,7 @@ unsafe impl GlobalAlloc for Counting {
     }
 }
 
-fn measure(run: impl FnOnce() -> Vec<i64>) -> (Vec<i64>, u128, usize, usize) {
+fn measure<T>(run: impl FnOnce() -> T) -> (T, u128, usize, usize) {
     ALLOCATIONS.store(0, Relaxed);
     BYTES.store(0, Relaxed);
     ENABLED.store(true, Relaxed);
@@ -149,5 +149,88 @@ fn server_order_v_client_sort() {
             assert_eq!(rows, expected);
             eprintln!("server_order={server} rows={} time_ns={ns} allocation_calls={allocs} requested_bytes={bytes}", rows.len());
         }
+    }
+}
+
+#[test]
+#[ignore = "manual release comparison, synthetic data and real WAL decisions"]
+fn named_decimal_catalog_vs_v2_scan() {
+    use kleio::core::indexing::decimal_key::DecimalIndexComparison as C;
+    let dir = tempfile::tempdir().unwrap();
+    let low = Decimal::parse_literal("9999999999999999.9998").unwrap();
+    let high = Decimal::parse_literal("9999999999999999.9999").unwrap();
+    let threshold = Decimal::parse_literal("9999999999999999.99985").unwrap();
+    let expected: Vec<_> = (0_i64..256).filter(|id| id % 32 == 0).collect();
+    let report = |name: &str, ns: u128, allocs: usize, bytes: usize| {
+        eprintln!("catalog_metric={name} rows=256 ns={ns} allocation_calls={allocs} requested_bytes={bytes}");
+    };
+    for pair in 0..5 {
+        let mut v2 =
+            Connection::open_decimal_transactional(dir.path().join(format!("v2{pair}"))).unwrap();
+        let mut v3 =
+            Connection::open_indexed_decimal_transactional(dir.path().join(format!("v3{pair}")))
+                .unwrap();
+        for db in [&mut v2, &mut v3] {
+            db.execute("CREATE TABLE samples (id INTEGER PRIMARY KEY,amount DECIMAL(20,4))")
+                .unwrap();
+            db.begin_transaction().unwrap();
+            for id in 0_i64..256 {
+                db.execute_with_params(
+                    "INSERT INTO samples VALUES (?,?)",
+                    &[Value::Integer(id), Value::Decimal(if id % 32 == 0 { high } else { low })],
+                )
+                .unwrap();
+            }
+            db.commit().unwrap();
+        }
+        let (result, ns, allocs, bytes) =
+            measure(|| v3.create_named_decimal_index("AmountIndex", "samples", "amount", false));
+        result.unwrap();
+        report("create_named", ns, allocs, bytes);
+        let scan = |db: &mut Connection| {
+            let mut ids: Vec<_> = db
+                .query_all("SELECT id FROM samples WHERE amount > 9999999999999999.99985")
+                .unwrap()
+                .into_iter()
+                .map(|row| {
+                    let Value::Integer(id) = row.values[0] else { panic!("expected integer") };
+                    id
+                })
+                .collect();
+            ids.sort_unstable();
+            ids
+        };
+        let lookup = |db: &Connection| {
+            db.with_named_decimal_index("AmountIndex", |index| index.lookup(C::Gt, Some(threshold)))
+                .unwrap()
+        };
+        assert_eq!(scan(&mut v2), expected);
+        assert_eq!(lookup(&v3), expected);
+        for named in [pair % 2 == 0, pair % 2 != 0] {
+            let (rows, ns, allocs, bytes) =
+                if named { measure(|| lookup(&v3)) } else { measure(|| scan(&mut v2)) };
+            assert_eq!(rows, expected);
+            report(if named { "v3_lookup" } else { "v2_scan" }, ns, allocs, bytes);
+        }
+        for named in [pair % 2 == 0, pair % 2 != 0] {
+            let db = if named { &mut v3 } else { &mut v2 };
+            db.begin_transaction().unwrap();
+            let (r, ns, allocs, bytes) = measure(|| {
+                db.execute_with_params(
+                    "UPDATE samples SET amount=? WHERE id=1",
+                    &[Value::Decimal(high)],
+                )
+            });
+            r.unwrap();
+            report(if named { "v3_update" } else { "v2_update" }, ns, allocs, bytes);
+            let (r, ns, allocs, bytes) = measure(|| db.commit());
+            r.unwrap();
+            report(if named { "v3_commit" } else { "v2_commit" }, ns, allocs, bytes);
+        }
+        let mut updated = expected.clone();
+        updated.push(1);
+        updated.sort_unstable();
+        assert_eq!(scan(&mut v2), updated);
+        assert_eq!(lookup(&v3), updated);
     }
 }

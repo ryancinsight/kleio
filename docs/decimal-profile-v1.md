@@ -269,3 +269,49 @@ The static projection.expected.tsv is independently derived from the
 hand-written #68 oracle, not an observed server export. The hosted source
 fixture supplies real vendor-generated TSV separately; neither path
 claims complete PostgreSQL/MariaDB schema or SQL compatibility.
+
+### Explicit v3 named Decimal catalog
+
+`Connection::open_indexed_decimal_transactional` selects
+`KLEIO_SQL_TX_V3_DECIMAL_INDEX`, not a transparent v2 upgrade.
+Existing v1 and v2 profile bytes and admission checks remain unchanged.
+V3 uses the same single-writer lease, physical WAL and typed canonical
+rows; its sole optional descriptor is a strict version-one JSON record
+under the reserved `catalog:decimal-index:v1` key in that same WAL.
+The catalog names the index, owner table and one existing Decimal column,
+declared precision/scale and nonnull uniqueness flag. Identifiers are
+exact alphanumeric names (at most 128 characters); descriptor cap 1 KiB.
+Unknown/malformed or schema-mismatched records fail closed, as do
+unexpected files. Fresh v3 creates even an empty WAL; losing that WAL cannot be treated
+as an empty database. Existing incomplete v3 directories require explicit
+reviewed recovery rather than silently recreating administrative or WAL paths.
+
+`create_named_decimal_index(name, table, column, unique)` and
+`drop_named_decimal_index(name)` are idle-only explicit API operations.
+Both write one ordinary physical transaction, with duplicate/owner
+admission preflight before creation and derived validation before the
+COMMIT marker. V3 does not persist index keys or posting sidecars.
+For an installed index each commit builds a tentative exact sorted
+owner-key set from transaction-visible borrowed rows. This cost is paid
+once per commit (including unrelated writes in the initial implementation),
+not per lookup. After a durable decision the executor replaces the
+committed cache; on validation failure it aborts the entire transaction,
+keeping the previous cache. Thus uniqueness is deferred to COMMIT for
+explicit transactions; implicit write transactions reject duplicates
+before reporting success. Multiple NULLs are accepted. After rollback
+or abandonment the prior committed rows/catalog are authoritative;
+recovery derives the cache from them anew. Uncertain marker outcomes
+poison the connection and require reopen, not a guessed rollback.
+
+`with_named_decimal_index(name, callback)` borrows the committed cache
+only when idle and healthy. It supplies numeric comparison ranges,
+exact sorted PKs for IS NULL and IS NOT NULL, and SQL UNKNOWN for
+ordinary comparisons with NULL. A callback cannot retain a borrowed
+index across a transaction. The same key codec and bounded compact RAM
+implementation are shared with v2's callback snapshot. Limits are
+1,024 owner rows including NULL, 100,000 visible row/schema entries and
+64 MiB borrowed logical row bytes, plus the bounded descriptor. These
+bound the derived build, not the whole WAL replay, primary-index rebuild,
+SQL materialization or total peak memory. No automatic SQL optimizer
+integration, CREATE INDEX, DROP INDEX, inline UNIQUE, general index
+catalog, concurrent writer or arbitrary vendor parity is claimed.
