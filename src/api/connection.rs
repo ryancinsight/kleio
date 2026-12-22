@@ -1,3 +1,6 @@
+mod migration;
+pub use migration::LegacyMigrationReceipt;
+
 use crate::api::types::DataSet;
 use crate::api::types::{QueryResult, Row};
 use crate::core::common::types::Value;
@@ -5,7 +8,10 @@ use crate::core::common::OxidbError;
 use crate::core::config::Config;
 use crate::core::performance::{PerformanceAnalyzer, PerformanceContext};
 use crate::core::query::executor::QueryExecutor;
-use crate::core::query::parser::{parse_query, parse_query_with_params};
+use crate::core::query::parser::{
+    parse_query, parse_query_transactional, parse_query_with_params,
+    parse_query_with_params_transactional,
+};
 
 use crate::core::storage::engine::SimpleFileKvStore;
 use crate::core::wal::log_manager::LogManager;
@@ -72,6 +78,77 @@ impl Connection {
         Self::new_with_config(&config)
     }
 
+    /// Open a versioned, exclusive single-writer transactional profile.
+    /// This profile does not reinterpret a legacy database or checkpoint.
+    /// It retains its physical WAL and reconstructs indexes on each open.
+    pub fn open_transactional(path: impl AsRef<Path>) -> Result<Self, OxidbError> {
+        use std::fs::{File, OpenOptions};
+        use std::io::Write;
+        const MANIFEST: &[u8] = b"KLEIO_SQL_TX_V1\n";
+        let path = path.as_ref();
+        if !path.exists() {
+            std::fs::create_dir(path)?;
+        }
+        if !path.is_dir() || std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+            return Err(OxidbError::Storage(
+                "Transactional profile requires a real directory".into(),
+            ));
+        }
+        fn validate_entries(path: &Path) -> Result<bool, OxidbError> {
+            let existing = path.join("manifest").exists();
+            for entry in std::fs::read_dir(path)? {
+                let entry = entry?;
+                let name = entry.file_name();
+                let kind = entry.file_type()?;
+                let allowed = (name == "writer.lock" && kind.is_file())
+                    || (existing
+                        && ((name == "manifest" || name == "rows.db.wal") && kind.is_file()
+                            || name == "indexes" && kind.is_dir()));
+                if name == "indexes"
+                    && kind.is_dir()
+                    && std::fs::read_dir(entry.path())?.next().is_some()
+                {
+                    return Err(OxidbError::Storage(
+                        "Transactional index directory must be empty".into(),
+                    ));
+                }
+                if !allowed || kind.is_symlink() {
+                    return Err(OxidbError::Storage(
+                        "Unknown file or symbolic link in transactional profile".into(),
+                    ));
+                }
+            }
+            if existing && std::fs::read(path.join("manifest"))? != b"KLEIO_SQL_TX_V1\n" {
+                return Err(OxidbError::Storage("Unknown transactional profile version".into()));
+            }
+            Ok(existing)
+        }
+        // Reject unknown legacy data before creating even a lock file.
+        validate_entries(path)?;
+        let manifest = path.join("manifest");
+        let lock_path = path.join("writer.lock");
+        let lease: File = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)?;
+        lease.try_lock().map_err(|e| OxidbError::LockConflict { message: e.to_string() })?;
+        let existing = validate_entries(path)?;
+        if existing {
+            if std::fs::read(&manifest)? != MANIFEST {
+                return Err(OxidbError::Storage("Unknown transactional profile version".into()));
+            }
+        } else {
+            let mut file = OpenOptions::new().create_new(true).write(true).open(&manifest)?;
+            file.write_all(MANIFEST)?;
+            file.sync_all()?;
+        }
+        let store = SimpleFileKvStore::open_wal_only(&path.join("rows.db"), lease)?;
+        let log_manager = Arc::new(LogManager::with_next_lsn(store.recovered_lsn()));
+        let executor = QueryExecutor::new_external(store, path.join("indexes"), log_manager)?;
+        Ok(Self { executor, performance: PerformanceContext::new() })
+    }
     /// Opens a new in-memory database connection.
     ///
     /// # Errors
@@ -122,6 +199,16 @@ impl Connection {
             Duration::from_millis(DEFAULT_SLOW_QUERY_THRESHOLD_MS);
     }
 
+    fn parse_command(
+        &self,
+        sql: &str,
+    ) -> Result<crate::core::query::commands::Command, OxidbError> {
+        if self.executor.physical_authority {
+            parse_query_transactional(sql)
+        } else {
+            parse_query(sql)
+        }
+    }
     /// Execute a SQL query and return the results.
     ///
     /// # Examples
@@ -139,7 +226,7 @@ impl Connection {
     /// # }
     /// ```
     pub fn query(&mut self, sql: &str) -> Result<QueryResult, OxidbError> {
-        self.query_command(parse_query(sql)?)
+        self.query_command(self.parse_command(sql)?)
     }
 
     fn query_command(
@@ -222,7 +309,7 @@ impl Connection {
     /// ```
     pub fn execute(&mut self, sql: &str) -> Result<QueryResult, OxidbError> {
         // Parse SQL to Command
-        let command = parse_query(sql)?;
+        let command = self.parse_command(sql)?;
         let result = self.executor.execute_command(command)?;
 
         // Convert ExecutionResult to rows affected count
@@ -436,7 +523,12 @@ impl Connection {
         sql: &str,
         params: &[Value],
     ) -> Result<QueryResult, OxidbError> {
-        self.query_command(parse_query_with_params(sql, params)?)
+        let command = if self.executor.physical_authority {
+            parse_query_with_params_transactional(sql, params)?
+        } else {
+            parse_query_with_params(sql, params)?
+        };
+        self.query_command(command)
     }
 
     /// Execute a query and return only the first row, if any.
