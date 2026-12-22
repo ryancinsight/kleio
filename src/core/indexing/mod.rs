@@ -1,6 +1,7 @@
 pub mod blink_tree; // Blink tree implementation
 pub mod btree;
 pub mod decimal_key;
+pub(crate) mod decimal_snapshot;
 pub mod hash;
 pub mod hnsw; // HNSW (Hierarchical Navigable Small World) implementation
               // pub mod rtree; // R-tree implementation (commented out to avoid export conflicts for now)

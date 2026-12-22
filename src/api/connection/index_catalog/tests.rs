@@ -1,0 +1,431 @@
+use super::*;
+use crate::core::common::types::{Decimal, Value};
+use crate::core::indexing::decimal_key::DecimalIndexComparison as C;
+use crate::core::storage::engine::wal::WalEntry;
+
+fn exact(text: &str) -> Decimal {
+    Decimal::parse_literal(text).unwrap()
+}
+
+fn setup() -> (tempfile::TempDir, Connection) {
+    let dir = tempfile::Builder::new().prefix("kleio-index-catalog-").tempdir().unwrap();
+    let path = dir.path().join("profile");
+    let mut db = Connection::open_indexed_decimal_transactional(path).unwrap();
+    db.execute("CREATE TABLE Samples (id INTEGER PRIMARY KEY,amount DECIMAL(20,4))").unwrap();
+    db.execute("CREATE TABLE Samples2 (id INTEGER PRIMARY KEY,amount DECIMAL(20,4))").unwrap();
+    db.execute("INSERT INTO Samples VALUES (2,9999999999999999.9998),(3,9999999999999999.9999),(-1,-0.0100),(4,NULL),(5,NULL)").unwrap();
+    db.execute("INSERT INTO Samples2 VALUES (33,9999999999999999.9999)").unwrap();
+    (dir, db)
+}
+
+fn lookup(db: &Connection, comparison: C, value: &str) -> Vec<i64> {
+    db.with_named_decimal_index("AmountIndex", |index| index.lookup(comparison, Some(exact(value))))
+        .unwrap()
+}
+fn ids(db: &mut Connection, sql: &str) -> Vec<i64> {
+    let mut ids: Vec<_> = db
+        .query_all(sql)
+        .unwrap()
+        .into_iter()
+        .map(|row| match row.values[0] {
+            Value::Integer(id) => Some(id),
+            _ => None,
+        })
+        .collect::<Option<Vec<_>>>()
+        .unwrap();
+    ids.sort_unstable();
+    ids
+}
+
+#[test]
+fn unique_catalog_commits_rollback_and_exact_named_index() {
+    let (dir, mut db) = setup();
+    let path = dir.path().join("profile");
+    let wal = path.join("rows.db.wal");
+    let before = std::fs::read(&wal).unwrap();
+    assert!(db.create_named_decimal_index("bad-name", "Samples", "amount", true).is_err());
+    assert!(db.create_named_decimal_index("AmountIndex", "samples", "amount", true).is_err());
+    assert_eq!(before, std::fs::read(&wal).unwrap());
+    db.create_named_decimal_index("AmountIndex", "Samples", "amount", true).unwrap();
+    assert_eq!(lookup(&db, C::Ge, "9999999999999999.99980"), vec![2, 3]);
+    assert_eq!(lookup(&db, C::Lt, "9999999999999999.99985"), vec![-1, 2]);
+    assert_eq!(
+        db.with_named_decimal_index("AmountIndex", |s| Ok(s.null_primary_keys().to_vec())).unwrap(),
+        vec![4, 5]
+    );
+    let bytes = std::fs::read(&wal).unwrap();
+    for _ in 0..20 {
+        assert_eq!(lookup(&db, C::Ne, "9999999999999999.9998"), vec![-1, 3]);
+    }
+    assert_eq!(bytes, std::fs::read(&wal).unwrap());
+    assert!(db.create_named_decimal_index("other", "Samples2", "amount", false).is_err());
+    assert!(db.execute("INSERT INTO Samples VALUES (6,9999999999999999.9998),(7,0.0000)").is_err());
+    assert_eq!(ids(&mut db, "SELECT id FROM Samples"), vec![-1, 2, 3, 4, 5]);
+    assert!(db.execute("UPDATE Samples SET amount=9999999999999999.9998 WHERE id=3").is_err());
+    assert_eq!(lookup(&db, C::Eq, "9999999999999999.9999"), vec![3]);
+    db.execute("UPDATE Samples SET amount=9999999999999999.9998 WHERE id=2").unwrap();
+    db.begin_transaction().unwrap();
+    db.execute("DELETE FROM Samples WHERE id=2").unwrap();
+    db.execute("UPDATE Samples SET amount=1.0000 WHERE id=3").unwrap();
+    assert!(db.with_named_decimal_index("AmountIndex", |_| Ok(())).is_err());
+    db.rollback().unwrap();
+    assert_eq!(lookup(&db, C::Ge, "9999999999999999.9998"), vec![2, 3]);
+    db.begin_transaction().unwrap();
+    db.execute("INSERT INTO Samples VALUES (9,9999999999999999.9998)").unwrap();
+    assert!(db.commit().is_err());
+    assert_eq!(ids(&mut db, "SELECT id FROM Samples"), vec![-1, 2, 3, 4, 5]);
+    db.execute("DELETE FROM Samples WHERE id=2").unwrap();
+    db.execute("UPDATE Samples SET amount=9999999999999999.9998 WHERE id=3").unwrap();
+    db.execute("INSERT INTO Samples VALUES (2,NULL)").unwrap();
+    let sql_ids = ids(&mut db, "SELECT id FROM Samples WHERE amount >= 9999999999999999.9998");
+    assert_eq!(lookup(&db, C::Ge, "9999999999999999.9998"), sql_ids);
+    assert_eq!(sql_ids, vec![3]);
+    assert_eq!(ids(&mut db, "SELECT id FROM Samples2"), vec![33]);
+    assert!(std::fs::read_dir(path.join("indexes")).unwrap().next().is_none());
+    drop(db);
+    let bytes = std::fs::read(&wal).unwrap();
+    assert!(Connection::open_decimal_transactional(&path).is_err());
+    assert!(Connection::open_transactional(&path).is_err());
+    for filename in ["rows.db", "ROWS.DB", "other.db"] {
+        assert!(Connection::open(path.join(filename)).is_err());
+    }
+    assert_eq!(bytes, std::fs::read(&wal).unwrap());
+    let mut db = Connection::open_indexed_decimal_transactional(&path).unwrap();
+    assert_eq!(lookup(&db, C::Eq, "9999999999999999.9998"), vec![3]);
+    assert_eq!(
+        db.with_named_decimal_index("AmountIndex", |s| Ok(s.null_primary_keys().to_vec())).unwrap(),
+        vec![2, 4, 5]
+    );
+    assert_eq!(ids(&mut db, "SELECT id FROM Samples2"), vec![33]);
+    assert_eq!(bytes, std::fs::read(&wal).unwrap());
+}
+
+#[test]
+fn nonunique_catalog_preflight_and_multiple_null() {
+    let (dir, mut db) = setup();
+    db.execute("INSERT INTO Samples VALUES (1,9999999999999999.9998)").unwrap();
+    let wal = dir.path().join("profile/rows.db.wal");
+    let before = std::fs::read(&wal).unwrap();
+    assert!(db.create_named_decimal_index("AmountIndex", "Samples", "amount", true).is_err());
+    assert_eq!(before, std::fs::read(&wal).unwrap());
+    db.create_named_decimal_index("AmountIndex", "Samples", "amount", false).unwrap();
+    assert_eq!(lookup(&db, C::Eq, "9999999999999999.9998"), vec![1, 2]);
+    db.execute("INSERT INTO Samples VALUES (6,9999999999999999.9998)").unwrap();
+    assert_eq!(lookup(&db, C::Eq, "9999999999999999.9998"), vec![1, 2, 6]);
+    assert!(db.with_named_decimal_index("wrong", |_| Ok(())).is_err());
+    assert!(db.drop_named_decimal_index("wrong").is_err());
+    db.drop_named_decimal_index("AmountIndex").unwrap();
+    assert!(db.with_named_decimal_index("AmountIndex", |_| Ok(())).is_err());
+    drop(db);
+    let mut db =
+        Connection::open_indexed_decimal_transactional(dir.path().join("profile")).unwrap();
+    assert!(db.with_named_decimal_index("AmountIndex", |_| Ok(())).is_err());
+    assert_eq!(ids(&mut db, "SELECT id FROM Samples"), vec![-1, 1, 2, 3, 4, 5, 6]);
+    db.create_named_decimal_index("OtherIndex", "Samples2", "amount", true).unwrap();
+    assert_eq!(
+        db.with_named_decimal_index("OtherIndex", |s| Ok(s
+            .nonnull_primary_keys()
+            .collect::<Vec<_>>()))
+            .unwrap(),
+        vec![33]
+    );
+}
+
+#[test]
+fn legacy_versions_cannot_admit_named_catalog_and_bytes_unchanged() {
+    let dir = tempfile::tempdir().unwrap();
+    for (name, decimal) in [("v1", false), ("v2", true)] {
+        let path = dir.path().join(name);
+        let mut db = if decimal {
+            Connection::open_decimal_transactional(&path)
+        } else {
+            Connection::open_transactional(&path)
+        }
+        .unwrap();
+        db.execute("CREATE TABLE Samples (id INTEGER PRIMARY KEY,amount INTEGER)").unwrap();
+        db.execute("INSERT INTO Samples VALUES (1,42)").unwrap();
+        let wal = path.join("rows.db.wal");
+        let bytes = std::fs::read(&wal).unwrap();
+        let manifest = std::fs::read(path.join("manifest")).unwrap();
+        assert!(db.create_named_decimal_index("AmountIndex", "Samples", "amount", false).is_err());
+        drop(db);
+        assert!(Connection::open_indexed_decimal_transactional(&path).is_err());
+        assert_eq!(bytes, std::fs::read(&wal).unwrap());
+        assert_eq!(manifest, std::fs::read(path.join("manifest")).unwrap());
+    }
+}
+
+#[test]
+fn malformed_committed_metadata_is_rejected_without_mutation() {
+    for (key, value) in [
+        (CATALOG_KEY,b"{}".as_slice()),
+        (CATALOG_KEY,b"{\"name\":\"AmountIndex\",\"table\":\"Samples\",\"column\":\"amount\",\"unique\":false,\"spec\":{\"precision\":20,\"scale\":3}}".as_slice()),
+        (CATALOG_KEY,b"{\"name\":\"AmountIndex\",\"table\":\"Foreign\",\"column\":\"amount\",\"unique\":false,\"spec\":{\"precision\":20,\"scale\":4}}".as_slice()),
+        (b"catalog:unknown".as_slice(),b"{}".as_slice())
+    ] {
+        let (dir, mut db)=setup();
+        let path=dir.path().join("profile");
+        db.begin_transaction().unwrap();
+        db.executor.set(key.to_vec(),value.to_vec()).unwrap();
+        // Synthetic adversarial physical record; deliberately bypass the SQL
+        // commit validation to establish a malformed durable fixture.
+        let tx=db.executor.transaction_manager.current_active_transaction_id().unwrap();
+        db.executor.store.write().unwrap().log_wal_entry(&WalEntry::TransactionCommit {
+            lsn:db.executor.log_manager.next_lsn(),transaction_id:tx.0
+        }).unwrap();
+        drop(db);
+        let wal=path.join("rows.db.wal");
+        let bytes=std::fs::read(&wal).unwrap();
+        assert!(Connection::open_indexed_decimal_transactional(&path).is_err());
+        assert_eq!(bytes,std::fs::read(&wal).unwrap());
+    }
+}
+
+#[test]
+fn bounded_catalog_rejects_exceeding_owner_count_atomically() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db =
+        Connection::open_indexed_decimal_transactional(dir.path().join("profile")).unwrap();
+    db.execute("CREATE TABLE Samples (id INTEGER PRIMARY KEY,amount DECIMAL(20,4))").unwrap();
+    db.create_named_decimal_index("AmountIndex", "Samples", "amount", false).unwrap();
+    db.begin_transaction().unwrap();
+    for id in 1..=1024 {
+        db.execute_with_params(
+            "INSERT INTO Samples VALUES (?,?)",
+            &[Value::Integer(id), Value::Decimal(exact("1.0000"))],
+        )
+        .unwrap();
+    }
+    db.commit().unwrap();
+    assert_eq!(lookup(&db, C::Eq, "1").len(), 1024);
+    assert!(db.execute("INSERT INTO Samples VALUES (1025,NULL)").is_err());
+    assert_eq!(lookup(&db, C::Eq, "1").len(), 1024);
+    assert!(db.query_all("SELECT id FROM Samples WHERE id=1025").unwrap().is_empty());
+}
+
+#[test]
+#[ignore = "guarded synthetic subprocess only"]
+fn catalog_crash_worker() {
+    let (Ok(path), Ok(nonce), Ok(mode)) = (
+        std::env::var("KLEIO_INDEX_CATALOG_FIXTURE"),
+        std::env::var("KLEIO_INDEX_CATALOG_NONCE"),
+        std::env::var("KLEIO_INDEX_CATALOG_MODE"),
+    ) else {
+        return;
+    };
+    let path = std::path::PathBuf::from(path);
+    let parent = path.parent().unwrap();
+    assert_eq!(path.file_name().unwrap(), "profile");
+    assert!(
+        nonce.starts_with("kleio-index-catalog-") && parent.file_name().unwrap() == nonce.as_str()
+    );
+    assert!(parent
+        .canonicalize()
+        .unwrap()
+        .starts_with(std::env::temp_dir().canonicalize().unwrap()));
+    assert!(std::fs::symlink_metadata(parent).unwrap().file_type().is_dir());
+    assert!(std::fs::symlink_metadata(parent.join("fixture-marker"))
+        .unwrap()
+        .file_type()
+        .is_file());
+    assert_eq!(std::fs::read(parent.join("fixture-marker")).unwrap(), nonce.as_bytes());
+    assert_eq!(std::fs::read(path.join("manifest")).unwrap(), b"KLEIO_SQL_TX_V3_DECIMAL_INDEX\n");
+    let mut db = Connection::open_indexed_decimal_transactional(path).unwrap();
+    db.begin_transaction().unwrap();
+    db.execute("UPDATE Samples SET amount=1.0000 WHERE id=3").unwrap();
+    db.execute("DELETE FROM Samples WHERE id=2").unwrap();
+    if mode == "commit" {
+        db.commit().unwrap();
+    } else {
+        assert_eq!(mode, "abandon");
+    }
+    eprintln!("SYNTHETIC CATALOG WORKER {mode}");
+    std::process::exit(0);
+}
+
+#[test]
+fn abrupt_commit_and_abandon_rebuild_from_authority() {
+    for mode in ["commit", "abandon"] {
+        let (dir, mut db) = setup();
+        let nonce = dir.path().file_name().unwrap().to_str().unwrap();
+        std::fs::write(dir.path().join("fixture-marker"), nonce.as_bytes()).unwrap();
+        db.create_named_decimal_index("AmountIndex", "Samples", "amount", true).unwrap();
+        drop(db);
+        let path = dir.path().join("profile");
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--ignored",
+                "--exact",
+                "api::connection::index_catalog::tests::catalog_crash_worker",
+                "--nocapture",
+            ])
+            .env("KLEIO_INDEX_CATALOG_FIXTURE", &path)
+            .env("KLEIO_INDEX_CATALOG_NONCE", nonce)
+            .env("KLEIO_INDEX_CATALOG_MODE", mode)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert!(String::from_utf8_lossy(&output.stderr)
+            .contains(&format!("SYNTHETIC CATALOG WORKER {mode}")));
+        let db = Connection::open_indexed_decimal_transactional(&path).unwrap();
+        if mode == "commit" {
+            assert_eq!(lookup(&db, C::Eq, "1"), vec![3]);
+            assert!(lookup(&db, C::Ge, "9999999999999999.9998").is_empty());
+        } else {
+            assert_eq!(lookup(&db, C::Ge, "9999999999999999.9998"), vec![2, 3]);
+        }
+        assert!(std::fs::read_dir(path.join("indexes")).unwrap().next().is_none());
+    }
+}
+
+#[test]
+fn incomplete_or_foreign_v3_directory_is_not_repaired_on_open() {
+    for entry in ["writer.lock", "indexes", "foreign"] {
+        let (dir, db) = setup();
+        let path = dir.path().join("profile");
+        drop(db);
+        if entry == "writer.lock" {
+            std::fs::remove_file(path.join(entry)).unwrap();
+        } else if entry == "indexes" {
+            std::fs::remove_dir(path.join(entry)).unwrap();
+        } else {
+            std::fs::write(path.join(entry), b"preserve").unwrap();
+        }
+        let bytes = std::fs::read(path.join("rows.db.wal")).unwrap();
+        let names = || {
+            let mut result: Vec<_> =
+                std::fs::read_dir(&path).unwrap().map(|entry| entry.unwrap().file_name()).collect();
+            result.sort();
+            result
+        };
+        let before = names();
+        assert!(Connection::open_indexed_decimal_transactional(&path).is_err());
+        assert_eq!(before, names());
+        assert_eq!(bytes, std::fs::read(path.join("rows.db.wal")).unwrap());
+        if entry == "foreign" {
+            assert_eq!(std::fs::read(path.join(entry)).unwrap(), b"preserve");
+        }
+    }
+}
+
+#[test]
+fn bounded_catalog_lookup_matches_independent_integer_oracle_and_sql_scan() {
+    let (_dir, mut db) = setup();
+    db.create_named_decimal_index("AmountIndex", "Samples", "amount", false).unwrap();
+    assert!(db.execute("CREATE INDEX other ON Samples (amount)").is_err());
+    assert!(db
+        .execute("CREATE TABLE Other (id INTEGER PRIMARY KEY, amount DECIMAL(20,4) UNIQUE)")
+        .is_err());
+    let rows = [(-1_i64, -100_i128), (2, 99999999999999999998), (3, 99999999999999999999)];
+    for (comparison, operator, predicate) in [
+        (C::Eq, "=", (|a, b| a == b) as fn(i128, i128) -> bool),
+        (C::Ne, "!=", (|a, b| a != b)),
+        (C::Lt, "<", (|a, b| a < b)),
+        (C::Le, "<=", (|a, b| a <= b)),
+        (C::Gt, ">", (|a, b| a > b)),
+        (C::Ge, ">=", (|a, b| a >= b)),
+    ] {
+        for (threshold, text) in [
+            (-1000_i128, "-0.01000"),
+            (999999999999999999985, "9999999999999999.99985"),
+            (999999999999999999980, "9999999999999999.99980"),
+        ] {
+            let expected: Vec<_> = rows
+                .iter()
+                .filter_map(|&(id, coefficient)| {
+                    predicate(coefficient * 10, threshold).then_some(id)
+                })
+                .collect();
+            let sql = format!("SELECT id FROM Samples WHERE amount {operator} {text}");
+            assert_eq!(lookup(&db, comparison, text), expected);
+            assert_eq!(ids(&mut db, &sql), expected);
+        }
+    }
+    db.with_named_decimal_index("AmountIndex", |index| {
+        assert!(index.lookup(C::Eq, None)?.is_empty());
+        assert_eq!(index.null_primary_keys(), [4, 5]);
+        assert_eq!(index.nonnull_primary_keys().collect::<Vec<_>>(), [-1, 2, 3]);
+        Ok(())
+    })
+    .unwrap();
+    assert_eq!(ids(&mut db, "SELECT id FROM Samples WHERE amount IS NULL"), [4, 5]);
+    assert_eq!(ids(&mut db, "SELECT id FROM Samples WHERE amount IS NOT NULL"), [-1, 2, 3]);
+}
+
+#[test]
+fn failed_commit_marker_disallows_named_cache_until_reopen() {
+    let (dir, mut db) = setup();
+    db.create_named_decimal_index("AmountIndex", "Samples", "amount", true).unwrap();
+    db.begin_transaction().unwrap();
+    db.execute("UPDATE Samples SET amount=1.0000 WHERE id=3").unwrap();
+    let path = dir.path().join("profile");
+    let wal = path.join("rows.db.wal");
+    let held = dir.path().join("held-wal");
+    let before = std::fs::read(&wal).unwrap();
+    // Synthetic fixture only: make the next WAL open fail without changing
+    // any bytes in the original file. The outcome of COMMIT is not exposed.
+    std::fs::rename(&wal, &held).unwrap();
+    std::fs::create_dir(&wal).unwrap();
+    assert!(db.commit().is_err());
+    assert!(db.executor.poisoned);
+    assert!(db.with_named_decimal_index("AmountIndex", |_| Ok(())).is_err());
+    assert!(db.query_all("SELECT id FROM Samples").is_err());
+    assert!(db.rollback().is_err());
+    assert!(db.persist().is_err());
+    drop(db);
+    assert_eq!(std::fs::read(&held).unwrap(), before);
+    std::fs::remove_dir(&wal).unwrap();
+    std::fs::rename(&held, &wal).unwrap();
+    let db = Connection::open_indexed_decimal_transactional(&path).unwrap();
+    assert_eq!(lookup(&db, C::Ge, "9999999999999999.9998"), vec![2, 3]);
+    assert!(lookup(&db, C::Eq, "1").is_empty());
+}
+
+#[test]
+fn missing_authoritative_v3_wal_is_not_equivalent_to_empty_database() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("profile");
+    let db = Connection::open_indexed_decimal_transactional(&path).unwrap();
+    assert!(path.join("rows.db.wal").is_file());
+    drop(db);
+    let mut db = Connection::open_indexed_decimal_transactional(&path).unwrap();
+    db.execute("CREATE TABLE samples (id INTEGER PRIMARY KEY,amount DECIMAL(20,4))").unwrap();
+    db.execute("INSERT INTO samples VALUES (1,1.0000)").unwrap();
+    drop(db);
+    let held = dir.path().join("held-wal");
+    std::fs::rename(path.join("rows.db.wal"), &held).unwrap();
+    let bytes = std::fs::read(&held).unwrap();
+    assert!(Connection::open_indexed_decimal_transactional(&path).is_err());
+    assert!(!path.join("rows.db.wal").exists());
+    assert_eq!(bytes, std::fs::read(&held).unwrap());
+    std::fs::rename(&held, path.join("rows.db.wal")).unwrap();
+    let mut db = Connection::open_indexed_decimal_transactional(&path).unwrap();
+    assert_eq!(ids(&mut db, "SELECT id FROM samples"), vec![1]);
+}
+
+#[test]
+fn committed_catalog_uniqueness_is_revalidated_on_reopen() {
+    let (dir, mut db) = setup();
+    db.create_named_decimal_index("AmountIndex", "Samples", "amount", true).unwrap();
+    db.begin_transaction().unwrap();
+    db.execute("INSERT INTO Samples VALUES (9,9999999999999999.9998)").unwrap();
+    // Synthetic malformed committed state, bypassing the candidate validation
+    // by writing a physical marker directly. Reopen must reject, not index a
+    // duplicate as if the declared UNIQUE property still held.
+    let tx = db.executor.transaction_manager.current_active_transaction_id().unwrap();
+    db.executor
+        .store
+        .write()
+        .unwrap()
+        .log_wal_entry(&WalEntry::TransactionCommit {
+            lsn: db.executor.log_manager.next_lsn(),
+            transaction_id: tx.0,
+        })
+        .unwrap();
+    drop(db);
+    let path = dir.path().join("profile");
+    let wal = path.join("rows.db.wal");
+    let bytes = std::fs::read(&wal).unwrap();
+    assert!(Connection::open_indexed_decimal_transactional(&path).is_err());
+    assert_eq!(bytes, std::fs::read(&wal).unwrap());
+}

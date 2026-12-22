@@ -41,6 +41,8 @@ pub struct QueryExecutor<S: KeyValueStore<Vec<u8>, Vec<u8>>> {
     pub(crate) poisoned: bool,
     pub(crate) physical_authority: bool,
     pub(crate) decimal_profile: bool,
+    pub(crate) decimal_catalog_mode: bool,
+    pub(crate) decimal_catalog: Option<super::decimal_catalog::DecimalCatalog>,
 }
 
 impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
@@ -55,7 +57,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         let (committed, next) = store.recovered_transactions();
         manager.initialize_physical_epoch(committed, next);
         manager.add_committed_tx_id(TransactionId(0));
-        Self::construct(store, index_base_path, manager, log_manager, false, false)
+        Self::construct(store, index_base_path, manager, log_manager, false, false, false)
     }
 
     pub(crate) fn new_external(
@@ -63,11 +65,20 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         index_base_path: PathBuf,
         log_manager: Arc<LogManager>,
         decimal_profile: bool,
+        decimal_catalog_mode: bool,
     ) -> Result<Self, OxidbError> {
         let mut manager = TransactionManager::new_external(log_manager.clone());
         let (committed, next) = store.recovered_transactions();
         manager.initialize_physical_epoch(committed, next);
-        Self::construct(store, index_base_path, manager, log_manager, true, decimal_profile)
+        Self::construct(
+            store,
+            index_base_path,
+            manager,
+            log_manager,
+            true,
+            decimal_profile,
+            decimal_catalog_mode,
+        )
     }
 
     fn construct(
@@ -77,6 +88,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         log_manager: Arc<LogManager>,
         physical_authority: bool,
         decimal_profile: bool,
+        decimal_catalog_mode: bool,
     ) -> Result<Self, OxidbError> {
         let recovered = if !physical_authority && store.supports_physical_decisions() {
             let committed = transaction_manager
@@ -116,10 +128,15 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
             poisoned: false,
             physical_authority,
             decimal_profile,
+            decimal_catalog_mode,
+            decimal_catalog: None,
         };
         executor.load_auto_increment_state()?;
         if physical_authority {
             executor.rebuild_primary_indexes()?;
+            if decimal_catalog_mode {
+                executor.decimal_catalog = executor.prepare_decimal_catalog(0)?;
+            }
         }
         Ok(executor)
     }
@@ -319,7 +336,9 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
             indexes.create_empty_hash_index(format!("idx_{}_{}", table, col.name))?;
         }
         for (key, bytes) in &rows {
-            if key.starts_with(b"schema:") {
+            if key.starts_with(b"schema:")
+                || (self.decimal_catalog_mode && key == super::decimal_catalog::CATALOG_KEY)
+            {
                 continue;
             }
             let (table, pk, _) = decode_profile_row(key, bytes, &schemas)?;

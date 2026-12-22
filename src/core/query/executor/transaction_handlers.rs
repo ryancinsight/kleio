@@ -216,6 +216,19 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
             .transaction_manager
             .current_active_transaction_id()
             .ok_or(OxidbError::NoActiveTransaction)?;
+        // The candidate contains only transaction-visible canonical rows.
+        // Reject before writing a durable COMMIT, never after acknowledgment.
+        let candidate = if committed && self.decimal_catalog_mode {
+            match self.prepare_decimal_catalog(tx.0) {
+                Ok(candidate) => candidate,
+                Err(error) => {
+                    self.finish_physical(false)?;
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
         let lsn = self.log_manager.next_lsn();
         let marker = if committed {
             WalEntry::TransactionCommit { lsn, transaction_id: tx.0 }
@@ -230,6 +243,8 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         self.transaction_manager.finish_physical_decision(tx, committed)?;
         if !committed {
             self.rebuild_primary_indexes()?;
+        } else if self.decimal_catalog_mode {
+            self.decimal_catalog = candidate;
         }
         self.lock_manager.release_locks(tx.0);
         self.poisoned = false;

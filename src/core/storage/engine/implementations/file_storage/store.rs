@@ -52,9 +52,17 @@ impl SimpleFileKvStore {
         snapshot_id: u64,
         committed_ids: &'a HashSet<u64>,
     ) -> impl Iterator<Item = (&'a [u8], &'a [u8])> + Clone + 'a {
+        self.borrow_visible(snapshot_id, committed_ids)
+            .map(|(key, value)| (key.as_slice(), value.as_slice()))
+    }
+
+    fn borrow_visible<'a>(
+        &'a self,
+        snapshot_id: u64,
+        committed_ids: &'a HashSet<u64>,
+    ) -> impl Iterator<Item = (&'a Vec<u8>, &'a Vec<u8>)> + Clone + 'a {
         self.cache.iter().filter_map(move |(key, versions)| {
-            visible_version(versions, snapshot_id, committed_ids)
-                .map(|value| (key.as_slice(), value.as_slice()))
+            visible_version(versions, snapshot_id, committed_ids).map(|value| (key, value))
         })
     }
     /// Creates a new `SimpleFileKvStore` instance.
@@ -427,6 +435,18 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
             }
         }
         Ok(results)
+    }
+
+    fn borrowed_visible_rows<'a>(
+        &'a self,
+        snapshot_id: u64,
+        committed_ids: &'a HashSet<u64>,
+    ) -> Result<impl Iterator<Item = (&'a Vec<u8>, &'a Vec<u8>)> + Clone + 'a, OxidbError>
+    where
+        Self: Sized,
+        Vec<u8>: 'a,
+    {
+        Ok(self.borrow_visible(snapshot_id, committed_ids))
     }
 
     fn scan_visible(

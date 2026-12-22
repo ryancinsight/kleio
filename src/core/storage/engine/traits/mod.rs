@@ -196,6 +196,24 @@ pub trait KeyValueStore<K, V>: Send + Sync + 'static {
         Err(OxidbError::NotImplemented { feature: "Transaction-visible storage scan".into() })
     }
 
+    /// Borrow the transaction-visible row set without copying materialized rows.
+    /// Providers must explicitly implement this capability; unsupported stores
+    /// return an error rather than pretending to have no records.
+    fn borrowed_visible_rows<'a>(
+        &'a self,
+        _snapshot_id: u64,
+        _committed_ids: &'a HashSet<u64>,
+    ) -> Result<impl Iterator<Item = (&'a K, &'a V)> + Clone + 'a, OxidbError>
+    where
+        Self: Sized,
+        K: 'a,
+        V: 'a,
+    {
+        Err::<std::iter::Empty<(&'a K, &'a V)>, _>(OxidbError::NotImplemented {
+            feature: "Borrowed transaction-visible storage scan".into(),
+        })
+    }
+
     /// Retrieves the schema for a given table.
     /// The key provided should be the specific key under which the schema is stored.
     fn get_schema(

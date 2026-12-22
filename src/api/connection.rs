@@ -1,4 +1,5 @@
 mod decimal_snapshot;
+mod index_catalog;
 pub use decimal_snapshot::DecimalIndexSnapshot;
 mod migration;
 mod vendor_import;
@@ -90,17 +91,32 @@ impl Connection {
     /// This profile does not reinterpret a legacy database or checkpoint.
     /// It retains its physical WAL and reconstructs indexes on each open.
     pub fn open_transactional(path: impl AsRef<Path>) -> Result<Self, OxidbError> {
-        Self::open_leased_profile(path.as_ref(), false)
+        Self::open_leased_profile(path.as_ref(), false, false)
     }
     /// Open the explicit v2 leased DECIMAL payload profile. No v1 upgrade is implied.
     pub fn open_decimal_transactional(path: impl AsRef<Path>) -> Result<Self, OxidbError> {
-        Self::open_leased_profile(path.as_ref(), true)
+        Self::open_leased_profile(path.as_ref(), true, false)
     }
-    fn open_leased_profile(path: &Path, decimal_profile: bool) -> Result<Self, OxidbError> {
+    /// Open a new or existing v3 profile with one optional named Decimal index.
+    /// This marker is distinct; no automatic upgrade of v1/v2 is performed.
+    pub fn open_indexed_decimal_transactional(path: impl AsRef<Path>) -> Result<Self, OxidbError> {
+        Self::open_leased_profile(path.as_ref(), true, true)
+    }
+
+    fn open_leased_profile(
+        path: &Path,
+        decimal_profile: bool,
+        decimal_catalog_mode: bool,
+    ) -> Result<Self, OxidbError> {
         use std::fs::{File, OpenOptions};
         use std::io::Write;
-        let manifest_bytes: &[u8] =
-            if decimal_profile { b"KLEIO_SQL_TX_V2_DECIMAL\n" } else { b"KLEIO_SQL_TX_V1\n" };
+        let manifest_bytes: &[u8] = if decimal_catalog_mode {
+            b"KLEIO_SQL_TX_V3_DECIMAL_INDEX\n"
+        } else if decimal_profile {
+            b"KLEIO_SQL_TX_V2_DECIMAL\n"
+        } else {
+            b"KLEIO_SQL_TX_V1\n"
+        };
         if !path.exists() {
             std::fs::create_dir(path)?;
         }
@@ -139,7 +155,19 @@ impl Connection {
             Ok(existing)
         }
         // Reject unknown legacy data before creating even a lock file.
-        validate_entries(path, manifest_bytes)?;
+        let existing_before_lock = validate_entries(path, manifest_bytes)?;
+        // Open an existing v3 profile without repairing missing administrative
+        // entries implicitly. Malformed admission cannot recreate these paths.
+        if decimal_catalog_mode
+            && existing_before_lock
+            && (!path.join("writer.lock").is_file()
+                || !path.join("indexes").is_dir()
+                || !path.join("rows.db.wal").is_file())
+        {
+            return Err(OxidbError::Storage(
+                "Incomplete v3 profile directory; reviewed recovery required".into(),
+            ));
+        }
         let manifest = path.join("manifest");
         let lock_path = path.join("writer.lock");
         let lease: File = OpenOptions::new()
@@ -158,11 +186,25 @@ impl Connection {
             let mut file = OpenOptions::new().create_new(true).write(true).open(&manifest)?;
             file.write_all(manifest_bytes)?;
             file.sync_all()?;
+            if decimal_catalog_mode {
+                // Give even an empty v3 profile an authoritative WAL path.
+                // A later missing WAL is not equivalent to an empty profile.
+                OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .open(path.join("rows.db.wal"))?
+                    .sync_all()?;
+            }
         }
         let store = SimpleFileKvStore::open_wal_only(&path.join("rows.db"), lease)?;
         let log_manager = Arc::new(LogManager::with_next_lsn(store.recovered_lsn()));
-        let executor =
-            QueryExecutor::new_external(store, path.join("indexes"), log_manager, decimal_profile)?;
+        let executor = QueryExecutor::new_external(
+            store,
+            path.join("indexes"),
+            log_manager,
+            decimal_profile,
+            decimal_catalog_mode,
+        )?;
         Ok(Self { executor, performance: PerformanceContext::new(), _temporary_directory: None })
     }
     /// Opens a new ephemeral database backed by an owned temporary directory.
