@@ -128,9 +128,12 @@ pub enum Command {
 
 impl Command {
     /// This command representation carries order and limit for compatibility,
-    /// but the SQL execution tree does not implement either clause yet.
-    pub(crate) fn validate_select_execution(&self) -> Result<(), crate::core::common::OxidbError> {
-        if matches!(self, Self::Select { order_by, limit, .. } if order_by.is_some() || limit.is_some())
+    /// Only the explicitly admitted Decimal profile supports a bounded ORDER BY.
+    pub(crate) fn validate_select_execution(
+        &self,
+        allow_decimal_order: bool,
+    ) -> Result<(), crate::core::common::OxidbError> {
+        if matches!(self, Self::Select { order_by, limit, .. } if (!allow_decimal_order && order_by.is_some()) || limit.is_some())
         {
             return Err(crate::core::common::OxidbError::NotImplemented {
                 feature: "SELECT ORDER BY/LIMIT execution".into(),

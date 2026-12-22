@@ -33,9 +33,12 @@ impl Command {
             Self::CommitTransaction => executor.handle_commit_transaction(),
             Self::RollbackTransaction => executor.handle_rollback_transaction(),
             Self::Vacuum => executor.handle_vacuum(),
-            Self::Select { columns, source, condition, .. } => {
-                executor.handle_select(columns.clone(), source.clone(), condition.clone())
-            }
+            Self::Select { columns, source, condition, order_by, .. } => executor.handle_select(
+                columns.clone(),
+                source.clone(),
+                condition.clone(),
+                order_by.as_deref(),
+            ),
             Self::Update { source, assignments, condition } => {
                 executor.handle_update(source.clone(), assignments.clone(), condition.clone())
             }

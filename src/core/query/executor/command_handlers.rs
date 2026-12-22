@@ -4,7 +4,7 @@ use crate::core::common::types::TransactionId;
 use crate::core::common::OxidbError;
 use crate::core::query::commands::Command;
 
-use crate::core::query::sql::translator::{translate_bound_ast_mode, validate_select_shape};
+use crate::core::query::sql::translator::{translate_bound_ast_mode, validate_select_shape_mode};
 use crate::core::storage::engine::traits::KeyValueStore; // Required for TransactionId(0)
 
 impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S> {
@@ -16,7 +16,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
         let command = match command {
             Command::ParameterizedSql { mut statement, parameters } => {
                 if self.physical_authority {
-                    validate_select_shape(&statement, true)?;
+                    validate_select_shape_mode(&statement, true, self.decimal_profile)?;
                 }
                 if self.decimal_profile {
                     self.bind_decimal_literals(&mut statement)?;
@@ -25,7 +25,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
             }
             command => command,
         };
-        command.validate_select_execution()?;
+        command.validate_select_execution(self.decimal_profile)?;
         if !self.decimal_profile && contains_sql_decimal(&command) {
             return Err(OxidbError::NotImplemented {
                 feature: "DECIMAL requires explicit leased v2 profile".into(),
@@ -306,10 +306,16 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
                 }
                 Ok(())
             }
-            Command::Select { source, condition, order_by, limit, .. } => {
+            Command::Select { columns, source, condition, order_by, limit } => {
                 let schema = self.get_table_schema(source)?.ok_or_else(unsupported)?;
-                if order_by.is_some() || limit.is_some() {
+                if limit.is_some() {
                     return Err(unsupported());
+                }
+                if let Some(order) = order_by {
+                    if !self.decimal_profile {
+                        return Err(unsupported());
+                    }
+                    super::select_execution::DecimalOrder::admit(&schema, columns, order)?;
                 }
                 if condition.is_some() {
                     check_predicate(&schema, condition)?;

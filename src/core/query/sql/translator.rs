@@ -25,7 +25,7 @@ pub(crate) fn translate_bound_ast_mode<T: BindValue>(
     params: &[T],
     allow_decimal_predicate: bool,
 ) -> Result<Command, OxidbError> {
-    validate_select_shape(&ast_statement, false)?;
+    validate_select_shape_mode(&ast_statement, allow_decimal_predicate, allow_decimal_predicate)?;
     let mut binder = Binder { params: Some(params), bound: 0, allow_decimal_predicate };
     let command = translate_statement(ast_statement, &mut binder)?;
     if binder.bound != params.len() {
@@ -47,12 +47,20 @@ pub(crate) fn validate_select_shape(
     statement: &ast::Statement,
     strict_profile: bool,
 ) -> Result<(), OxidbError> {
+    validate_select_shape_mode(statement, strict_profile, false)
+}
+
+pub(crate) fn validate_select_shape_mode(
+    statement: &ast::Statement,
+    strict_profile: bool,
+    allow_decimal_order: bool,
+) -> Result<(), OxidbError> {
     if matches!(statement, ast::Statement::Select(select) if
         select.columns.is_empty()
         || !select.joins.is_empty()
         || select.group_by.is_some()
         || select.having.is_some()
-        || select.order_by.is_some()
+        || (!allow_decimal_order && select.order_by.is_some())
         || select.limit.is_some()
         || (strict_profile && select.from_clause.alias.is_some())
         || (select.columns.len() > 1

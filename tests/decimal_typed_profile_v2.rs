@@ -542,3 +542,131 @@ fn signed_38_digit_decimal_bound_predicate_oracle() {
     };
     assert_eq!(predicate_ids(data.rows), vec![0, 1, 2, 3]);
 }
+
+#[test]
+fn exact_projected_decimal_order_is_stable_and_matches_postgresql_default_nulls() {
+    use kleio::api::types::QueryResult;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("v2");
+    let mut db = Connection::open_decimal_transactional(&path).unwrap();
+    db.execute("CREATE TABLE sorted (id INTEGER PRIMARY KEY,amount DECIMAL(38,4),memo TEXT)")
+        .unwrap();
+    // Deliberately shuffled seed order, equal values, two NULLs, adjacent high
+    // values and signed coefficients. Oracle lists are independent literals.
+    for (id, amount) in [
+        (5, "9999999999999999.9999"),
+        (2, "-0.0100"),
+        (6, "9999999999999999.9998"),
+        (4, "1.0000"),
+        (1, "-9999999999999999.9999"),
+        (7, "1.0000"),
+        (3, "0.0000"),
+    ] {
+        db.execute_with_params(
+            "INSERT INTO sorted VALUES (?,?,?)",
+            &[
+                Value::Integer(id),
+                Value::Decimal(Decimal::parse_literal(amount).unwrap()),
+                Value::Text(format!("row{id}")),
+            ],
+        )
+        .unwrap();
+    }
+    db.execute("INSERT INTO sorted VALUES (9,NULL,'nine'),(8,NULL,'eight')").unwrap();
+    let check = |db: &mut Connection, sql: &str, expected: &[i64]| {
+        let QueryResult::Data(data) = db.query(sql).unwrap() else { panic!("expected row set") };
+        assert_eq!(data.columns, vec!["memo", "amount", "id"]);
+        let ids: Vec<_> = data
+            .rows
+            .iter()
+            .map(|row| {
+                let [Value::Text(_), Value::Decimal(_) | Value::Null, Value::Integer(id)] =
+                    row.values.as_slice()
+                else {
+                    panic!("bad projection shape")
+                };
+                *id
+            })
+            .collect();
+        assert_eq!(ids, expected, "{sql}");
+    };
+    check(
+        &mut db,
+        "SELECT memo,amount,id FROM sorted ORDER BY amount,id",
+        &[1, 2, 3, 4, 7, 6, 5, 8, 9],
+    );
+    check(
+        &mut db,
+        "SELECT memo,amount,id FROM sorted ORDER BY amount ASC,id DESC",
+        &[1, 2, 3, 7, 4, 6, 5, 9, 8],
+    );
+    check(
+        &mut db,
+        "SELECT memo,amount,id FROM sorted ORDER BY amount DESC,id ASC",
+        &[8, 9, 5, 6, 4, 7, 3, 2, 1],
+    );
+    check(
+        &mut db,
+        "SELECT memo,amount,id FROM sorted WHERE amount>=0 ORDER BY amount DESC,id ASC",
+        &[5, 6, 4, 7, 3],
+    );
+    let QueryResult::Data(data) = db
+        .execute_with_params(
+            "SELECT amount,id FROM sorted WHERE amount>? ORDER BY amount,id",
+            &[Value::Decimal(Decimal::parse_literal("9999999999999999.99985").unwrap())],
+        )
+        .unwrap()
+    else {
+        panic!("expected row set")
+    };
+    assert_eq!(data.columns, vec!["amount", "id"]);
+    assert_eq!(data.rows.len(), 1);
+    assert_eq!(data.rows[0].values[1], Value::Integer(5));
+    let plain = db.query_all("SELECT id,amount FROM sorted").unwrap();
+    let stable = db.query_all("SELECT id,amount FROM sorted ORDER BY amount").unwrap();
+    for target in [Value::Decimal(Decimal::parse_literal("1").unwrap()), Value::Null] {
+        let ties = |rows: &Vec<kleio::api::types::Row>| {
+            rows.iter()
+                .filter(|row| row.values[1] == target)
+                .map(|row| row.values[0].clone())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(ties(&plain), ties(&stable));
+    }
+    let wal = path.join("rows.db.wal");
+    let before = std::fs::read(&wal).unwrap();
+    for sql in [
+        "SELECT id FROM sorted ORDER BY amount",
+        "SELECT amount FROM sorted ORDER BY id",
+        "SELECT amount,id FROM sorted ORDER BY amount,memo",
+        "SELECT amount,id FROM sorted ORDER BY amount,id,amount",
+        "SELECT amount FROM sorted ORDER BY amount LIMIT 1",
+        "SELECT amount FROM sorted ORDER BY amount NULLS FIRST",
+        "SELECT amount FROM sorted GROUP BY amount ORDER BY amount",
+        "SELECT amount FROM sorted ORDER BY absent",
+    ] {
+        assert!(db.query(sql).is_err(), "{sql}");
+    }
+    assert_eq!(std::fs::read(&wal).unwrap(), before);
+    db.execute("BEGIN").unwrap();
+    db.execute("UPDATE sorted SET amount=2.0000 WHERE id=1").unwrap();
+    check(
+        &mut db,
+        "SELECT memo,amount,id FROM sorted ORDER BY amount,id",
+        &[2, 3, 4, 7, 1, 6, 5, 8, 9],
+    );
+    db.execute("ROLLBACK").unwrap();
+    drop(db);
+    let mut db = Connection::open_decimal_transactional(&path).unwrap();
+    check(
+        &mut db,
+        "SELECT memo,amount,id FROM sorted ORDER BY amount DESC,id ASC",
+        &[8, 9, 5, 6, 4, 7, 3, 2, 1],
+    );
+
+    let v1 = dir.path().join("v1");
+    let mut legacy = Connection::open_transactional(&v1).unwrap();
+    legacy.execute("CREATE TABLE plain (id INTEGER PRIMARY KEY,amount INTEGER)").unwrap();
+    legacy.execute("INSERT INTO plain VALUES (1,2)").unwrap();
+    assert!(legacy.query("SELECT amount FROM plain ORDER BY amount").is_err());
+}

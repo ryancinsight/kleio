@@ -78,7 +78,7 @@ pub(crate) fn parse_decimal_statement(sql: &str, arity: usize) -> Result<Stateme
             message: format!("Expected {expected} SQL parameters, received {arity}"),
         });
     }
-    validate_select_shape(&statement, true)?;
+    super::sql::translator::validate_select_shape_mode(&statement, true, true)?;
     Ok(statement)
 }
 
