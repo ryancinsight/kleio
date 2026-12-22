@@ -1,0 +1,3 @@
+SELECT CAST(id AS CHAR), CAST(amount AS CHAR),
+       CASE WHEN memo IS NULL THEN 'N' ELSE CONCAT('T', HEX(CONVERT(memo USING utf8mb4))) END
+FROM ledger ORDER BY id;
