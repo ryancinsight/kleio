@@ -93,13 +93,14 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for InMemoryKvStore {
         // Changed
         self.data.retain(|_key, versions| {
             versions.retain_mut(|v| {
-                let created_by_committed = committed_ids.contains(&v.created_tx_id);
+                let created_by_committed =
+                    v.created_tx_id == 0 || committed_ids.contains(&v.created_tx_id);
                 if !created_by_committed && v.created_tx_id < low_water_mark {
                     return false;
                 }
                 if created_by_committed && v.expired_tx_id.is_some() {
                     let etid = v.expired_tx_id.unwrap();
-                    if committed_ids.contains(&etid) && etid < low_water_mark {
+                    if (etid == 0 || committed_ids.contains(&etid)) && etid < low_water_mark {
                         return false;
                     }
                 }

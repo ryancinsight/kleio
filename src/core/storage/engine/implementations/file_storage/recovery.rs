@@ -12,10 +12,10 @@ use std::path::Path;
 pub(super) fn replay_wal_into_cache(
     cache: &mut HashMap<Vec<u8>, Vec<VersionedValue<Vec<u8>>>>,
     wal_file_path: &Path,
-) -> Result<(), OxidbError> {
+) -> Result<HashSet<u64>, OxidbError> {
     let wal_file = match File::open(wal_file_path) {
         Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(HashSet::new()),
         Err(error) => return Err(OxidbError::Io(error)),
     };
     let length = wal_file.metadata()?.len();
@@ -77,7 +77,8 @@ pub(super) fn replay_wal_into_cache(
     if reader.get_ref().get_ref().metadata()?.len() < length {
         return Err(OxidbError::Storage("Physical WAL was truncated during recovery".into()));
     }
-    Ok(())
+    committed.retain(|id| !rolled_back.contains(id));
+    Ok(committed)
 }
 
 fn expire_version(

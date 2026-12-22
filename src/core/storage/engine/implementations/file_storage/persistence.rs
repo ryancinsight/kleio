@@ -1,7 +1,7 @@
 use crate::core::common::traits::{DataDeserializer, DataSerializer};
 use crate::core::common::OxidbError; // Changed
-use crate::core::storage::engine::traits::VersionedValue;
-use std::collections::HashMap;
+use crate::core::storage::engine::traits::{visible_version, VersionedValue};
+use std::collections::{HashMap, HashSet};
 use std::fs::{rename, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Write};
 use std::path::{Path, PathBuf}; // Added PathBuf for derive_wal_path
@@ -135,6 +135,7 @@ fn read_data_into_cache_internal(
 pub(super) fn save_data_to_disk(
     file_path: &Path,
     cache: &HashMap<Vec<u8>, Vec<VersionedValue<Vec<u8>>>>,
+    committed_ids: &HashSet<u64>,
 ) -> Result<(), OxidbError> {
     // Changed
     let temp_file_path = file_path.with_extension("tmp");
@@ -157,22 +158,7 @@ pub(super) fn save_data_to_disk(
     let mut writer = BufWriter::new(temp_file);
 
     for (key, versions) in cache {
-        // Find the latest version that should be persisted.
-        // This logic assumes we only persist the latest non-expired version created by tx_id 0 (auto-commit)
-        // or a version from a committed transaction that isn't expired by another committed transaction.
-        // For simplicity, the original save_to_disk selected versions with created_tx_id == 0 and no expired_tx_id.
-        // Find the latest version that is not expired. This represents the current committed state
-        // that should be persisted to the main data file.
-        let mut value_to_persist: Option<&Vec<u8>> = None;
-        for version in versions.iter().rev() {
-            // Iterate newest to oldest
-            if version.expired_tx_id.is_none() {
-                value_to_persist = Some(&version.value);
-                break; // Found the latest live version for this key
-            }
-        }
-
-        if let Some(value_bytes) = value_to_persist {
+        if let Some(value_bytes) = visible_version(versions, 0, committed_ids) {
             // If a live version was found, serialize the key and that version's value.
             <Vec<u8> as DataSerializer<Vec<u8>>>::serialize(key, &mut writer)
                 .map_err(|e| OxidbError::Storage(format!("Failed to serialize key: {e}")))?;

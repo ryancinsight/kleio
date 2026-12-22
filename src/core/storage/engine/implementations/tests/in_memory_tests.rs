@@ -390,3 +390,13 @@ fn logical_delete_is_visible_only_to_its_transaction_until_commit() {
     assert_eq!(store.get(&key, 0, &committed).unwrap(), None);
     assert!(store.scan_visible(0, &committed).unwrap().is_empty());
 }
+
+#[test]
+fn gc_preserves_legacy_autocommit_rows_without_explicit_commit_id() {
+    let mut store = InMemoryKvStore::new();
+    let key = b"row".to_vec();
+    store.put(key.clone(), b"auto".to_vec(), &tx(0), 1).unwrap();
+    let committed = HashSet::new();
+    store.gc(2, &committed).unwrap();
+    assert_eq!(store.get(&key, 0, &committed).unwrap(), Some(b"auto".to_vec()));
+}

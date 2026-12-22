@@ -1134,29 +1134,21 @@ fn test_scan_operation() -> Result<(), OxidbError> {
     // Ensure key3 is not present
     assert!(!results2.iter().any(|(k, _)| k == &key3), "key3 should be deleted");
 
-    // Test 4: Scan after persisting and reloading (data loaded from file)
-    store.persist()?; // This saves only latest, non-expired versions
+    // Test 4: Raw scan includes a pending version, but the main file must
+    // never publish it. Existing committed rows survive WAL-only recovery.
+    let wal_path = derive_wal_path(&db_path);
+    let wal_before = read(&wal_path)?;
+    assert!(matches!(store.persist(), Err(OxidbError::Transaction(_))));
+    assert_eq!(read(&wal_path)?, wal_before);
+    drop(store);
+    assert_eq!(read(&wal_path)?, wal_before);
+
     let store_reloaded = SimpleFileKvStore::new(&db_path)?;
     let mut results_reloaded = store_reloaded.scan()?;
     results_reloaded.sort_by(|a, b| a.0.cmp(&b.0));
-
-    // After persist, only versions considered "committed" and latest are saved.
-    // The SimpleFileKvStore's persist logic writes the latest non-expired version.
-    // So, key1/val1_v2, key2/val2 should be there. key3 is deleted.
-    // key4_uncommitted_or_specific_tx was put by tx_other. If tx_other is not considered "committed"
-    // by the persistence logic (which it isn't, persistence saves latest non-expired from cache),
-    // it might not be persisted if there's no overarching commit concept for SimpleFileKvStore's file format.
-    // However, persistence logic for SimpleFileKvStore iterates cache and saves latest non-expired.
-    // So key4 should be there.
-
-    let mut expected_reloaded_results = vec![
-        (key1.clone(), val1_v2.clone()),
-        (key2.clone(), val2.clone()),
-        (key4_uncommitted_or_specific_tx.clone(), val4_uncommitted_or_specific_tx.clone()),
-    ];
+    let mut expected_reloaded_results =
+        vec![(key1.clone(), val1_v2.clone()), (key2.clone(), val2.clone())];
     expected_reloaded_results.sort_by(|a, b| a.0.cmp(&b.0));
-
-    assert_eq!(results_reloaded.len(), 3, "Reloaded store scan results: {:?}", results_reloaded);
     assert_eq!(results_reloaded, expected_reloaded_results, "Reloaded scan results mismatch.");
 
     // Test 5: Scan a store with one item
@@ -1387,12 +1379,56 @@ fn rollback_marker_failure_does_not_change_visible_versions() {
     std::fs::remove_dir(&wal).unwrap();
     std::fs::rename(&saved_wal, &wal).unwrap();
 
-    store.log_wal_entry(&rollback).unwrap();
-    assert_eq!(store.get(&key, 0, &committed).unwrap(), Some(b"seed".to_vec()));
-    assert_eq!(store.get(&inserted, 0, &committed).unwrap(), None);
+    // A failed append cannot establish whether a decision reached the WAL.
+    // Do not accept a second decision or truncate the recovery evidence.
+    let wal_before = read(&wal).unwrap();
+    assert!(store.log_wal_entry(&rollback).is_err());
+    assert!(store.persist().is_err());
     drop(store);
+    assert_eq!(read(&wal).unwrap(), wal_before);
 
     let reopened = SimpleFileKvStore::new(&path).unwrap();
     assert_eq!(reopened.get(&key, 0, &committed).unwrap(), Some(b"seed".to_vec()));
     assert_eq!(reopened.get(&inserted, 0, &committed).unwrap(), None);
+}
+#[test]
+fn committed_row_survives_uncommitted_delete_and_clean_close() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("pending-delete.db");
+    let key = b"row".to_vec();
+    let committed = HashSet::from([1]);
+    let tx0 = Transaction::new(TransactionId(0));
+    let tx1 = Transaction::new(TransactionId(1));
+    let tx2 = Transaction::new(TransactionId(2));
+    let mut store = SimpleFileKvStore::new(&path).unwrap();
+    store.put(key.clone(), b"seed".to_vec(), &tx0, 1).unwrap();
+    store.persist().unwrap();
+    let main_before = read(&path).unwrap();
+    store.put(key.clone(), b"updated".to_vec(), &tx1, 2).unwrap();
+    store.log_wal_entry(&WalEntry::TransactionCommit { lsn: 3, transaction_id: 1 }).unwrap();
+    assert!(store.delete(&key, &tx2, 4, &committed).unwrap());
+    assert_eq!(store.get(&key, 0, &committed).unwrap(), Some(b"updated".to_vec()));
+    let crash_path = dir.path().join("crash.db");
+    std::fs::copy(&path, &crash_path).unwrap();
+    std::fs::copy(derive_wal_path(&path), derive_wal_path(&crash_path)).unwrap();
+    let recovered = SimpleFileKvStore::new(&crash_path).unwrap();
+    assert_eq!(recovered.get(&key, 0, &committed).unwrap(), Some(b"updated".to_vec()));
+    drop(recovered);
+    let wal_before = read(derive_wal_path(&path)).unwrap();
+    assert!(matches!(store.persist(), Err(OxidbError::Transaction(_))));
+    assert_eq!(read(&path).unwrap(), main_before);
+    assert!(!path.with_extension("tmp").exists());
+    drop(store);
+    assert_eq!(read(derive_wal_path(&path)).unwrap(), wal_before);
+    assert_eq!(read(&path).unwrap(), main_before);
+    assert!(!path.with_extension("tmp").exists());
+    let reopened = SimpleFileKvStore::new(&path).unwrap();
+    let actual = reopened.get(&key, 0, &committed).unwrap();
+    println!("clean-close row = {:?}", actual.as_deref().map(String::from_utf8_lossy));
+    assert_eq!(actual, Some(b"updated".to_vec()));
+    reopened.persist().unwrap();
+    drop(reopened);
+    assert!(!derive_wal_path(&path).exists());
+    let checkpointed = SimpleFileKvStore::new(&path).unwrap();
+    assert_eq!(checkpointed.get(&key, 0, &HashSet::new()).unwrap(), Some(b"updated".to_vec()));
 }

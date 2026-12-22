@@ -20,6 +20,8 @@ pub struct SimpleFileKvStore {
     pub(super) file_path: PathBuf, // Made pub(super) for access from persistence/recovery
     pub(super) cache: HashMap<Vec<u8>, Vec<VersionedValue<Vec<u8>>>>, // pub(super)
     pub(super) wal_writer: WalWriter, // pub(super)
+    committed: HashSet<u64>,
+    wal_healthy: bool,
 }
 
 impl SimpleFileKvStore {
@@ -49,9 +51,9 @@ impl SimpleFileKvStore {
         // load_data_from_disk and replay_wal_into_cache still need the explicitly derived wal_file_path
         // because they operate before the store's wal_writer might have created its file.
         persistence::load_data_from_disk(&path_buf, &wal_file_path, &mut cache)?;
-        recovery::replay_wal_into_cache(&mut cache, &wal_file_path)?;
+        let committed = recovery::replay_wal_into_cache(&mut cache, &wal_file_path)?;
 
-        Ok(Self { file_path: path_buf, cache, wal_writer })
+        Ok(Self { file_path: path_buf, cache, wal_writer, committed, wal_healthy: true })
     }
 
     #[must_use]
@@ -63,7 +65,39 @@ impl SimpleFileKvStore {
     /// This is equivalent to the old `save_to_disk` method.
     pub fn persist(&self) -> Result<(), OxidbError> {
         // Changed
-        persistence::save_data_to_disk(&self.file_path, &self.cache)
+        if !self.wal_healthy {
+            return Err(OxidbError::Storage(
+                "WAL append failed; reopen before checkpointing".into(),
+            ));
+        }
+        let committed = |id| id == 0 || self.committed.contains(&id);
+        if self.cache.values().flatten().any(|version| {
+            !committed(version.created_tx_id)
+                || version.expired_tx_id.is_some_and(|id| !committed(id))
+        }) {
+            return Err(OxidbError::Transaction(
+                "Cannot checkpoint while physical transaction decisions are pending".into(),
+            ));
+        }
+        persistence::save_data_to_disk(&self.file_path, &self.cache, &self.committed)
+    }
+
+    fn append_wal(
+        &mut self,
+        entry: &crate::core::storage::engine::wal::WalEntry,
+    ) -> Result<(), OxidbError> {
+        if !self.wal_healthy {
+            return Err(OxidbError::Storage(
+                "WAL append failed; reopen before further writes".into(),
+            ));
+        }
+        if let Err(error) = self.wal_writer.log_entry(entry) {
+            // A failed write or sync may already have changed the bytes on disk.
+            // Retain the WAL rather than overwrite that uncertain recovery state.
+            self.wal_healthy = false;
+            return Err(error);
+        }
+        Ok(())
     }
 
     #[cfg(test)]
@@ -94,7 +128,7 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
             key: key.clone(),
             value: value.clone(),
         };
-        self.wal_writer.log_entry(&wal_entry)?; // Reverted to log_entry
+        self.append_wal(&wal_entry)?; // Reverted to log_entry
 
         let versions = self.cache.entry(key.clone()).or_default(); // ensure key is cloned for cache entry
                                                                    // Correctly iterate and update existing versions if necessary, then add new one.
@@ -153,7 +187,7 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
             transaction_id: transaction.id.0,
             key: key.clone(),
         };
-        self.wal_writer.log_entry(&wal_entry)?;
+        self.append_wal(&wal_entry)?;
 
         Ok(self.cache.get_mut(key).is_some_and(|versions| {
             expire_visible_versions(versions, transaction.id.0, committed_ids)
@@ -174,22 +208,32 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
         &mut self,
         entry: &super::super::super::wal::WalEntry,
     ) -> Result<(), OxidbError> {
-        // A rollback decision is reflected in memory only after its physical
-        // marker has been durably appended. Tx0 has legacy autocommit semantics.
-        self.wal_writer.log_entry(entry)?;
-        if let crate::core::storage::engine::wal::WalEntry::TransactionRollback {
-            transaction_id,
-            ..
-        } = entry
-        {
-            if *transaction_id != 0 {
+        use crate::core::storage::engine::wal::WalEntry;
+        if matches!(
+            entry,
+            WalEntry::TransactionCommit { transaction_id: 0, .. }
+                | WalEntry::TransactionRollback { transaction_id: 0, .. }
+        ) {
+            return Err(OxidbError::Transaction(
+                "Transaction zero does not admit explicit decision markers".into(),
+            ));
+        }
+        // A physical decision takes effect only after its marker has synced.
+        self.append_wal(entry)?;
+        match entry {
+            WalEntry::TransactionCommit { transaction_id, .. } if *transaction_id != 0 => {
+                self.committed.insert(*transaction_id);
+            }
+            WalEntry::TransactionRollback { transaction_id, .. } if *transaction_id != 0 => {
+                self.committed.remove(transaction_id);
                 discard_aborted_versions(&mut self.cache, *transaction_id);
             }
+            _ => {}
         }
         Ok(())
     }
 
-    fn gc(&mut self, low_water_mark: u64, committed_ids: &HashSet<u64>) -> Result<(), OxidbError> {
+    fn gc(&mut self, low_water_mark: u64, _committed_ids: &HashSet<u64>) -> Result<(), OxidbError> {
         // Remove versions that are fully obsolete: both the creator and expirer are committed
         // and the expiring transaction is at or below the low_water_mark.
         let mut keys_to_remove: Vec<Vec<u8>> = Vec::new();
@@ -198,9 +242,9 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
                 match v.expired_tx_id {
                     Some(expirer_tx) => {
                         let creator_committed =
-                            committed_ids.contains(&v.created_tx_id) || v.created_tx_id == 0;
+                            self.committed.contains(&v.created_tx_id) || v.created_tx_id == 0;
                         let expirer_committed =
-                            committed_ids.contains(&expirer_tx) || expirer_tx == 0;
+                            self.committed.contains(&expirer_tx) || expirer_tx == 0;
                         // Safe to drop if fully committed and expirer is not newer than the lowest active transaction
                         !(creator_committed && expirer_committed && expirer_tx <= low_water_mark)
                     }
@@ -279,7 +323,7 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
 impl Drop for SimpleFileKvStore {
     fn drop(&mut self) {
         // The save_data_to_disk function (now in persistence module) should handle WAL clearing.
-        if let Err(e) = persistence::save_data_to_disk(&self.file_path, &self.cache) {
+        if let Err(e) = self.persist() {
             eprintln!("Error saving data to disk during drop: {e}");
         }
     }
