@@ -1296,3 +1296,103 @@ fn test_physical_wal_lsn_integration() {
 
     temp_dir.close().expect("Failed to remove temp dir");
 }
+
+#[test]
+fn deletes_do_not_resurrect_superseded_transaction_versions() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("delete-versions.db");
+    let key = b"row".to_vec();
+    let mut store = SimpleFileKvStore::new(&path).unwrap();
+    let tx0 = Transaction::new(TransactionId(0));
+    let tx1 = Transaction::new(TransactionId(1));
+    let tx2 = Transaction::new(TransactionId(2));
+    let tx3 = Transaction::new(TransactionId(3));
+    store.put(key.clone(), b"seed".to_vec(), &tx0, 1).unwrap();
+    store.put(key.clone(), b"updated".to_vec(), &tx1, 2).unwrap();
+    store.log_wal_entry(&WalEntry::TransactionCommit { lsn: 3, transaction_id: 1 }).unwrap();
+    let committed = HashSet::from([1]);
+    assert_eq!(store.get(&key, 0, &committed).unwrap(), Some(b"updated".to_vec()));
+
+    // An uncommitted deletion must hide the entire logical row from its own
+    // reader, not reveal an older committed version.
+    assert!(store.delete(&key, &tx2, 4, &committed).unwrap());
+    assert_eq!(store.get(&key, 2, &committed).unwrap(), None);
+    assert!(store.scan_visible(2, &committed).unwrap().is_empty());
+    assert_eq!(store.get(&key, 0, &committed).unwrap(), Some(b"updated".to_vec()));
+    let wal_before = std::fs::metadata(derive_wal_path(&path)).unwrap().len();
+    assert!(matches!(
+        store.delete(&key, &tx3, 5, &committed),
+        Err(OxidbError::LockConflict { .. })
+    ));
+    assert_eq!(std::fs::metadata(derive_wal_path(&path)).unwrap().len(), wal_before);
+    assert_eq!(store.get(&key, 2, &committed).unwrap(), None);
+    store.log_wal_entry(&WalEntry::TransactionRollback { lsn: 5, transaction_id: 2 }).unwrap();
+    assert_eq!(store.get(&key, 0, &committed).unwrap(), Some(b"updated".to_vec()));
+    assert_eq!(
+        store.scan_visible(0, &committed).unwrap(),
+        vec![(key.clone(), b"updated".to_vec())]
+    );
+
+    // The abort removed the expired markers. A later deletion must
+    // delete the visible row and persist that state across GC and reopen.
+    assert!(store.delete(&key, &tx3, 6, &committed).unwrap());
+    store.log_wal_entry(&WalEntry::TransactionCommit { lsn: 7, transaction_id: 3 }).unwrap();
+    let committed = HashSet::from([1, 3]);
+    assert_eq!(store.get(&key, 0, &committed).unwrap(), None);
+    assert!(store.scan_visible(0, &committed).unwrap().is_empty());
+    assert!(!store.delete(&key, &tx0, 8, &committed).unwrap());
+    let crash_path = dir.path().join("delete-versions-crash.db");
+    // WAL entries have synced before returning. A separate snapshot avoids
+    // opening a second writer on the original file and bypasses clean Drop.
+    std::fs::copy(derive_wal_path(&path), derive_wal_path(&crash_path)).unwrap();
+    let recovered = SimpleFileKvStore::new(&crash_path).unwrap();
+    assert_eq!(recovered.get(&key, 0, &committed).unwrap(), None);
+    assert!(recovered.scan_visible(0, &committed).unwrap().is_empty());
+    store.gc(4, &committed).unwrap();
+    assert_eq!(store.get(&key, 0, &committed).unwrap(), None);
+    drop(store);
+    let reopened = SimpleFileKvStore::new(&path).unwrap();
+    assert_eq!(reopened.get(&key, 0, &committed).unwrap(), None);
+}
+
+#[test]
+fn rollback_marker_failure_does_not_change_visible_versions() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("rollback-marker.db");
+    let key = b"row".to_vec();
+    let inserted = b"new-row".to_vec();
+    let tx0 = Transaction::new(TransactionId(0));
+    let tx1 = Transaction::new(TransactionId(1));
+    let tx2 = Transaction::new(TransactionId(2));
+    let committed = HashSet::new();
+    let mut store = SimpleFileKvStore::new(&path).unwrap();
+    store.put(key.clone(), b"seed".to_vec(), &tx0, 1).unwrap();
+    store.put(inserted.clone(), b"new-value".to_vec(), &tx1, 2).unwrap();
+    assert!(matches!(
+        store.delete(&inserted, &tx2, 3, &committed),
+        Err(OxidbError::LockConflict { .. })
+    ));
+    assert!(store.delete(&key, &tx1, 3, &committed).unwrap());
+    assert_eq!(store.get(&key, 1, &committed).unwrap(), None);
+    assert_eq!(store.get(&inserted, 1, &committed).unwrap(), Some(b"new-value".to_vec()));
+
+    let wal = derive_wal_path(&path);
+    let saved_wal = dir.path().join("saved.wal");
+    std::fs::rename(&wal, &saved_wal).unwrap();
+    std::fs::create_dir(&wal).unwrap();
+    let rollback = WalEntry::TransactionRollback { lsn: 4, transaction_id: 1 };
+    assert!(store.log_wal_entry(&rollback).is_err());
+    assert_eq!(store.get(&key, 1, &committed).unwrap(), None);
+    assert_eq!(store.get(&inserted, 1, &committed).unwrap(), Some(b"new-value".to_vec()));
+    std::fs::remove_dir(&wal).unwrap();
+    std::fs::rename(&saved_wal, &wal).unwrap();
+
+    store.log_wal_entry(&rollback).unwrap();
+    assert_eq!(store.get(&key, 0, &committed).unwrap(), Some(b"seed".to_vec()));
+    assert_eq!(store.get(&inserted, 0, &committed).unwrap(), None);
+    drop(store);
+
+    let reopened = SimpleFileKvStore::new(&path).unwrap();
+    assert_eq!(reopened.get(&key, 0, &committed).unwrap(), Some(b"seed".to_vec()));
+    assert_eq!(reopened.get(&inserted, 0, &committed).unwrap(), None);
+}

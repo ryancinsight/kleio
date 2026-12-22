@@ -1,4 +1,6 @@
-use crate::core::storage::engine::traits::visible_version;
+use crate::core::storage::engine::traits::{
+    check_delete_conflicts, discard_aborted_versions, expire_visible_versions, visible_version,
+};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 // Required by QueryExecutor for the store it holds.
@@ -143,6 +145,9 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
         lsn: Lsn,
         committed_ids: &HashSet<u64>, // Added committed_ids
     ) -> Result<bool, OxidbError> {
+        if let Some(versions) = self.cache.get(key) {
+            check_delete_conflicts(versions, transaction.id.0, committed_ids)?;
+        }
         let wal_entry = crate::core::storage::engine::wal::WalEntry::Delete {
             lsn,
             transaction_id: transaction.id.0,
@@ -150,26 +155,9 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
         };
         self.wal_writer.log_entry(&wal_entry)?;
 
-        let mut deleted_a_version = false;
-        if let Some(versions) = self.cache.get_mut(key) {
-            for version in versions.iter_mut().rev() {
-                let creator_is_committed_or_own_tx = (version.created_tx_id == transaction.id.0)
-                    || committed_ids.contains(&version.created_tx_id)
-                    || version.created_tx_id == 0;
-
-                if creator_is_committed_or_own_tx && version.expired_tx_id.is_none() {
-                    // This version is visible to the current transaction and not yet expired.
-                    // Or it's an uncommitted write by the current transaction.
-                    version.expired_tx_id = Some(transaction.id.0);
-                    deleted_a_version = true;
-                    break;
-                }
-            }
-        }
-
-        // Removed the TransactionCommit logging for auto-commit from here.
-
-        Ok(deleted_a_version)
+        Ok(self.cache.get_mut(key).is_some_and(|versions| {
+            expire_visible_versions(versions, transaction.id.0, committed_ids)
+        }))
     }
 
     fn contains_key(
@@ -186,9 +174,19 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
         &mut self,
         entry: &super::super::super::wal::WalEntry,
     ) -> Result<(), OxidbError> {
-        // Changed
-        // Adjusted path
-        self.wal_writer.log_entry(entry) // Reverted to log_entry, no separate flush needed as log_entry syncs
+        // A rollback decision is reflected in memory only after its physical
+        // marker has been durably appended. Tx0 has legacy autocommit semantics.
+        self.wal_writer.log_entry(entry)?;
+        if let crate::core::storage::engine::wal::WalEntry::TransactionRollback {
+            transaction_id,
+            ..
+        } = entry
+        {
+            if *transaction_id != 0 {
+                discard_aborted_versions(&mut self.cache, *transaction_id);
+            }
+        }
+        Ok(())
     }
 
     fn gc(&mut self, low_water_mark: u64, committed_ids: &HashSet<u64>) -> Result<(), OxidbError> {

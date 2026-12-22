@@ -362,3 +362,31 @@ fn test_scan_mixed_expired_and_active_keys() {
     }
     assert!(found_key1 && found_key3);
 }
+
+#[test]
+fn logical_delete_is_visible_only_to_its_transaction_until_commit() {
+    let mut store = InMemoryKvStore::new();
+    let key = b"row".to_vec();
+    store.put(key.clone(), b"seed".to_vec(), &tx(0), 1).unwrap();
+    store.put(key.clone(), b"updated".to_vec(), &tx(1), 2).unwrap();
+    let empty = HashSet::new();
+    assert_eq!(store.get(&key, 0, &empty).unwrap(), Some(b"seed".to_vec()));
+    assert_eq!(store.get(&key, 1, &empty).unwrap(), Some(b"updated".to_vec()));
+    let committed = HashSet::from([1]);
+    assert!(store.delete(&key, &tx(2), 3, &committed).unwrap());
+    assert_eq!(store.get(&key, 2, &committed).unwrap(), None);
+    assert!(store.scan_visible(2, &committed).unwrap().is_empty());
+    assert_eq!(store.get(&key, 0, &committed).unwrap(), Some(b"updated".to_vec()));
+
+    // A competing writer cannot overwrite an undecided expiration.
+    assert!(matches!(
+        store.delete(&key, &tx(3), 4, &committed),
+        Err(crate::core::common::OxidbError::LockConflict { .. })
+    ));
+    store.log_wal_entry(&WalEntry::TransactionRollback { lsn: 4, transaction_id: 2 }).unwrap();
+    assert_eq!(store.get(&key, 0, &committed).unwrap(), Some(b"updated".to_vec()));
+    assert!(store.delete(&key, &tx(3), 5, &committed).unwrap());
+    let committed = HashSet::from([1, 3]);
+    assert_eq!(store.get(&key, 0, &committed).unwrap(), None);
+    assert!(store.scan_visible(0, &committed).unwrap().is_empty());
+}

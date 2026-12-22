@@ -20,7 +20,7 @@ pub(crate) fn visible_version<'a, V>(
     snapshot_id: u64,
     committed_ids: &HashSet<u64>,
 ) -> Option<&'a V> {
-    let visible = |id| id == 0 || id == snapshot_id || committed_ids.contains(&id);
+    let visible = |id| transaction_visible(id, snapshot_id, committed_ids);
     versions
         .iter()
         .rev()
@@ -28,6 +28,67 @@ pub(crate) fn visible_version<'a, V>(
             visible(version.created_tx_id) && !version.expired_tx_id.is_some_and(visible)
         })
         .map(|version| &version.value)
+}
+
+fn transaction_visible(id: u64, snapshot_id: u64, committed_ids: &HashSet<u64>) -> bool {
+    id == 0 || id == snapshot_id || committed_ids.contains(&id)
+}
+
+/// The legacy committed-set-only interface cannot distinguish an abandoned
+/// writer from an active writer. Require explicit rollback before reusing
+/// its row versions; never overwrite its still-undecided expiration.
+pub(crate) fn check_delete_conflicts<V>(
+    versions: &[VersionedValue<V>],
+    transaction_id: u64,
+    committed_ids: &HashSet<u64>,
+) -> Result<(), OxidbError> {
+    let visible = |id| transaction_visible(id, transaction_id, committed_ids);
+    if versions.iter().any(|version| {
+        !version.expired_tx_id.is_some_and(visible)
+            && (!visible(version.created_tx_id) || version.expired_tx_id.is_some())
+    }) {
+        return Err(OxidbError::LockConflict {
+            message: "Cannot delete a key with an undecided writer".into(),
+        });
+    }
+    Ok(())
+}
+
+/// Delete the logical row rather than merely its newest physical version.
+/// Call only after checking for conflicting writers, under the same store lock.
+pub(crate) fn expire_visible_versions<V>(
+    versions: &mut [VersionedValue<V>],
+    transaction_id: u64,
+    committed_ids: &HashSet<u64>,
+) -> bool {
+    let visible = |id| transaction_visible(id, transaction_id, committed_ids);
+    let mut deleted = false;
+    for version in versions.iter_mut().rev() {
+        if visible(version.created_tx_id) && version.expired_tx_id.is_none() {
+            version.expired_tx_id = Some(transaction_id);
+            deleted = true;
+        }
+    }
+    deleted
+}
+
+/// Retire aborted writes and expirations after a definitive rollback.
+pub(crate) fn discard_aborted_versions<K, V>(
+    rows: &mut std::collections::HashMap<K, Vec<VersionedValue<V>>>,
+    transaction_id: u64,
+) {
+    rows.retain(|_, versions| {
+        versions.retain_mut(|version| {
+            if version.created_tx_id == transaction_id {
+                return false;
+            }
+            if version.expired_tx_id == Some(transaction_id) {
+                version.expired_tx_id = None;
+            }
+            true
+        });
+        !versions.is_empty()
+    });
 }
 
 /// Trait for basic key-value store operations.
