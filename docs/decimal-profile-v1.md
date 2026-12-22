@@ -61,8 +61,7 @@ Native Rust allocator instrumentation on Aurora Windows x64, debug build,
 observed no heap allocations or allocated bytes across 10,000 iterations
 of exact parse, compare, and explicit rescale plus one 1024-cell preflight.
 On that target DecimalType occupies 2 bytes and Decimal/Option<Decimal>
-32 bytes each; the checked nonzero scaled-metadata niche avoids the prior
-48-byte nullable representation. Scratch is caller-owned; JSON strings
+32 bytes each; the checked nonzero scaled-metadata niche avoids the 48-byte nullable representation measured in an earlier draft of this new type (not a previous legacy type). Scratch is caller-owned; JSON strings
 and serialized output may allocate. These are operation allocation and
 layout observations, not peak-memory, throughput or portable ABI claims.
 
