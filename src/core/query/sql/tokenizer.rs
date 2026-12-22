@@ -143,27 +143,17 @@ impl<'a> Tokenizer<'a> {
     }
 
     fn read_identifier_or_keyword(&mut self, start_idx: usize) -> Result<Token, SqlTokenizerError> {
-        // The `end_idx` variable is used to determine the end of the slice for an identifier/keyword.
-        // It's initialized with `start_idx` and updated in the loop.
-        // The compiler might warn about `unused_assignments` if the loop condition isn't met initially,
-        // but given the calling context (first char is alphanumeric/underscore), the loop runs at least once.
-        // The variable is essential for `&self.input[start_idx..=end_idx]`.
-        let mut end_idx = start_idx;
-        while let Some((idx, ch)) = self.chars.peek() {
-            if ch.is_alphanumeric() || *ch == '_' {
-                end_idx = *idx;
-                self.chars.next();
-            } else {
-                break;
-            }
+        while self.chars.peek().is_some_and(|&(_, ch)| ch.is_alphanumeric() || ch == '_') {
+            self.chars.next();
         }
-        // Need to get the slice from the original input
-        // The loop consumes the last char of the identifier, so end_idx is correct.
-        // We need to ensure we capture the full length of the identifier.
-        let ident = &self.input[start_idx..=end_idx];
-        self.current_pos = end_idx + 1;
+        // CharIndices reports the next character's byte start, an exclusive
+        // UTF-8 boundary; at EOF the input length is that boundary.
+        let end = self.chars.peek().map_or(self.input.len(), |&(idx, _)| idx);
+        let ident = &self.input[start_idx..end];
+        self.current_pos = end;
 
-        Ok(match ident.to_uppercase().as_str() {
+        // Keywords are ASCII; preserve non-ASCII identifier spellings.
+        Ok(match ident.to_ascii_uppercase().as_str() {
             "SELECT" => Token::Select,
             "FROM" => Token::From,
             "WHERE" => Token::Where,
