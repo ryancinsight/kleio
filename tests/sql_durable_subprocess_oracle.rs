@@ -1,0 +1,370 @@
+use kleio::{Connection, QueryResult, Value};
+use std::collections::BTreeMap;
+use std::path::Path;
+use std::process::Command;
+
+fn rows(conn: &mut Connection, sql: &str) -> BTreeMap<i64, String> {
+    let QueryResult::Data(ds) = conn.query(sql).expect(sql) else {
+        panic!("no data for {sql}");
+    };
+    ds.rows
+        .into_iter()
+        .map(|r| {
+            let [Value::Integer(id), Value::Text(name)] = r.values.as_slice() else {
+                panic!("unexpected row in {sql}");
+            };
+            (*id, name.clone())
+        })
+        .collect()
+}
+
+fn child(path: &Path, mode: &str) -> String {
+    let output = Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "worker", "--nocapture"])
+        .env("KLEIO_DURABILITY_LOCAL_PATH", path)
+        .env("KLEIO_DURABILITY_LOCAL_MODE", mode)
+        .output()
+        .unwrap();
+    let text = String::from_utf8(output.stdout).unwrap();
+    assert!(output.status.success(), "{mode}: {text}\n{}", String::from_utf8_lossy(&output.stderr));
+    text
+}
+
+fn crash_case(write_mode: &str, expected: &str) {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("case.db");
+    let writer = child(&path, write_mode);
+    assert!(writer.contains("before-decision={1: \"updated\", 2: \"inserted\"}"), "{writer}");
+    let receipt = child(&path, "read");
+    let summary = receipt.lines().find(|line| line.starts_with("observed: ")).unwrap();
+    assert!(summary.contains(expected), "{write_mode}: {summary}");
+}
+
+#[test]
+fn acknowledged_commit_survives_process_exit() {
+    crash_case("commit-abrupt", "scan={1: \"updated\", 2: \"inserted\"}");
+}
+
+#[test]
+fn deliberate_rollback_does_not_resurrect_insert_after_process_exit() {
+    crash_case("rollback-abrupt", "scan={1: \"original\"}");
+}
+
+#[test]
+fn uncommitted_changes_do_not_survive_process_exit() {
+    crash_case("abandon-abrupt", "scan={1: \"original\"}");
+}
+
+#[test]
+fn clean_close_without_commit_does_not_checkpoint_pending_data() {
+    crash_case("abandon-clean", "scan={1: \"original\"}");
+}
+
+#[test]
+fn clean_close_after_commit_positive_control() {
+    crash_case("commit-clean", "scan={1: \"updated\", 2: \"inserted\"}");
+}
+
+#[test]
+fn reopened_primary_key_table_accepts_a_new_unique_row() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("case.db");
+    child(&path, "seed-clean");
+    let precondition = child(&path, "read");
+    assert!(precondition.contains(r#"scan={1: "original"}"#), "{precondition}");
+    child(&path, "reopen-insert");
+    let receipt = child(&path, "read");
+    assert!(receipt.contains(r#"scan={1: "original", 2: "inserted"}"#), "{receipt}");
+}
+
+#[test]
+fn explicit_index_persist_positive_control() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("case.db");
+    child(&path, "seed-persist");
+    child(&path, "reopen-insert");
+    let result = child(&path, "read");
+    assert!(result.contains(r#"scan={1: "original", 2: "inserted"}"#), "{result}");
+}
+
+#[test]
+#[ignore = "private subprocess entry point in the isolated test"]
+fn worker() {
+    let path = std::env::var_os("KLEIO_DURABILITY_LOCAL_PATH").unwrap();
+    let mode = std::env::var("KLEIO_DURABILITY_LOCAL_MODE").unwrap();
+    if mode == "lease" {
+        assert!(matches!(
+            Connection::open_transactional(&path),
+            Err(kleio::core::common::OxidbError::LockConflict { .. })
+        ));
+        println!("lease denied");
+        return;
+    }
+    let mut conn = Connection::open_transactional(path).unwrap();
+    if mode == "reopen-insert" {
+        assert_eq!(
+            conn.execute("INSERT INTO durable VALUES (2,'inserted')").unwrap().row_count(),
+            1
+        );
+        return;
+    }
+    if mode != "read" {
+        conn.execute("CREATE TABLE durable (id INTEGER PRIMARY KEY, name TEXT)").unwrap();
+        assert_eq!(
+            conn.execute("INSERT INTO durable VALUES (1,'original')").unwrap().row_count(),
+            1
+        );
+        if mode == "seed-persist" {
+            conn.persist().unwrap();
+            return;
+        }
+        if mode == "seed-clean" {
+            return;
+        }
+    }
+    if mode == "read" {
+        let scan = rows(&mut conn, "SELECT id, name FROM durable");
+        let pk1 = rows(&mut conn, "SELECT id, name FROM durable WHERE id = 1");
+        let pk2 = rows(&mut conn, "SELECT id, name FROM durable WHERE id = 2");
+        println!("observed: scan={scan:?}; pk1={pk1:?}; pk2={pk2:?}");
+        return;
+    }
+
+    if mode.starts_with("delete") {
+        conn.execute("BEGIN").unwrap();
+        assert_eq!(conn.execute("DELETE FROM durable WHERE id=1").unwrap().row_count(), 1);
+        println!("after-delete={:?}", rows(&mut conn, "SELECT id, name FROM durable"));
+        if mode.contains("commit") {
+            conn.execute("COMMIT").unwrap();
+        }
+        if mode.contains("rollback") {
+            conn.execute("ROLLBACK").unwrap();
+        }
+        if mode.ends_with("abrupt") {
+            std::process::exit(0);
+        }
+        return;
+    }
+    conn.execute("BEGIN").unwrap();
+    assert_eq!(
+        conn.execute("UPDATE durable SET name='updated' WHERE id=1").unwrap().row_count(),
+        1
+    );
+    assert_eq!(conn.execute("INSERT INTO durable VALUES (2,'inserted')").unwrap().row_count(), 1);
+    println!("before-decision={:?}", rows(&mut conn, "SELECT id, name FROM durable"));
+    if mode.starts_with("commit") {
+        conn.execute("COMMIT").unwrap();
+    }
+    if mode.starts_with("rollback") {
+        conn.execute("ROLLBACK").unwrap();
+    }
+    if mode.ends_with("abrupt") {
+        std::process::exit(0);
+    }
+}
+
+#[test]
+fn leased_profile_rejects_second_writer_and_legacy_content_without_mutation() {
+    let dir = tempfile::tempdir().unwrap();
+    let legacy = dir.path().join("legacy");
+    std::fs::create_dir(&legacy).unwrap();
+    let old = legacy.join("old.db");
+    std::fs::write(&old, b"legacy bytes").unwrap();
+    assert!(Connection::open_transactional(&legacy).is_err());
+    assert_eq!(std::fs::read(&old).unwrap(), b"legacy bytes");
+    assert_eq!(std::fs::read_dir(&legacy).unwrap().count(), 1);
+
+    let profile = dir.path().join("lease");
+    let mut first = Connection::open_transactional(&profile).unwrap();
+    first.execute("CREATE TABLE durable (id INTEGER PRIMARY KEY, name TEXT)").unwrap();
+    assert!(Connection::open_transactional(&profile).is_err());
+    assert!(child(&profile, "lease").contains("lease denied"));
+    drop(first);
+    assert!(Connection::open_transactional(&profile).is_ok());
+}
+
+#[test]
+fn profile_rejects_torn_wal_and_leaves_original_bytes() {
+    use std::io::Write;
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("torn");
+    let mut db = Connection::open_transactional(&profile).unwrap();
+    db.execute("CREATE TABLE durable (id INTEGER PRIMARY KEY, name TEXT)").unwrap();
+    db.execute("INSERT INTO durable VALUES (1,'seed')").unwrap();
+    drop(db);
+    let wal = profile.join("rows.db.wal");
+    let mut file = std::fs::OpenOptions::new().append(true).open(&wal).unwrap();
+    file.write_all(&[0x03, 0x05, 0x11]).unwrap();
+    file.sync_all().unwrap();
+    drop(file);
+    let before = std::fs::read(&wal).unwrap();
+    assert!(Connection::open_transactional(&profile).is_err());
+    assert_eq!(std::fs::read(&wal).unwrap(), before);
+    assert!(!profile.join("rows.db").exists());
+    assert!(!profile.join("rows.tmp").exists());
+}
+
+#[test]
+fn durable_delete_commit_rollback_and_abandon() {
+    for (mode, expected) in [
+        ("delete-commit-abrupt", "scan={}"),
+        ("delete-rollback-abrupt", "scan={1: \"original\"}"),
+        ("delete-abandon-abrupt", "scan={1: \"original\"}"),
+        ("delete-abandon-clean", "scan={1: \"original\"}"),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("case.db");
+        assert!(child(&path, mode).contains("after-delete={}"));
+        let receipt = child(&path, "read");
+        assert!(receipt.contains(expected), "{mode}: {receipt}");
+    }
+}
+
+#[test]
+fn profile_rolls_back_failed_statement_and_transactional_schema() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("atomic");
+    let mut db = Connection::open_transactional(&path).unwrap();
+    db.execute("CREATE TABLE durable (id INTEGER PRIMARY KEY, name TEXT)").unwrap();
+    db.execute("INSERT INTO durable VALUES (1,'seed')").unwrap();
+    assert!(db.execute("INSERT INTO durable VALUES (2,'second'), (1,'duplicate')").is_err());
+    assert_eq!(rows(&mut db, "SELECT id, name FROM durable"), BTreeMap::from([(1, "seed".into())]));
+    assert!(db.execute("CREATE TABLE textkey (id TEXT PRIMARY KEY, name TEXT)").is_err());
+    assert!(db.execute("CREATE TABLE unsafe_name (id INTEGER PRIMARY KEY, name TEXT)").is_err());
+    assert!(db.execute("UPDATE durable SET id=3 WHERE id=1").is_err());
+    assert!(db.execute("DELETE FROM durable").is_err());
+    assert!(db.execute("INSERT INTO durable VALUES ('wrongtype','name')").is_err());
+
+    db.execute("BEGIN").unwrap();
+    db.execute("CREATE TABLE ephemeral (id INTEGER PRIMARY KEY, name TEXT)").unwrap();
+    db.execute("INSERT INTO ephemeral VALUES (1,'temp')").unwrap();
+    db.execute("ROLLBACK").unwrap();
+    assert!(db.query("SELECT id, name FROM ephemeral").is_err());
+    drop(db);
+    let mut reopened = Connection::open_transactional(&path).unwrap();
+    assert_eq!(
+        rows(&mut reopened, "SELECT id, name FROM durable"),
+        BTreeMap::from([(1, "seed".into())])
+    );
+    reopened.execute("CREATE TABLE ephemeral (id INTEGER PRIMARY KEY, name TEXT)").unwrap();
+}
+
+#[test]
+fn read_only_queries_do_not_append_wal_and_persist_retains_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("read");
+    let mut db = Connection::open_transactional(&path).unwrap();
+    db.execute("CREATE TABLE durable (id INTEGER PRIMARY KEY, name TEXT)").unwrap();
+    db.execute("INSERT INTO durable VALUES (1,'seed')").unwrap();
+    let wal = path.join("rows.db.wal");
+    let before = std::fs::read(&wal).unwrap();
+    assert_eq!(rows(&mut db, "SELECT id, name FROM durable"), BTreeMap::from([(1, "seed".into())]));
+    db.persist().unwrap();
+    assert_eq!(std::fs::read(&wal).unwrap(), before);
+    assert!(!path.join("rows.db").exists());
+    assert!(!path.join("oxidb.wal").exists());
+}
+
+#[test]
+fn profile_retires_ids_and_restores_lsn_across_reopen() {
+    use kleio::core::common::traits::DataDeserializer;
+    use kleio::core::storage::engine::wal::{WalEntry, WalWriter};
+    use std::io::{BufRead, BufReader};
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("sequence");
+    let mut db = Connection::open_transactional(&profile).unwrap();
+    db.execute("CREATE TABLE durable (id INTEGER PRIMARY KEY, name TEXT)").unwrap();
+    db.execute("INSERT INTO durable VALUES (1,'seed')").unwrap();
+    db.execute("BEGIN").unwrap();
+    db.execute("INSERT INTO durable VALUES (2,'abandoned')").unwrap();
+    drop(db);
+    let mut reopened = Connection::open_transactional(&profile).unwrap();
+    reopened.execute("INSERT INTO durable VALUES (3,'fresh')").unwrap();
+    assert_eq!(
+        rows(&mut reopened, "SELECT id, name FROM durable"),
+        BTreeMap::from([(1, "seed".into()), (3, "fresh".into())])
+    );
+    drop(reopened);
+
+    let wal = profile.join("rows.db.wal");
+    let mut reader = BufReader::new(std::fs::File::open(&wal).unwrap());
+    let mut last_lsn = None;
+    let mut last_tx = 0u64;
+    let mut last_terminal = false;
+    while !reader.fill_buf().unwrap().is_empty() {
+        let entry = WalEntry::deserialize(&mut reader).unwrap();
+        let (lsn, id, terminal) = match entry {
+            WalEntry::Put { lsn, transaction_id, .. }
+            | WalEntry::Delete { lsn, transaction_id, .. } => (lsn, transaction_id, false),
+            WalEntry::TransactionCommit { lsn, transaction_id, .. }
+            | WalEntry::TransactionRollback { lsn, transaction_id, .. } => {
+                (lsn, transaction_id, true)
+            }
+        };
+        assert!(id > 0 && id >= last_tx);
+        assert!(!last_terminal || id > last_tx);
+        assert!(last_lsn.is_none_or(|previous| lsn > previous));
+        last_lsn = Some(lsn);
+        last_tx = id;
+        last_terminal = terminal;
+    }
+    drop(reader);
+    // A CRC-valid reversed decision is still an invalid versioned sequence.
+    let writer = WalWriter::new(&profile.join("rows.db"));
+    writer
+        .log_entry(&WalEntry::TransactionRollback {
+            lsn: last_lsn.unwrap() + 1,
+            transaction_id: last_tx,
+        })
+        .unwrap();
+    let before = std::fs::read(&wal).unwrap();
+    assert!(Connection::open_transactional(&profile).is_err());
+    assert_eq!(std::fs::read(&wal).unwrap(), before);
+}
+
+#[test]
+fn unsupported_select_ast_cannot_silently_become_a_different_query() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = dir.path().join("strict");
+    let mut db = Connection::open_transactional(&profile).unwrap();
+    db.execute("CREATE TABLE a (id INTEGER PRIMARY KEY, name TEXT)").unwrap();
+    db.execute("CREATE TABLE b (id INTEGER PRIMARY KEY, name TEXT)").unwrap();
+    db.execute("INSERT INTO a VALUES (1, 'row'), (2, 'row')").unwrap();
+    let wal = profile.join("rows.db.wal");
+    let before = std::fs::read(&wal).unwrap();
+    for query in [
+        "SELECT * FROM a CROSS JOIN b",
+        "SELECT name FROM a GROUP BY name",
+        "SELECT name FROM a GROUP BY name HAVING name = 'none'",
+        "SELECT COUNT(*) FROM a",
+        "SELECT *, name FROM a",
+        "SELECT a.* FROM a",
+        "SELECT id FROM a AS other",
+        "SELECT name FROM a ORDER BY name",
+        "SELECT name FROM a LIMIT 1",
+    ] {
+        assert!(db.query(query).is_err(), "unbound query was accepted: {query}");
+        assert!(db.execute(query).is_err(), "unbound execution was accepted: {query}");
+        assert!(db.execute_with_params(query, &[]).is_err(), "bound query was accepted: {query}");
+    }
+    assert!(db
+        .execute_with_params("SELECT * FROM a CROSS JOIN b WHERE id = ?", &[Value::Integer(1)])
+        .is_err());
+    assert_eq!(
+        rows(&mut db, "SELECT id, name FROM a"),
+        BTreeMap::from([(1, "row".into()), (2, "row".into())])
+    );
+    assert_eq!(std::fs::read(&wal).unwrap(), before);
+}
+
+#[test]
+fn profile_rejects_foreign_index_contents_before_admission() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("profile");
+    let conn = Connection::open_transactional(&path).unwrap();
+    drop(conn);
+    let foreign = path.join("indexes").join("foreign.idx");
+    std::fs::write(&foreign, b"preserve").unwrap();
+    assert!(Connection::open_transactional(&path).is_err());
+    assert_eq!(std::fs::read(&foreign).unwrap(), b"preserve");
+}
