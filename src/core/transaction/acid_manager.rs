@@ -376,76 +376,25 @@ impl AcidTransactionManager {
         }
     }
 
-    /// Check if a transaction can read a value based on isolation level
-    /// This is critical for maintaining ACID Isolation guarantees
+    /// Check read-lock eligibility for an active transaction.
+    ///
+    /// A successful check does not grant a lock, select a visible row version, or
+    /// ensure repeatable reads or serializability.
     #[must_use]
     pub fn can_read(&self, tx_id: TransactionId, resource: &str) -> bool {
-        let active_txs = self.active_transactions.read().unwrap();
-        if let Some(metadata) = active_txs.get(&tx_id) {
-            match metadata.isolation_level {
-                IsolationLevel::ReadUncommitted => {
-                    // Can read even uncommitted data - lowest isolation level
-                    // Still check if resource is locked for writing by another transaction
-                    let lock_manager = self.lock_manager.lock().unwrap();
-                    if let Some(holder) = lock_manager.get_lock_holder(resource) {
-                        // If another transaction holds an exclusive lock, we can't read
-                        holder == tx_id.0
-                    } else {
-                        true
-                    }
-                }
-                IsolationLevel::ReadCommitted => {
-                    // Can only read committed data
-                    let lock_manager = self.lock_manager.lock().unwrap();
-                    if let Some(holder) = lock_manager.get_lock_holder(resource) {
-                        // If another transaction holds an exclusive lock, the data is uncommitted
-                        // We can only read if we hold the lock ourselves
-                        holder == tx_id.0
-                    } else {
-                        // No exclusive lock means data is committed and readable
-                        true
-                    }
-                }
-                IsolationLevel::RepeatableRead => {
-                    // Must ensure repeatable reads - once we read a value, it can't change
-                    let lock_manager = self.lock_manager.lock().unwrap();
-
-                    // Check if we already hold a shared lock on this resource
-                    if let Some(holder) = lock_manager.get_lock_holder(resource) {
-                        if holder == tx_id.0 {
-                            // We hold the lock, can read
-                            return true;
-                        }
-                        // Another transaction holds exclusive lock, can't read
-                        return false;
-                    }
-
-                    // Try to acquire a shared lock to ensure repeatability
-                    // In a real implementation, this would be more sophisticated
-                    // For now, allow read if no conflicting locks exist
-                    true
-                }
-                IsolationLevel::Serializable => {
-                    // Strictest isolation - must prevent phantom reads
-                    let lock_manager = self.lock_manager.lock().unwrap();
-
-                    // Check for any conflicting locks
-                    if let Some(holder) = lock_manager.get_lock_holder(resource) {
-                        if holder != tx_id.0 {
-                            // Another transaction has a lock, potential serialization conflict
-                            eprintln!("SERIALIZABLE: Read blocked due to lock held by transaction {holder}");
-                            return false;
-                        }
-                    }
-
-                    // In a full implementation, we would also check for phantom reads
-                    // by examining range locks and predicate locks
-                    true
-                }
+        // Match acquire_lock's order: lock manager before active metadata.
+        let lock_manager = self.lock_manager.lock().unwrap();
+        let active = self.active_transactions.read().unwrap();
+        let Some(level) = active.get(&tx_id).map(|metadata| metadata.isolation_level) else {
+            return false;
+        };
+        match level {
+            IsolationLevel::ReadUncommitted
+            | IsolationLevel::ReadCommitted
+            | IsolationLevel::RepeatableRead
+            | IsolationLevel::Serializable => {
+                lock_manager.can_acquire(tx_id.0, resource.as_bytes(), LockMode::Shared)
             }
-        } else {
-            // Transaction not found - cannot read
-            false
         }
     }
 }
@@ -479,6 +428,32 @@ mod tests {
 
         // Transaction should be active
         assert!(acid_manager.active_transactions.read().unwrap().contains_key(&tx_id));
+    }
+
+    #[test]
+    fn read_eligibility_respects_granted_lock_modes() {
+        let temp = tempfile::tempdir().unwrap();
+        let wal = WalWriter::new(temp.path().join("read-locks.wal"), Default::default());
+        let manager = AcidTransactionManager::new(wal, Arc::new(LogManager::new()));
+        let owner = manager.begin_transaction(IsolationLevel::ReadCommitted).unwrap();
+        let levels = [
+            IsolationLevel::ReadUncommitted,
+            IsolationLevel::ReadCommitted,
+            IsolationLevel::RepeatableRead,
+            IsolationLevel::Serializable,
+        ];
+        let readers = levels.map(|level| manager.begin_transaction(level).unwrap());
+        manager.acquire_lock(owner, "shared-row", LockMode::Shared).unwrap();
+        manager.acquire_lock(owner, "exclusive-row", LockMode::Exclusive).unwrap();
+
+        for (reader, level) in readers.into_iter().zip(levels) {
+            assert!(manager.can_read(reader, "unlocked-row"), "{level:?}");
+            assert!(manager.can_read(reader, "shared-row"), "{level:?}");
+            manager.acquire_lock(reader, "shared-row", LockMode::Shared).unwrap();
+            assert!(!manager.can_read(reader, "exclusive-row"), "{level:?}");
+        }
+        assert!(manager.can_read(owner, "exclusive-row"));
+        assert!(!manager.can_read(TransactionId(u64::MAX), "unlocked-row"));
     }
 
     #[test]
