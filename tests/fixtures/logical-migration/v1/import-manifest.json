@@ -1,0 +1,12 @@
+{
+  "format_version": 1,
+  "source": {"engine":"postgresql","version":"17 reviewed fixture","namespace":"public"},
+  "inventory": [{"kind":"table","name":"ledger"}],
+  "table":"ledger",
+  "columns":[
+    {"name":"id","type":{"kind":"int64"},"nullable":false,"primary_key":true},
+    {"name":"amount","type":{"kind":"decimal","precision":20,"scale":4},"nullable":false,"primary_key":false},
+    {"name":"memo","type":{"kind":"utf8"},"nullable":true,"primary_key":false}
+  ],
+  "row_count":5
+}
