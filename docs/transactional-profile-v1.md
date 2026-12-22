@@ -132,3 +132,12 @@ Preserve all candidates for a reviewed recovery decision; no automatic
 promotion is authorized by this SQL route. The low-level historical
 SimpleFileKvStore::new recovery contract is unchanged and is not the
 qualified SQL admission route.
+SQL row mutations use the same legacy canonical locator encoder and typed
+ownership validator as indexed reads. Ambiguous raw text locators and
+multiple reserved delimiters are rejected; valid text-key live sessions
+retain the historical codec, not a new migration format. DELETE validates
+all selected row locators before deleting, preserves the stored before-image
+for undo, and rejects missing or foreign indexed locators. DROP TABLE
+checks exact owned rows and required indexes before mutation; explicit
+legacy DROP remains unsupported. This guards ordinary ownership and
+validation failures, not implicit transaction-zero I/O atomicity.
