@@ -385,7 +385,10 @@ fn translate_condition_tree_to_sql_condition_tree(
                     // The SELECT optimizer re-literalizes predicates; guard types it may reinterpret.
                     if !matches!(
                         value,
-                        DataType::Integer(_) | DataType::String(_) | DataType::Boolean(_)
+                        DataType::Integer(_)
+                            | DataType::String(_)
+                            | DataType::Boolean(_)
+                            | DataType::Null
                     ) {
                         return Err(OxidbError::NotImplemented {
                             feature: format!("bound {} predicate", value.type_name()),

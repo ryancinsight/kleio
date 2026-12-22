@@ -477,8 +477,10 @@ impl Connection {
     /// attacks. Parameters in the SQL string are represented as `?` placeholders and
     /// are passed separately to the execution engine, never mixed with the SQL string.
     ///
-    /// Bound equality predicates currently accept integers, text, and booleans. Unimplemented
-    /// query shapes and predicate types return errors rather than changing the query.
+    /// Bound equality predicates currently accept integers, text, booleans, and NULL
+    /// in the legacy SQL API. Comparing to NULL never selects a row. The leased
+    /// transactional profile retains its narrower predicate contract. Other unsupported
+    /// shapes and predicate types return errors rather than changing the query.
     ///
     /// # Arguments
     /// * `sql` - The SQL query string with `?` placeholders

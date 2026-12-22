@@ -51,11 +51,29 @@ impl FilterOperator {
         match predicate {
             Expression::CompareOp { left, op, right } => {
                 let left_val_cow = Self::evaluate_expression_to_datatype(tuple, left, schema)?;
+                if matches!(op.as_str(), "IS NULL" | "IS NOT NULL") {
+                    if !matches!(right.as_ref(), Expression::Literal(DataType::Null)) {
+                        return Err(OxidbError::InvalidInput {
+                            message: format!("{op} predicate requires a literal NULL operand"),
+                        });
+                    }
+                    let is_null = matches!(&*left_val_cow, DataType::Null);
+                    return Ok(if op == "IS NULL" { is_null } else { !is_null });
+                }
                 let right_val_cow = Self::evaluate_expression_to_datatype(tuple, right, schema)?;
 
                 // Dereference Cow to get &DataType for comparison
                 let left_val = &*left_val_cow;
                 let right_val = &*right_val_cow;
+
+                // A WHERE filter keeps only TRUE. Ordinary SQL comparisons with
+                // NULL are UNKNOWN, so discard the row without changing DataType
+                // equality/order or treating an unsupported operator as valid.
+                if matches!(op.as_str(), "=" | "!=" | "<" | ">" | "<=" | ">=")
+                    && (matches!(left_val, DataType::Null) || matches!(right_val, DataType::Null))
+                {
+                    return Ok(false);
+                }
 
                 match op.as_str() {
                     "=" => Ok(left_val == right_val),
