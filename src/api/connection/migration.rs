@@ -19,9 +19,9 @@ pub struct LegacyMigrationReceipt {
     pub rows: usize,
 }
 
-struct ReviewedTable {
-    schema: Schema,
-    rows: BTreeMap<i64, Vec<DataType>>,
+pub(super) struct ReviewedTable {
+    pub(super) schema: Schema,
+    pub(super) rows: BTreeMap<i64, Vec<DataType>>,
 }
 
 impl Connection {
@@ -43,13 +43,19 @@ impl Connection {
         let source = source_snapshot.as_ref();
         let destination = destination_root.as_ref();
         let tables = prepare_reviewed_tables(source)?;
-        // Exclusive creation, not create_dir_all or overwrite of an existing root.
-        std::fs::create_dir(destination)?;
-        let staging = destination.join("staging");
-        let published = destination.join("profile");
-        let mut db = Self::open_transactional(&staging)?;
-        db.execute("BEGIN")?;
-        for (name, table) in &tables {
+        import_reviewed_tables(&tables, destination, false)
+    }
+}
+
+pub(super) fn write_import_transaction(
+    db: &mut Connection,
+    tables: &BTreeMap<String, ReviewedTable>,
+    mut after_row: impl FnMut(usize) -> Result<(), OxidbError>,
+) -> Result<(), OxidbError> {
+    db.execute("BEGIN")?;
+    let write_result = (|| {
+        let mut count = 0usize;
+        for (name, table) in tables {
             db.query_command(Command::CreateTable {
                 table_name: name.clone(),
                 columns: table.schema.columns.clone(),
@@ -60,34 +66,62 @@ impl Connection {
                     columns: None,
                     values: vec![row.clone()],
                 })?;
+                count = count
+                    .checked_add(1)
+                    .ok_or_else(|| OxidbError::Storage("Migration row count overflow".into()))?;
+                after_row(count)?;
             }
         }
-        db.execute("COMMIT")?;
-        drop(db);
-
-        let mut verified = Self::open_transactional(&staging)?;
-        verify_imported_tables(&mut verified, &tables)?;
-        drop(verified);
-        match std::fs::symlink_metadata(&published) {
-            Ok(_) => {
-                return Err(OxidbError::Storage(
-                    "Migration publication target already exists".into(),
-                ));
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error.into()),
+        Ok::<(), OxidbError>(())
+    })();
+    if let Err(error) = write_result {
+        if let Err(rollback) = db.execute("ROLLBACK") {
+            return Err(OxidbError::Storage(format!(
+                "Migration write failed: {error}; rollback outcome uncertain: {rollback}"
+            )));
         }
-        // Both paths are children of the exclusively created root; no rename
-        // or modification of the source or legacy indexes is performed.
-        std::fs::rename(&staging, &published)?;
-        Ok(LegacyMigrationReceipt {
-            profile_directory: published,
-            tables: tables.len(),
-            rows: tables.values().map(|table| table.rows.len()).sum(),
-        })
+        return Err(error);
     }
+    db.execute("COMMIT")?;
+    Ok(())
 }
 
+pub(super) fn import_reviewed_tables(
+    tables: &BTreeMap<String, ReviewedTable>,
+    destination: &Path,
+    decimal: bool,
+) -> Result<LegacyMigrationReceipt, OxidbError> {
+    // Exclusive creation, not create_dir_all or overwrite of an existing root.
+    std::fs::create_dir(destination)?;
+    let staging = destination.join("staging");
+    let published = destination.join("profile");
+    let open = |path: &Path| {
+        if decimal {
+            Connection::open_decimal_transactional(path)
+        } else {
+            Connection::open_transactional(path)
+        }
+    };
+    let mut db = open(&staging)?;
+    write_import_transaction(&mut db, tables, |_| Ok(()))?;
+    drop(db);
+    let mut verified = open(&staging)?;
+    verify_imported_tables(&mut verified, tables)?;
+    drop(verified);
+    match std::fs::symlink_metadata(&published) {
+        Ok(_) => {
+            return Err(OxidbError::Storage("Migration publication target already exists".into()))
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error.into()),
+    }
+    std::fs::rename(&staging, &published)?;
+    Ok(LegacyMigrationReceipt {
+        profile_directory: published,
+        tables: tables.len(),
+        rows: tables.values().map(|table| table.rows.len()).sum(),
+    })
+}
 fn prepare_reviewed_tables(source: &Path) -> Result<BTreeMap<String, ReviewedTable>, OxidbError> {
     let raw_rows = SimpleFileKvStore::read_reviewed_legacy_snapshot(source)?;
     let schemas = collect_profile_schemas(&raw_rows)?;
@@ -110,6 +144,16 @@ fn prepare_reviewed_tables(source: &Path) -> Result<BTreeMap<String, ReviewedTab
             (table, ReviewedTable { schema, rows })
         })
         .collect())
+}
+
+fn exact_values_equal(a: &[Value], b: &[Value]) -> bool {
+    a.len() == b.len()
+        && a.iter().zip(b).all(|(a, b)| match (a, b) {
+            (Value::Decimal(a), Value::Decimal(b)) => {
+                a.coefficient() == b.coefficient() && a.scale() == b.scale()
+            }
+            _ => a == b,
+        })
 }
 
 fn verify_imported_tables(
@@ -158,7 +202,10 @@ fn verify_imported_tables(
         for (&pk, expected_values) in &table.rows {
             let expected_values: Vec<_> =
                 expected_values.iter().cloned().map(data_type_to_value).collect();
-            if observed.get(&pk) != Some(&expected_values) {
+            if !observed
+                .get(&pk)
+                .is_some_and(|observed| exact_values_equal(observed, &expected_values))
+            {
                 return Err(OxidbError::Storage(
                     "Migrated typed scan differs from reviewed rows".into(),
                 ));
@@ -181,7 +228,7 @@ fn verify_imported_tables(
             };
             if indexed.columns != expected_columns
                 || indexed.rows.len() != 1
-                || indexed.rows[0].values != expected_values
+                || !exact_values_equal(&indexed.rows[0].values, &expected_values)
             {
                 return Err(OxidbError::Storage(
                     "Migrated primary-key lookup differs from reviewed rows".into(),
