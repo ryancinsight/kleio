@@ -1095,7 +1095,7 @@ fn all_indexed_mutation_comparisons_match_independent_coefficients() {
                     assert_eq!((value.coefficient(), value.scale()), (c, 4))
                 }
                 (Value::Null, None) => {}
-                _ => panic!("incorrect typed cell"),
+                _ => assert!(false, "incorrect typed cell"),
             }
             assert_eq!(
                 row.values[2],
