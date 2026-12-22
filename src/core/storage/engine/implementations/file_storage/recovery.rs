@@ -10,6 +10,7 @@ pub(super) struct RecoveredDecisions {
     pub(super) committed: HashSet<u64>,
     pub(super) retired_uncommitted: HashSet<u64>,
     pub(super) invalid_tail: bool,
+    pub(super) next_lsn: u64,
 }
 
 /// Recover the valid WAL prefix. Decide which transactions to keep before applying
@@ -19,6 +20,7 @@ pub(super) struct RecoveredDecisions {
 pub(super) fn replay_wal_into_cache(
     cache: &mut HashMap<Vec<u8>, Vec<VersionedValue<Vec<u8>>>>,
     wal_file_path: &Path,
+    strict: bool,
 ) -> Result<RecoveredDecisions, OxidbError> {
     let wal_file = match File::open(wal_file_path) {
         Ok(file) => file,
@@ -34,6 +36,9 @@ pub(super) fn replay_wal_into_cache(
     let mut valid_records = 0u64;
     let mut pending = HashSet::new();
     let mut invalid_tail = false;
+    let mut next_lsn = 0u64;
+    let mut last_tx = 0u64;
+    let mut last_terminal = false;
 
     // Retain decisions, not row payloads. A truncated or malformed tail cannot supply a decision.
     loop {
@@ -43,6 +48,35 @@ pub(super) fn replay_wal_into_cache(
         match WalEntry::deserialize(&mut reader) {
             Ok(entry) => {
                 valid_records += 1;
+                let lsn = match &entry {
+                    WalEntry::Put { lsn, .. }
+                    | WalEntry::Delete { lsn, .. }
+                    | WalEntry::TransactionCommit { lsn, .. }
+                    | WalEntry::TransactionRollback { lsn, .. } => *lsn,
+                };
+                if strict {
+                    let (id, decision) = match &entry {
+                        WalEntry::Put { transaction_id, .. }
+                        | WalEntry::Delete { transaction_id, .. } => (*transaction_id, false),
+                        WalEntry::TransactionCommit { transaction_id, .. }
+                        | WalEntry::TransactionRollback { transaction_id, .. } => {
+                            (*transaction_id, true)
+                        }
+                    };
+                    if id == 0
+                        || id < last_tx
+                        || (id == last_tx && last_terminal)
+                        || lsn < next_lsn
+                        || lsn == u64::MAX
+                    {
+                        return Err(OxidbError::Storage(
+                            "Invalid transaction or LSN sequence in versioned WAL".into(),
+                        ));
+                    }
+                    last_tx = id;
+                    last_terminal = decision;
+                }
+                next_lsn = next_lsn.max(lsn.saturating_add(1));
                 match entry {
                     WalEntry::TransactionCommit { transaction_id, .. } => {
                         committed.insert(transaction_id);
@@ -109,7 +143,7 @@ pub(super) fn replay_wal_into_cache(
     committed.retain(|id| *id != 0 && !rolled_back.contains(id));
     pending.extend(rolled_back.into_iter().filter(|id| *id != 0));
     pending.retain(|id| !committed.contains(id));
-    Ok(RecoveredDecisions { committed, retired_uncommitted: pending, invalid_tail })
+    Ok(RecoveredDecisions { committed, retired_uncommitted: pending, invalid_tail, next_lsn })
 }
 
 fn expire_version(

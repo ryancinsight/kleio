@@ -131,6 +131,16 @@ pub trait KeyValueStore<K, V>: Send + Sync + 'static {
         committed_ids: &HashSet<u64>,
     ) -> Result<bool, OxidbError>; // Changed
 
+    /// Committed IDs and a next unused ID in
+    /// the retained physical WAL epoch. Stores without physical recovery start fresh.
+    fn recovered_transactions(&self) -> (Vec<u64>, u64) {
+        (Vec::new(), 1)
+    }
+
+    fn checkpoint(&self) -> Result<(), OxidbError> {
+        Err(OxidbError::NotImplemented { feature: "Physical checkpoint".into() })
+    }
+
     /// Logs a raw WAL entry. Used for transaction commit/rollback markers.
     fn log_wal_entry(
         &mut self,

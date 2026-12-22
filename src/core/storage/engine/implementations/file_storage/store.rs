@@ -39,13 +39,19 @@ pub struct SimpleFileKvStore {
     committed: HashSet<u64>,
     retired_uncommitted: HashSet<u64>,
     wal_healthy: AtomicBool,
+    next_recovered_lsn: u64,
+    lease: Option<std::fs::File>,
 }
 
 impl SimpleFileKvStore {
     /// Creates a new `SimpleFileKvStore` instance.
     pub fn new(path: impl AsRef<Path>) -> Result<Self, OxidbError> {
+        Self::new_with_mode(path.as_ref(), false)
+    }
+
+    fn new_with_mode(path: &Path, strict: bool) -> Result<Self, OxidbError> {
         // Changed
-        let path_buf = path.as_ref().to_path_buf();
+        let path_buf = path.to_path_buf();
 
         let mut wal_file_path = path_buf.clone();
         let original_extension = wal_file_path.extension().map(std::ffi::OsStr::to_os_string);
@@ -68,7 +74,7 @@ impl SimpleFileKvStore {
         // load_data_from_disk and replay_wal_into_cache still need the explicitly derived wal_file_path
         // because they operate before the store's wal_writer might have created its file.
         persistence::load_data_from_disk(&path_buf, &wal_file_path, &mut cache)?;
-        let recovered = recovery::replay_wal_into_cache(&mut cache, &wal_file_path)?;
+        let recovered = recovery::replay_wal_into_cache(&mut cache, &wal_file_path, strict)?;
 
         Ok(Self {
             file_path: path_buf,
@@ -77,9 +83,38 @@ impl SimpleFileKvStore {
             committed: recovered.committed,
             retired_uncommitted: recovered.retired_uncommitted,
             wal_healthy: AtomicBool::new(!recovered.invalid_tail),
+            next_recovered_lsn: recovered.next_lsn,
+            lease: None,
         })
     }
 
+    /// Read a detached reviewed legacy snapshot without opening a writer.
+    pub(crate) fn read_reviewed_legacy_snapshot(
+        path: &Path,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, OxidbError> {
+        persistence::read_reviewed_snapshot(path)
+    }
+    /// Versioned profile retains the entire physical WAL and holds the writer
+    /// lease for its lifetime. It never opens a legacy checkpoint.
+    pub(crate) fn open_wal_only(path: &Path, lease: std::fs::File) -> Result<Self, OxidbError> {
+        if path.exists() || path.with_extension("tmp").exists() {
+            return Err(OxidbError::Storage(
+                "Transactional profile does not admit a legacy checkpoint".into(),
+            ));
+        }
+        let mut store = Self::new_with_mode(path, true)?;
+        store.lease = Some(lease);
+        if !store.wal_healthy.load(Ordering::Acquire) || store.next_recovered_lsn == u64::MAX {
+            return Err(OxidbError::Storage(
+                "Transactional profile requires a healthy WAL with available LSNs".into(),
+            ));
+        }
+        Ok(store)
+    }
+
+    pub(crate) const fn recovered_lsn(&self) -> u64 {
+        self.next_recovered_lsn
+    }
     #[must_use]
     pub fn file_path(&self) -> &Path {
         &self.file_path
@@ -102,6 +137,9 @@ impl SimpleFileKvStore {
             return Err(OxidbError::Transaction(
                 "Cannot checkpoint while physical transaction decisions are pending".into(),
             ));
+        }
+        if self.lease.is_some() {
+            return Ok(());
         }
         let result = persistence::save_data_to_disk(&self.file_path, &self.cache, &self.committed);
         if result.is_err() {
@@ -134,11 +172,27 @@ impl SimpleFileKvStore {
                 "Physical transaction ID has already been retired".into(),
             ));
         }
+        let lsn = match entry {
+            WalEntry::Put { lsn, .. }
+            | WalEntry::Delete { lsn, .. }
+            | WalEntry::TransactionCommit { lsn, .. }
+            | WalEntry::TransactionRollback { lsn, .. } => *lsn,
+        };
+        if self.lease.is_some()
+            && (transaction_id == 0 || lsn < self.next_recovered_lsn || lsn == u64::MAX)
+        {
+            return Err(OxidbError::Transaction(
+                "Invalid physical authority LSN or transaction ID".into(),
+            ));
+        }
         if let Err(error) = self.wal_writer.log_entry(entry) {
             // A failed write or sync may already have changed the bytes on disk.
             // Retain the WAL rather than overwrite that uncertain recovery state.
             self.wal_healthy.store(false, Ordering::Release);
             return Err(error);
+        }
+        if self.lease.is_some() {
+            self.next_recovered_lsn = lsn + 1;
         }
         Ok(())
     }
@@ -247,6 +301,15 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
         self.get(key, snapshot_id, committed_ids).map(|opt| opt.is_some())
     }
 
+    fn checkpoint(&self) -> Result<(), OxidbError> {
+        self.persist()
+    }
+
+    fn recovered_transactions(&self) -> (Vec<u64>, u64) {
+        let high =
+            self.committed.iter().chain(&self.retired_uncommitted).copied().max().unwrap_or(0);
+        (self.committed.iter().copied().collect(), high.saturating_add(1))
+    }
     fn log_wal_entry(
         &mut self,
         entry: &super::super::super::wal::WalEntry,
@@ -368,6 +431,10 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
 
 impl Drop for SimpleFileKvStore {
     fn drop(&mut self) {
+        // The leased profile recovers solely from its retained WAL.
+        if self.lease.is_some() {
+            return;
+        }
         // The save_data_to_disk function (now in persistence module) should handle WAL clearing.
         if let Err(e) = self.persist() {
             eprintln!("Error saving data to disk during drop: {e}");

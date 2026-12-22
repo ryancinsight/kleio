@@ -1,9 +1,10 @@
-use crate::core::common::traits::{DataDeserializer, DataSerializer};
+use crate::core::common::serialization::deserialize_bounded_bytes;
+use crate::core::common::traits::DataSerializer;
 use crate::core::common::OxidbError; // Changed
 use crate::core::storage::engine::traits::{visible_version, VersionedValue};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{rename, File, OpenOptions};
-use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Write};
+use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Read, Write};
 use std::path::{Path, PathBuf}; // Added PathBuf for derive_wal_path
 
 // Helper function to derive WAL path from DB path, needed for save_data_to_disk
@@ -80,57 +81,80 @@ fn read_data_into_cache_internal(
         Err(e) => return Err(OxidbError::Io(e)),
     };
 
-    let mut reader = BufReader::new(file);
-    loop {
-        // Check for EOF before trying to deserialize key length.
-        // fill_buf returns an empty slice at EOF.
-        let buffer = reader.fill_buf().map_err(OxidbError::Io)?;
-        if buffer.is_empty() {
-            break; // Clean EOF
-        }
+    read_snapshot_pairs(BufReader::new(file), 1_000_000_000, |key, value| {
+        cache.insert(key, vec![VersionedValue { value, created_tx_id: 0, expired_tx_id: None }]);
+        Ok(())
+    })
+}
 
-        let key =
-            <Vec<u8> as DataDeserializer<Vec<u8>>>::deserialize(&mut reader).map_err(|e| {
-                OxidbError::Storage(format!(
-                    // Changed
-                    "Failed to deserialize key from {}: {}",
-                    file_to_load.display(),
-                    e
-                ))
-            })?;
-
-        // Need to check for EOF again before deserializing value, in case file ends after a valid key.
-        let buffer_val_check = reader.fill_buf().map_err(OxidbError::Io)?;
-        if buffer_val_check.is_empty() {
-            return Err(OxidbError::Storage(format!(
-                // Changed
-                "Unexpected EOF after reading key {:?} from {}",
-                String::from_utf8_lossy(&key),
-                file_to_load.display()
-            )));
-        }
-
-        let value_bytes = <Vec<u8> as DataDeserializer<Vec<u8>>>::deserialize(&mut reader)
-            .map_err(|e| {
-                OxidbError::Storage(format!(
-                    // Changed
-                    "Failed to deserialize value for key {:?} from {}: {}",
-                    String::from_utf8_lossy(&key),
-                    file_to_load.display(),
-                    e
-                ))
-            })?;
-
-        let versioned_value = VersionedValue {
-            value: value_bytes,
-            created_tx_id: 0, // Base version from .db file
-            expired_tx_id: None,
-        };
-        cache.insert(key, vec![versioned_value]);
+fn read_snapshot_pairs(
+    mut reader: impl BufRead,
+    max_field: usize,
+    mut visit: impl FnMut(Vec<u8>, Vec<u8>) -> Result<(), OxidbError>,
+) -> Result<(), OxidbError> {
+    while !reader.fill_buf()?.is_empty() {
+        let key = deserialize_bounded_bytes(&mut reader, max_field)
+            .map_err(|e| OxidbError::Storage(format!("Failed to deserialize key: {e}")))?;
+        let value = deserialize_bounded_bytes(&mut reader, max_field).map_err(|e| {
+            OxidbError::Storage(format!("Failed to deserialize value for key: {e}"))
+        })?;
+        visit(key, value)?;
     }
     Ok(())
 }
 
+fn reject_snapshot_sidecars(path: &Path) -> Result<(), OxidbError> {
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    for sidecar in [
+        derive_wal_path(path),
+        path.with_extension("tmp"),
+        parent.join("oxidb.wal"),
+        parent.join("oxidb_indexes"),
+    ] {
+        match std::fs::symlink_metadata(sidecar) {
+            Ok(_) => return Err(OxidbError::Storage("Reviewed legacy snapshot must be a detached copy without WAL, temporary data, or legacy indexes".into())),
+            Err(error) if error.kind() == ErrorKind::NotFound => {}
+            Err(error) => return Err(error.into()),
+        }
+    }
+    Ok(())
+}
+
+/// Decode a detached reviewed legacy main snapshot without instantiating a
+/// store (which may promote temporary files or checkpoint on Drop). The
+/// format lacks historical transaction authority; caller supplies the
+/// reviewed committed-row snapshot, not a live database or WAL.
+pub(super) fn read_reviewed_snapshot(path: &Path) -> Result<Vec<(Vec<u8>, Vec<u8>)>, OxidbError> {
+    const MAX_SNAPSHOT: u64 = 64 * 1024 * 1024;
+    if !std::fs::symlink_metadata(path)?.file_type().is_file() {
+        return Err(OxidbError::Storage("Reviewed legacy snapshot must be a regular file".into()));
+    }
+    reject_snapshot_sidecars(path)?;
+    let file = File::open(path)?;
+    let before = file.metadata()?;
+    if before.len() > MAX_SNAPSHOT {
+        return Err(OxidbError::Storage(
+            "Reviewed snapshot exceeds the 64 MiB initial migration limit".into(),
+        ));
+    }
+    let max_field = usize::try_from(before.len())
+        .map_err(|_| OxidbError::Storage("Snapshot size exceeds address space".into()))?;
+    let mut rows = BTreeMap::new();
+    read_snapshot_pairs(BufReader::new((&file).take(before.len())), max_field, |key, value| {
+        if rows.insert(key, value).is_some() {
+            return Err(OxidbError::Storage("Duplicate key in reviewed legacy snapshot".into()));
+        }
+        Ok(())
+    })?;
+    let after = file.metadata()?;
+    if before.len() != after.len() || before.modified()? != after.modified()? {
+        return Err(OxidbError::Storage(
+            "Reviewed legacy snapshot changed while being read".into(),
+        ));
+    }
+    reject_snapshot_sidecars(path)?;
+    Ok(rows.into_iter().collect())
+}
 /// Saves the current in-memory cache to disk and clears the WAL.
 pub(super) fn save_data_to_disk(
     file_path: &Path,

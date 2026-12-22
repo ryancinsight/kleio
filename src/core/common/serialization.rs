@@ -48,29 +48,37 @@ impl DataSerializer<Self> for Vec<u8> {
     }
 }
 
-impl DataDeserializer<Self> for Vec<u8> {
-    fn deserialize<R: Read>(reader: &mut R) -> Result<Self, OxidbError> {
-        let mut len_bytes = [0u8; 8];
-        reader.read_exact(&mut len_bytes)?; // Relies on From<std::io::Error> for OxidbError
-        let len_u64 = u64::from_be_bytes(len_bytes);
-        let len = usize::try_from(len_u64).map_err(|_| {
-            OxidbError::Deserialization(format!(
-                "Vec<u8> length {len_u64} exceeds usize capabilities"
-            ))
-        })?;
-        // Basic protection against extremely large allocations
-        const MAX_VECTOR_SIZE: usize = 1_000_000_000; // 1GB limit
-        if len > MAX_VECTOR_SIZE {
-            return Err(OxidbError::Deserialization(format!(
-                "Vec<u8> length {len} exceeds maximum allowed size of {MAX_VECTOR_SIZE} bytes"
-            )));
-        }
-        let mut buffer = vec![0u8; len];
-        reader.read_exact(&mut buffer)?;
-        Ok(buffer)
+/// Read the existing big-endian length-prefixed byte encoding with a caller
+/// allocation cap. Legacy callers retain the existing one-gigabyte limit.
+pub(crate) fn deserialize_bounded_bytes<R: Read>(
+    reader: &mut R,
+    max_len: usize,
+) -> Result<Vec<u8>, OxidbError> {
+    let mut len_bytes = [0u8; 8];
+    reader.read_exact(&mut len_bytes)?;
+    let len_u64 = u64::from_be_bytes(len_bytes);
+    let len = usize::try_from(len_u64).map_err(|_| {
+        OxidbError::Deserialization(format!("Vec<u8> length {len_u64} exceeds usize capabilities"))
+    })?;
+    if len > max_len {
+        return Err(OxidbError::Deserialization(format!(
+            "Vec<u8> length {len} exceeds maximum allowed size of {max_len} bytes"
+        )));
     }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(len)
+        .map_err(|e| OxidbError::Storage(format!("Cannot reserve bounded byte buffer: {e}")))?;
+    bytes.resize(len, 0);
+    reader.read_exact(&mut bytes)?;
+    Ok(bytes)
 }
 
+impl DataDeserializer<Self> for Vec<u8> {
+    fn deserialize<R: Read>(reader: &mut R) -> Result<Self, OxidbError> {
+        deserialize_bounded_bytes(reader, 1_000_000_000)
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;

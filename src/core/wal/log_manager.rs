@@ -21,6 +21,10 @@ impl LogManager {
         Self { lsn_counter: Arc::new(AtomicU64::new(0)) }
     }
 
+    pub(crate) fn with_next_lsn(next: Lsn) -> Self {
+        Self { lsn_counter: Arc::new(AtomicU64::new(next)) }
+    }
+
     /// Allocates and returns a new LSN.
     #[must_use]
     pub fn next_lsn(&self) -> Lsn {
