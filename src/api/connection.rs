@@ -1,4 +1,5 @@
 mod migration;
+mod profile_admission;
 pub use migration::LegacyMigrationReceipt;
 
 use crate::api::types::DataSet;
@@ -178,6 +179,7 @@ impl Connection {
 
     /// Creates a connection with a specific config (internal helper)
     fn new_with_config(config: &Config) -> Result<Self, OxidbError> {
+        profile_admission::reject_legacy_profile_directory(&config.data_dir)?;
         let store_path = config.database_path();
         let store = SimpleFileKvStore::open_legacy_sql(&store_path)?;
 

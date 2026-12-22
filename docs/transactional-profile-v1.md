@@ -9,6 +9,11 @@ files remain outside this profile; the explicit reviewed-snapshot migration belo
 - A version marker and an exclusive OS file lease identify one writer. Unknown
   directories, foreign files, symbolic links and unsupported versions are
   rejected before admission. Recovery does not write over a legacy snapshot.
+  The legacy connection API rejects established profile directories and their
+  descendants, including existing path aliases, before opening a store. This
+  checks the profile manifest namespace, not the database filename. It does not
+  protect against concurrent path replacement, hard links, or simultaneous first
+  initialization, and the lower-level caller-owned storage API remains separate.
 - The physical WAL alone supplies durable decisions. All writes in implicit or
   explicit SQL transactions use nonzero transaction IDs. The in-memory
   transaction manager publishes a decision only after the WAL append/sync
