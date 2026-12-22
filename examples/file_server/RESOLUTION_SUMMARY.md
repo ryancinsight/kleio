@@ -1,5 +1,7 @@
 # File Server Example - Resolution Summary
 
+> Historical development notes only. These descriptions do not certify the current demo API, authentication, uploads, downloads, sharing, or persistence. See [the current README](README.md) for the actual mounted routes and security limitations.
+
 ## ✅ All Build and Test Errors Resolved
 
 ### Initial State

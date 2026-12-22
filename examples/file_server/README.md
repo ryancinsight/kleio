@@ -1,123 +1,35 @@
-# OxiDB File Server Example
+# Kleio file-server prototype
 
-This example demonstrates a complete file serving website with user authentication and user-based storage using OxiDB as the backend database.
+This is a local UI/API demonstration, not a secure file-storage service. The mounted API contains mock user and file responses, does not verify login passwords or session tokens, and accepts any correctly prefixed bearer header for its simulated protected routes. Do not store real or confidential files, credentials, or user data in the example. Do not deploy it.
 
-## Features
+## Active routes
 
-- **User Authentication**: Registration and login with JWT tokens
-- **File Upload/Download**: Users can upload and download files
-- **User-based Storage**: Each user has their own storage space
-- **File Sharing**: Users can share files with other users
-- **Access Control**: Files are private by default, with sharing permissions
-- **Web Interface**: Clean, responsive web UI
+| Method and path | Current behavior |
+| --- | --- |
+| `GET /api/health` | Returns `OK` |
+| `POST /api/auth/register` | Returns mock account metadata with a hashed password (not persisted by the route) |
+| `POST /api/auth/login` | Returns a mock token, not authenticated against a stored account |
+| `GET /api/files` | Returns synthetic file metadata after a bearer-header format check |
+| `GET /api/files/:id` | Returns synthetic metadata for the supplied identifier |
+| `GET /api/users/me` | Returns a fixed demo user's metadata |
+| `GET /` and public static assets | Serves the UI from the `static` directory |
 
-## Architecture
+Raw upload serving at `/files/...` is deliberately unavailable. The old mount exposed uploaded files without authorization or owner checks. A future download endpoint must derive identity from a verified credential, check ownership or sharing permission against a qualified database schema, and stream the authorized file without exposing its storage path. Until that exists, file bytes must not be served via an alternative mount.
 
-### Backend (Rust + Axum)
-- `main.rs`: Application entry point and server setup
-- `db.rs`: Database initialization and connection management
-- `models.rs`: Data structures for users, files, and sessions
-- `auth.rs`: Authentication logic with JWT tokens
-- `handlers.rs`: HTTP request handlers for all endpoints
+The upload, download, deletion, sharing and logout routes are not mounted. The buttons for those proposed actions are illustrative and will not complete the operations. The unused handler/auth variants, historical notes and storage schema describe earlier implementation efforts, not working or security-qualified features. Keep their code for separate migration and review rather than enabling potentially unsafe routes to remove compiler warnings.
 
-### Frontend (HTML/CSS/JS)
-- `static/index.html`: Main HTML page
-- `static/style.css`: Styling for the UI
-- `static/app.js`: JavaScript for interactivity and API calls
+## Scope and qualification
 
-### Database Schema (OxiDB)
-- **users**: User accounts with hashed passwords
-- **files**: File metadata and storage paths
-- **file_shares**: File sharing permissions
-- **sessions**: Active user sessions
+- `src/main.rs` assembles the active routes and binds only the local interface.
+- `src/api.rs` contains the currently mounted mock API.
+- `src/db.rs` contains the older database initialization; its text primary-key schema still needs a reviewed migration before durable reopening is claimed.
+- `src/auth.rs`, `src/handlers.rs`, `src/handlers_v2.rs`, `src/minimal.rs`, `src/models.rs`, `src/test.rs` and `src/working.rs` contain prior alternative implementations, not mounted authenticated endpoints.
+- `static/` is strictly public example content. Do not place private uploads or a symlink to them inside it.
 
-## API Endpoints
+The route regression uses an isolated temporary directory with synthetic bytes and in-process HTTP requests. It verifies public UI/health remain reachable while the raw private upload route is unavailable, without opening a socket or reading an existing upload folder.
 
-### Authentication
-- `POST /api/auth/register` - Create new user account
-- `POST /api/auth/login` - Login and receive JWT token
-- `POST /api/auth/logout` - Logout and invalidate session
-
-### Files
-- `GET /api/files` - List user's files (with optional shared files)
-- `POST /api/files` - Upload a new file
-- `GET /api/files/:id` - Get file metadata
-- `DELETE /api/files/:id` - Delete a file (owner only)
-- `GET /api/files/:id/download` - Download file content
-- `POST /api/files/:id/share` - Share file with another user
-- `POST /api/files/:id/unshare` - Remove file share
-
-### Users
-- `GET /api/users/me` - Get current user info
-
-## Running the Example
-
-1. Build the project:
 ```bash
-cd examples/file_server
-cargo build
+cargo test --locked -p file_server route_tests
 ```
 
-2. Run the server:
-```bash
-cargo run
-```
-
-3. Open your browser to http://localhost:3000
-
-## Usage
-
-1. **Register**: Create a new account with username, email, and password
-2. **Login**: Sign in with your credentials
-3. **Upload Files**: Use the upload form to add files
-4. **Manage Files**: View, download, share, or delete your files
-5. **Share Files**: Share files with other users by username
-
-## Security Features
-
-- Passwords are hashed with bcrypt
-- JWT tokens for stateless authentication
-- File access is restricted to owners and shared users
-- SQL injection prevention through parameterized queries
-- CORS protection via tower-http
-
-## Technical Notes
-
-### Known Limitations
-
-1. **Handler Signatures**: Due to Axum's extractor ordering requirements, some handler functions may need parameter reordering. Custom extractors (like `AuthUser`) should typically come last.
-
-2. **Send Trait**: The OxiDB Connection type may not be Send, which can cause issues with async handlers. This can be worked around by:
-   - Using spawn_blocking for database operations
-   - Simplifying extractors to avoid database calls
-   - Using a connection pool wrapper
-
-3. **Value Type**: OxiDB's Value enum doesn't have convenience methods like `as_text()`. Pattern matching is required:
-```rust
-match value {
-    Value::Text(s) => Some(s.as_str()),
-    _ => None,
-}
-```
-
-### Potential Improvements
-
-1. Add file preview functionality
-2. Implement file versioning
-3. Add user quotas and storage limits
-4. Support folder organization
-5. Add file search capabilities
-6. Implement real-time notifications for shared files
-7. Add support for public file links
-8. Implement file encryption for sensitive data
-
-## Dependencies
-
-- **oxidb**: The database engine
-- **axum**: Web framework
-- **tokio**: Async runtime
-- **bcrypt**: Password hashing
-- **jsonwebtoken**: JWT authentication
-- **uuid**: Unique identifiers
-- **chrono**: Date/time handling
-- **serde**: Serialization
+Further qualification requires a single real authentication/authorization implementation, verified session lifecycle, bound SQL parameters, a qualified persistent schema, safe path handling, and independent owner/shared/denied access regressions.
