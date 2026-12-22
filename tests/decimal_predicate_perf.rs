@@ -234,3 +234,52 @@ fn named_decimal_catalog_vs_v2_scan() {
         assert_eq!(lookup(&v3), updated);
     }
 }
+
+#[test]
+#[ignore = "manual release measurement of SQL versus direct named index DDL"]
+fn sql_and_api_named_index_ddl_cost() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db =
+        Connection::open_indexed_decimal_transactional(dir.path().join("profile")).unwrap();
+    db.execute("CREATE TABLE samples (id INTEGER PRIMARY KEY,amount DECIMAL(20,4))").unwrap();
+    db.begin_transaction().unwrap();
+    for id in 0_i64..256 {
+        db.execute_with_params(
+            "INSERT INTO samples VALUES (?,?)",
+            &[Value::Integer(id), Value::Decimal(Decimal::parse_literal("1.0000").unwrap())],
+        )
+        .unwrap();
+    }
+    db.commit().unwrap();
+    for pair in 0..5 {
+        for sql in [pair % 2 == 0, pair % 2 != 0] {
+            let (result, ns, allocs, bytes) = measure(|| {
+                if sql {
+                    db.execute("CREATE INDEX AmountIndex ON samples (amount)").map(|_| ())
+                } else {
+                    db.create_named_decimal_index("AmountIndex", "samples", "amount", false)
+                }
+            });
+            result.unwrap();
+            assert_eq!(
+                db.with_named_decimal_index("AmountIndex", |index| Ok(index.indexed_rows()))
+                    .unwrap(),
+                256
+            );
+            eprintln!("ddl_create sql={sql} rows=256 ns={ns} allocation_calls={allocs} requested_bytes={bytes}");
+            let (result, ns, allocs, bytes) = measure(|| {
+                if sql {
+                    db.execute("DROP INDEX AmountIndex").map(|_| ())
+                } else {
+                    db.drop_named_decimal_index("AmountIndex")
+                }
+            });
+            result.unwrap();
+            assert!(db.with_named_decimal_index("AmountIndex", |_| Ok(())).is_err());
+            eprintln!("ddl_drop sql={sql} rows=256 ns={ns} allocation_calls={allocs} requested_bytes={bytes}");
+        }
+    }
+    drop(db);
+    let db = Connection::open_indexed_decimal_transactional(dir.path().join("profile")).unwrap();
+    assert!(db.with_named_decimal_index("AmountIndex", |_| Ok(())).is_err());
+}

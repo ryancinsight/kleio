@@ -213,9 +213,10 @@ snapshot is exposed, while multiple NULLs do not conflict.
 This validates one snapshot only; it does not establish a SQL constraint
 on future writes. Ordinary NULL predicates return no lookup keys. Lookups
 return ordered integer PKs using the checked fixed-scale key range; canonical locator
-admission rejects malformed or duplicate locators. SQL secondary index
-DDL, indexed mutations, durable index sidecars, and optimizer use remain
-unsupported until authoritative lifecycle integration is qualified.
+admission rejects malformed or duplicate locators. This v2 callback
+does not install a SQL index; the separate v3 catalog below adds
+authoritative ownership and bounded DDL, but does not route row operations
+through a secondary index.
 
 ### Reviewed vendor logical projection import v1
 
@@ -287,8 +288,17 @@ as an empty database. Existing incomplete v3 directories require explicit
 reviewed recovery rather than silently recreating administrative or WAL paths.
 
 `create_named_decimal_index(name, table, column, unique)` and
-`drop_named_decimal_index(name)` are idle-only explicit API operations.
-Both write one ordinary physical transaction, with duplicate/owner
+`drop_named_decimal_index(name)` and SQL
+`CREATE [UNIQUE] INDEX name ON table(column)` /
+`DROP INDEX name` share one executor lifecycle. They are idle-only
+operations and reject an active explicit transaction without changing the
+WAL or aborting that transaction. The SQL grammar preserves INDEX and
+UNIQUE as contextual identifiers outside its index DDL clause. Exactly
+one bare owner column and one index name are supported; compound keys,
+expressions, WHERE, INCLUDE, USING, order modifiers, conditional DDL,
+concurrent DDL, trailing statements and parameterized identifiers reject
+before mutation. Bound execution with zero arguments is supported.
+Both creation and removal write one ordinary physical transaction, with duplicate/owner
 admission preflight before creation and derived validation before the
 COMMIT marker. V3 does not persist index keys or posting sidecars.
 For an installed index each commit builds a tentative exact sorted
@@ -313,8 +323,8 @@ implementation are shared with v2's callback snapshot. Limits are
 64 MiB borrowed logical row bytes, plus the bounded descriptor. These
 bound the derived build, not the whole WAL replay, primary-index rebuild,
 SQL materialization or total peak memory. No automatic SQL optimizer
-integration, CREATE INDEX, DROP INDEX, inline UNIQUE, general index
-catalog, concurrent writer or arbitrary vendor parity is claimed.
+integration, inline UNIQUE, general index catalog, arbitrary SQL DDL,
+concurrent writer or arbitrary vendor parity is claimed.
 
 Leased opens and staged import destination roots reject established
 enclosing profiles of all versions before creating any child directory.
