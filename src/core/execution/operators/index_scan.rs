@@ -25,7 +25,7 @@ pub struct IndexScanOperator<S: KeyValueStore<Key, Vec<u8>>> {
     committed_ids: Arc<HashSet<u64>>,
     /// Flag to ensure the operator is executed only once.
     executed: bool,
-    sql_schema: Option<Arc<Schema>>,
+    sql_schema: Option<(Arc<Schema>, String, crate::core::optimizer::SimplePredicate, bool)>,
 }
 
 impl<S: KeyValueStore<Key, Vec<u8>>> IndexScanOperator<S> {
@@ -49,8 +49,14 @@ impl<S: KeyValueStore<Key, Vec<u8>>> IndexScanOperator<S> {
         }
     }
 
-    pub(crate) fn with_sql_schema(mut self, schema: Arc<Schema>) -> Self {
-        self.sql_schema = Some(schema);
+    pub(crate) fn with_sql_schema(
+        mut self,
+        schema: Arc<Schema>,
+        table: String,
+        predicate: crate::core::optimizer::SimplePredicate,
+        emit_sql_row: bool,
+    ) -> Self {
+        self.sql_schema = Some((schema, table, predicate, emit_sql_row));
         self
     }
 }
@@ -102,7 +108,27 @@ impl<S: KeyValueStore<Key, Vec<u8>> + 'static> ExecutionOperator for IndexScanOp
             };
             match store_guard.get(&pk, snapshot_id, &committed_ids_clone) {
                 Ok(Some(value_bytes)) if sql_schema.is_some() => {
-                    sql_schema.as_ref().map(|schema| sql_row::hydrate(&pk, &value_bytes, schema))
+                    sql_schema.as_ref().map(|(schema, table, predicate, emit_sql_row)| {
+                        let DataType::Map(row) = deserialize_data_type(&value_bytes)? else {
+                            return Err(OxidbError::Storage("Indexed SQL row is not a map".into()));
+                        };
+                        let primary =
+                            schema.columns.iter().find(|col| col.is_primary_key).ok_or_else(
+                                || OxidbError::Storage("Indexed SQL row has no primary key".into()),
+                            )?;
+                        crate::core::query::executor::utils::checked_indexed_update_key(
+                            table,
+                            primary,
+                            predicate,
+                            pk.clone(),
+                            &row,
+                        )?;
+                        if *emit_sql_row {
+                            sql_row::hydrate(&pk, &value_bytes, schema)
+                        } else {
+                            Ok(vec![DataType::RawBytes(pk), DataType::Map(row)])
+                        }
+                    })
                 }
                 Ok(Some(value_bytes)) => match deserialize_data_type(&value_bytes) {
                     Ok(row_data_type) => {
@@ -115,6 +141,9 @@ impl<S: KeyValueStore<Key, Vec<u8>> + 'static> ExecutionOperator for IndexScanOp
                         e
                     )))),
                 },
+                Ok(None) if sql_schema.is_some() => Some(Err(OxidbError::Storage(
+                    "Indexed SQL locator does not resolve to a visible row".into(),
+                ))),
                 Ok(None) => None, // Row pointed to by index key not found or not visible
                 Err(e) => Some(Err(e)),
             }

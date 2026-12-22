@@ -87,17 +87,15 @@ impl<S: KeyValueStore<Key, Vec<u8>> + 'static> ExecutionOperator for TableScanOp
                 if let Some((index, col)) =
                     schema.columns.iter().enumerate().find(|(_, col)| col.is_primary_key)
                 {
-                    if row.get(index).is_none_or(|value| {
-                        crate::core::query::executor::utils::legacy_sql_primary_key(
-                            &table_name,
-                            &col.name,
-                            value,
-                        ) != key_bytes
-                    }) {
-                        return Err(OxidbError::Storage(
-                            "Row locator disagrees with its SQL primary key".into(),
-                        ));
-                    }
+                    let value = row.get(index).ok_or_else(|| {
+                        OxidbError::Storage("SQL row lacks its primary key".into())
+                    })?;
+                    crate::core::query::executor::utils::validate_primary_locator(
+                        &table_name,
+                        col,
+                        value,
+                        &key_bytes,
+                    )?;
                 }
                 Ok(row)
             }))

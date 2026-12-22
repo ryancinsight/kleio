@@ -75,8 +75,8 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
                 let simple_predicate = scan_condition.ok_or_else(|| {
                     OxidbError::SqlParsing("IndexScan requires a scan condition".to_string())
                 })?;
-                let scan_value_dt = simple_predicate.value;
-                let serialized_scan_value = serialize_data_type(&scan_value_dt)?;
+                let scan_value_dt = &simple_predicate.value;
+                let serialized_scan_value = serialize_data_type(scan_value_dt)?;
                 let operator = IndexScanOperator::new(
                     self.store.clone(),
                     self.index_manager.clone(),
@@ -85,14 +85,13 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
                     snapshot_id,
                     committed_ids,
                 );
-                let operator = if let ScanShape::SqlRow = scan_shape {
-                    operator.with_sql_schema(
-                        self.get_table_schema(&table_name)?
-                            .ok_or(OxidbError::TableNotFound(table_name))?,
-                    )
-                } else {
-                    operator
-                };
+                let operator = operator.with_sql_schema(
+                    self.get_table_schema(&table_name)?
+                        .ok_or_else(|| OxidbError::TableNotFound(table_name.clone()))?,
+                    table_name,
+                    simple_predicate,
+                    matches!(scan_shape, ScanShape::SqlRow),
+                );
                 Ok(Box::new(operator))
             }
             QueryPlanNode::Filter { input, predicate } => {
@@ -171,11 +170,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
             }
             QueryPlanNode::DeleteNode { input, table_name } => {
                 let input_operator =
-                    self.build_tree(*input, snapshot_id, committed_ids.clone(), scan_shape)?;
-
-                // Placeholder for primary_key_column_index.
-                // A robust solution would fetch this from schema.
-                let primary_key_column_index = 0;
+                    self.build_tree(*input, snapshot_id, committed_ids.clone(), ScanShape::SqlRow)?;
 
                 let schema_arc: Arc<Schema> =
                     self.get_table_schema(&table_name)?.ok_or_else(|| {
@@ -184,6 +179,10 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
                         ))
                     })?;
 
+                let primary_key_column_index =
+                    schema_arc.columns.iter().position(|col| col.is_primary_key).ok_or_else(
+                        || OxidbError::Storage("DELETE requires a primary key".into()),
+                    )?;
                 // Call DeleteOperator::new with 8 individual arguments, matching the signature
                 // reportedly now in src/core/execution/operators/delete.rs
                 let delete_operator = crate::core::execution::operators::DeleteOperator::new(

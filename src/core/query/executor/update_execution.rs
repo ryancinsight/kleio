@@ -13,16 +13,6 @@ use std::collections::{HashMap, HashSet}; // Removed AstLiteralValue
 use std::sync::Arc; // Import the helper
 
 impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S> {
-    /// Efficiently format key string using iterator combinators
-    /// Reduces allocations and improves performance for key generation
-    fn format_key_string(table_name: &str, pk_column_name: &str, pk_value: &DataType) -> String {
-        format!("{table_name}_pk_{pk_column_name}_{pk_value:?}")
-            .chars()
-            .filter(|&c| c != '(' && c != ')' && c != '"')
-            .collect::<String>()
-            .replace("Integer", "")
-            .replace("String", "")
-    }
     /// Handles an UPDATE command.
     /// This involves:
     /// 1. Planning and executing a SELECT-like sub-query to find rows matching the condition.
@@ -120,12 +110,12 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
             .ok_or_else(|| OxidbError::TableNotFound(source_table_name.clone()))?;
 
         // Find the primary key column index and name using iterator
-        let (pk_index, pk_column_name) = schema
+        let pk_index = schema
             .columns
             .iter()
             .enumerate()
             .find(|(_, col)| col.is_primary_key)
-            .map(|(idx, col)| (idx, col.name.clone()))
+            .map(|(idx, _)| idx)
             .ok_or_else(|| OxidbError::Internal("Table has no primary key column".to_string()))?;
 
         // Use efficient error handling with try_fold to avoid collecting partial results on error
@@ -170,20 +160,12 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
                     )));
                 }
 
-                // Construct the key from table name and primary key value using same format as INSERT
-                let pk_value = &tuple[pk_index];
-                let key_string = if pk_column_name == "_kv_key" {
-                    // Special convention: if PK column is named _kv_key and is String, use its value directly
-                    match pk_value {
-                        DataType::String(s) => s.clone(),
-                        _ => Self::format_key_string(&source_table_name, &pk_column_name, pk_value),
-                    }
-                } else {
-                    // Standard PK-based key generation using efficient helper method
-                    Self::format_key_string(&source_table_name, &pk_column_name, pk_value)
-                };
-
-                acc.push(key_string.into_bytes());
+                let primary = &schema.columns[pk_index];
+                let value = &tuple[pk_index];
+                let key =
+                    super::utils::legacy_sql_primary_key(&source_table_name, &primary.name, value);
+                super::utils::validate_primary_locator(&source_table_name, primary, value, &key)?;
+                acc.push(key);
                 Ok(acc)
             },
         )?;
@@ -284,7 +266,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
             let current_value_bytes_opt = self
                 .store
                 .read()
-                .expect("Failed to acquire read lock on store for update")
+                .map_err(|e| OxidbError::LockTimeout(format!("store read: {e}")))?
                 .get(&key, current_op_tx_id.0, &committed_ids_for_get_u64_set)?;
 
             if let Some(current_value_bytes) = current_value_bytes_opt {
@@ -292,6 +274,16 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
 
                 if let DataType::Map(JsonSafeMap(ref mut map_data)) = current_data_type {
                     // Use JsonSafeMap
+                    let primary = &schema.columns[pk_index];
+                    let value = map_data.get(primary.name.as_bytes()).ok_or_else(|| {
+                        OxidbError::Storage("UPDATE row lacks its primary key".into())
+                    })?;
+                    super::utils::validate_primary_locator(
+                        &source_table_name,
+                        primary,
+                        value,
+                        &key,
+                    )?;
                     // Apply assignments to a temporary map to check constraints first
                     let mut temp_updated_map_data = map_data.clone();
                     for assignment_cmd in &assignments_cmd {

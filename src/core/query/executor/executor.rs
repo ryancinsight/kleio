@@ -424,6 +424,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
             // Text keys may collide under the historical codec; never overwrite
             // an occupied locator, even if its stored type/value differs.
             let key = super::utils::legacy_sql_primary_key(table_name, column_name, value);
+            super::utils::validate_primary_locator(table_name, primary, value, &key)?;
             if exclude_key != Some(&key) && self.get(&key)?.is_some() {
                 return Err(violation());
             }
@@ -492,6 +493,61 @@ mod tests {
         (executor, temp_dir)
     }
 
+    #[test]
+    fn foreign_or_missing_index_locator_cannot_update_or_delete_another_row() {
+        use crate::core::common::serialization::serialize_data_type;
+        use crate::core::types::DataType;
+        let (mut exec, _dir) = create_test_executor();
+        for sql in [
+            "CREATE TABLE a (id INTEGER PRIMARY KEY,name TEXT)",
+            "CREATE TABLE ab (id INTEGER PRIMARY KEY,name TEXT)",
+            "INSERT INTO a VALUES (1,'source')",
+            "INSERT INTO ab VALUES (1,'other')",
+        ] {
+            exec.execute_command(crate::core::query::parser::parse_query(sql).unwrap()).unwrap();
+        }
+        let index_key = serialize_data_type(&DataType::Integer(1)).unwrap();
+        let foreign =
+            super::super::utils::legacy_sql_primary_key("ab", "id", &DataType::Integer(1));
+        exec.index_manager
+            .read()
+            .unwrap()
+            .insert_into_index("idx_a_id", &index_key, &foreign)
+            .unwrap();
+        for sql in ["UPDATE a SET name='wrong' WHERE id=1", "DELETE FROM a WHERE id=1"] {
+            assert!(exec
+                .execute_command(crate::core::query::parser::parse_query(sql).unwrap())
+                .is_err());
+        }
+        assert!(exec.get(&foreign).unwrap().is_some());
+        let bytes = exec
+            .get(&super::super::utils::legacy_sql_primary_key("a", "id", &DataType::Integer(1)))
+            .unwrap()
+            .unwrap();
+        let DataType::Map(row) =
+            crate::core::common::serialization::deserialize_data_type(&bytes).unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(row.0.get(b"name".as_slice()), Some(&DataType::String("source".into())));
+        exec.index_manager
+            .read()
+            .unwrap()
+            .delete_from_index("idx_a_id", &index_key, Some(&foreign))
+            .unwrap();
+        let missing = super::super::utils::legacy_sql_primary_key("a", "id", &DataType::Integer(2));
+        let missing_value = serialize_data_type(&DataType::Integer(2)).unwrap();
+        exec.index_manager
+            .read()
+            .unwrap()
+            .insert_into_index("idx_a_id", &missing_value, &missing)
+            .unwrap();
+        assert!(exec
+            .execute_command(
+                crate::core::query::parser::parse_query("DELETE FROM a WHERE id=2").unwrap()
+            )
+            .is_err());
+    }
     #[test]
     fn test_executor_creation() {
         let (_executor, _temp_dir) = create_test_executor();
