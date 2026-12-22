@@ -19,13 +19,7 @@ async fn main() -> Result<()> {
     // Initialize logging
     tracing_subscriber::fmt::init();
 
-    // Initialize database
-    let db_path = "file_server.db";
-    db::init_database(db_path).await?;
-
-    // Create upload directory if it doesn't exist
-    tokio::fs::create_dir_all("uploads").await?;
-
+    // The mock API has no persistence; do not create an unused database or upload directory.
     let app = build_router(std::path::Path::new("static"));
 
     // Run the server
@@ -53,6 +47,67 @@ mod route_tests {
         http::{Request, StatusCode},
     };
     use tower::ServiceExt;
+
+    #[tokio::test]
+    async fn mock_account_and_metadata_routes_need_no_database_or_uploads() {
+        let root = tempfile::tempdir().unwrap();
+        let static_dir = root.path().join("static");
+        std::fs::create_dir(&static_dir).unwrap();
+        let app = build_router(&static_dir);
+
+        let register = app.clone().oneshot(Request::builder()
+            .method("POST").uri("/api/auth/register")
+            .header("Content-Type", "application/json")
+            .body(Body::from(r#"{"username":"fixture","email":"fixture@example.invalid","password":"synthetic-not-a-real-password"}"#)).unwrap()).await.unwrap();
+        assert_eq!(register.status(), StatusCode::OK);
+        let user: serde_json::Value =
+            serde_json::from_slice(&to_bytes(register.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(user["username"], "fixture");
+        assert!(user.get("password_hash").is_none());
+
+        let login = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method("POST")
+                    .uri("/api/auth/login")
+                    .header("Content-Type", "application/json")
+                    .body(Body::from(
+                        r#"{"username":"fixture","password":"synthetic-not-a-real-password"}"#,
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(login.status(), StatusCode::OK);
+        let login_body: serde_json::Value =
+            serde_json::from_slice(&to_bytes(login.into_body(), 4096).await.unwrap()).unwrap();
+        assert_eq!(login_body["user"]["username"], "fixture");
+        let bearer = format!("Bearer {}", login_body["token"].as_str().unwrap());
+        for (path, field, expected) in [
+            ("/api/users/me", "username", "demo_user"),
+            ("/api/files/fixture-id", "id", "fixture-id"),
+        ] {
+            let response = app
+                .clone()
+                .oneshot(
+                    Request::builder()
+                        .uri(path)
+                        .header("Authorization", &bearer)
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let payload: serde_json::Value =
+                serde_json::from_slice(&to_bytes(response.into_body(), 4096).await.unwrap())
+                    .unwrap();
+            assert_eq!(payload[field], expected);
+        }
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(&static_dir).unwrap().count(), 0);
+    }
 
     #[tokio::test]
     async fn public_assets_available_and_private_uploads_not_served() {
