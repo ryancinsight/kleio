@@ -139,19 +139,18 @@ impl DiskManager {
         }
     }
 
+    #[cfg(test)]
+    pub(crate) fn swap_file_for_test(&mut self, file: File) -> File {
+        std::mem::replace(&mut self.db_file, file)
+    }
+
     pub fn allocate_page(&mut self) -> Result<PageId, OxidbError> {
         let new_page_id = self.next_page_id;
-        self.next_page_id = PageId(self.next_page_id.0.saturating_add(1));
-
-        // Create a zeroed buffer for the new page
-        let zeroed_page_data = vec![0u8; PAGE_SIZE];
-
-        // Write the zeroed page to disk to extend the file and initialize the page
-        // This also implicitly updates the file length if it was shorter.
-        self.write_page(new_page_id, &zeroed_page_data)?;
-        // Note: If write_page itself updates some internal state of DiskManager
-        // that might conflict with next_page_id increment, that needs care.
-        // Here, write_page doesn't interact with next_page_id, so it's fine.
+        // Do not consume an identifier when its initialization fails.
+        // A partial OS write may still have reached the file; retry uses the
+        // same ID and writes the complete zeroed page again.
+        self.write_page(new_page_id, &[0u8; PAGE_SIZE])?;
+        self.next_page_id = PageId(new_page_id.0.saturating_add(1));
 
         Ok(new_page_id)
     }
@@ -363,5 +362,24 @@ mod tests {
         std::fs::remove_file(db_path)
             .expect("Failed to clean up test_read_page_invalid_buffer_length file");
         // Clean up
+    }
+    #[test]
+    fn failed_page_initialization_reuses_unconsumed_id() {
+        let file = tempfile::NamedTempFile::new().unwrap();
+        let mut disk = DiskManager::open(file.path().to_path_buf()).unwrap();
+        assert_eq!(disk.allocate_page().unwrap(), PageId(0));
+        disk.write_page(PageId(0), &[42; PAGE_SIZE]).unwrap();
+        let before = std::fs::read(file.path()).unwrap();
+        let original = disk.swap_file_for_test(std::fs::File::open(file.path()).unwrap());
+        assert!(matches!(disk.allocate_page(), Err(OxidbError::Io(_))));
+        drop(disk.swap_file_for_test(original));
+        assert_eq!(std::fs::read(file.path()).unwrap(), before);
+        assert_eq!(disk.next_page_id, PageId(1));
+        assert_eq!(disk.allocate_page().unwrap(), PageId(1));
+        assert_eq!(disk.next_page_id, PageId(2));
+        let bytes = std::fs::read(file.path()).unwrap();
+        assert_eq!(bytes.len(), 2 * PAGE_SIZE);
+        assert_eq!(&bytes[..PAGE_SIZE], &[42; PAGE_SIZE]);
+        assert_eq!(&bytes[PAGE_SIZE..], &[0; PAGE_SIZE]);
     }
 }
