@@ -283,3 +283,89 @@ fn sql_and_api_named_index_ddl_cost() {
     let db = Connection::open_indexed_decimal_transactional(dir.path().join("profile")).unwrap();
     assert!(db.with_named_decimal_index("AmountIndex", |_| Ok(())).is_err());
 }
+
+#[test]
+#[ignore = "manual paired release measurement of indexed and scan SQL rows"]
+fn named_sql_indexed_select_vs_scan() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut scan = Connection::open_decimal_transactional(dir.path().join("scan")).unwrap();
+    let mut indexed =
+        Connection::open_indexed_decimal_transactional(dir.path().join("indexed")).unwrap();
+    let low = Decimal::parse_literal("9999999999999999.9998").unwrap();
+    let high = Decimal::parse_literal("9999999999999999.9999").unwrap();
+    for db in [&mut scan, &mut indexed] {
+        db.execute("CREATE TABLE samples (id INTEGER PRIMARY KEY,amount DECIMAL(20,4),memo TEXT)")
+            .unwrap();
+        db.begin_transaction().unwrap();
+        for id in 0_i64..1024 {
+            let amount = if id % 64 == 1 {
+                Value::Null
+            } else if id % 32 == 0 {
+                Value::Decimal(high)
+            } else {
+                Value::Decimal(low)
+            };
+            db.execute_with_params(
+                "INSERT INTO samples VALUES (?,?,?)",
+                &[Value::Integer(id), amount, Value::Text(format!("memo-{id}"))],
+            )
+            .unwrap();
+        }
+        db.commit().unwrap();
+    }
+    indexed.execute("CREATE INDEX AmountIndex ON samples (amount)").unwrap();
+    let check = |rows: &[kleio::Row], mode: &str| {
+        let expected: Vec<_> = match mode {
+            "selective" => (0_i64..1024).filter(|id| id % 32 == 0).collect(),
+            "null" => (0_i64..1024).filter(|id| id % 64 == 1).collect(),
+            "broad" => (0_i64..1024)
+                .filter(|id| id % 64 != 1 && id % 32 != 0)
+                .chain((0_i64..1024).filter(|id| id % 32 == 0))
+                .collect(),
+            _ => unreachable!(),
+        };
+        assert_eq!(rows.len(), expected.len());
+        for (row, id) in rows.iter().zip(expected) {
+            assert_eq!(row.values[0], Value::Integer(id));
+            let expected = if id % 64 == 1 {
+                None
+            } else if id % 32 == 0 {
+                Some(high)
+            } else {
+                Some(low)
+            };
+            match (&row.values[1], expected) {
+                (Value::Decimal(actual), Some(expected)) => assert_eq!(
+                    (actual.coefficient(), actual.scale()),
+                    (expected.coefficient(), expected.scale())
+                ),
+                (Value::Null, None) => {}
+                _ => panic!("unexpected measured cell"),
+            }
+            assert_eq!(row.values[2], Value::Text(format!("memo-{id}")));
+        }
+    };
+    for (mode, predicate) in [
+        ("selective", "amount > 9999999999999999.99985"),
+        ("null", "amount IS NULL"),
+        ("broad", "amount >= 9999999999999999.9998"),
+    ] {
+        let sql = format!(
+            "SELECT id,amount,memo FROM samples WHERE {predicate} ORDER BY amount ASC,id ASC"
+        );
+        let run = |db: &mut Connection| db.query_all(&sql).unwrap();
+        check(&run(&mut scan), mode);
+        check(&run(&mut indexed), mode);
+        for pair in 0..5 {
+            for use_index in [pair % 2 == 0, pair % 2 != 0] {
+                let (rows, ns, allocs, bytes) = if use_index {
+                    measure(|| run(&mut indexed))
+                } else {
+                    measure(|| run(&mut scan))
+                };
+                check(&rows, mode);
+                eprintln!("sql_read mode={mode} indexed={use_index} rows={} ns={ns} allocation_calls={allocs} requested_bytes={bytes}",rows.len());
+            }
+        }
+    }
+}

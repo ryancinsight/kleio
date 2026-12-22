@@ -215,8 +215,8 @@ on future writes. Ordinary NULL predicates return no lookup keys. Lookups
 return ordered integer PKs using the checked fixed-scale key range; canonical locator
 admission rejects malformed or duplicate locators. This v2 callback
 does not install a SQL index; the separate v3 catalog below adds
-authoritative ownership and bounded DDL, but does not route row operations
-through a secondary index.
+authoritative ownership, bounded DDL and committed read-only
+secondary-index access for eligible SELECT predicates.
 
 ### Reviewed vendor logical projection import v1
 
@@ -322,9 +322,25 @@ implementation are shared with v2's callback snapshot. Limits are
 1,024 owner rows including NULL, 100,000 visible row/schema entries and
 64 MiB borrowed logical row bytes, plus the bounded descriptor. These
 bound the derived build, not the whole WAL replay, primary-index rebuild,
-SQL materialization or total peak memory. No automatic SQL optimizer
-integration, inline UNIQUE, general index catalog, arbitrary SQL DDL,
-concurrent writer or arbitrary vendor parity is claimed.
+SQL materialization or total peak memory.
+
+The v3 read-access planner automatically selects the committed named
+index only for a healthy, idle profile and an exact owner table/column
+with one admitted Decimal comparison or NULL predicate. Active
+transactions, absent/inapplicable indexes and other admitted SELECT
+shapes use the previous scan/primary-index planner. Unsupported shapes
+still reject before execution. It uses a borrowed point read under one
+store guard, verifies each canonical locator and the original shared SQL
+predicate, and projects rows using the same helper as the scan operator.
+Projection is validated even for no matches. Optional supported ORDER BY
+uses the same stable Decimal/NULL/PK sort; without an explicit tie-breaker
+SQL does not guarantee equal-key row order. A memory-only committed epoch
+revision and exact catalog identity check rejects a stale or foreign
+cache; missing or mismatched selected rows are errors, not silently
+discarded rows. The index returns at most 1,024 row locators, not a
+bound on total result bytes. UPDATE and DELETE do not route through
+this secondary-index access path. Inline UNIQUE, general index catalog,
+arbitrary SQL DDL, concurrent writer or arbitrary vendor parity is not claimed.
 
 Leased opens and staged import destination roots reject established
 enclosing profiles of all versions before creating any child directory.
