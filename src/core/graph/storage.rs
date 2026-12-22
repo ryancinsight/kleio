@@ -808,11 +808,8 @@ mod tests {
 
     #[test]
     fn test_persistent_store_dirty_tracking() {
-        let temp_dir = std::env::temp_dir();
-        let storage_path = temp_dir.join("test_graph.db");
-
-        // Clean up any existing file
-        let _ = std::fs::remove_file(&storage_path);
+        let temp_dir = tempfile::tempdir().unwrap();
+        let storage_path = temp_dir.path().join("test_graph.db");
 
         let mut store = PersistentGraphStore::new(&storage_path).unwrap();
 
@@ -831,18 +828,12 @@ mod tests {
         // Remove node should mark as dirty
         store.remove_node(node_id).unwrap();
         assert!(store.is_dirty());
-
-        // Clean up
-        let _ = std::fs::remove_file(&storage_path);
     }
 
     #[test]
     fn test_persistent_store_auto_flush() {
-        let temp_dir = std::env::temp_dir();
-        let storage_path = temp_dir.join("test_graph_auto_flush.db");
-
-        // Clean up any existing file
-        let _ = std::fs::remove_file(&storage_path);
+        let temp_dir = tempfile::tempdir().unwrap();
+        let storage_path = temp_dir.path().join("test_graph_auto_flush.db");
 
         let mut store = PersistentGraphStore::with_auto_flush(&storage_path, 2).unwrap();
 
@@ -855,18 +846,12 @@ mod tests {
         let node_data2 = GraphData::new("test2".to_string());
         store.add_node(node_data2).unwrap();
         assert!(!store.is_dirty()); // Auto-flushed
-
-        // Clean up
-        let _ = std::fs::remove_file(&storage_path);
     }
 
     #[test]
     fn test_persistent_store_transaction_commit_persistence() {
-        let temp_dir = std::env::temp_dir();
-        let storage_path = temp_dir.join("test_graph_transaction.db");
-
-        // Clean up any existing file
-        let _ = std::fs::remove_file(&storage_path);
+        let temp_dir = tempfile::tempdir().unwrap();
+        let storage_path = temp_dir.path().join("test_graph_transaction.db");
 
         let mut store = PersistentGraphStore::new(&storage_path).unwrap();
 
@@ -883,27 +868,40 @@ mod tests {
         // Commit should flush to disk
         store.commit_transaction().unwrap();
         assert!(!store.is_dirty()); // Should be flushed
-
-        // Clean up
-        let _ = std::fs::remove_file(&storage_path);
     }
 
     #[test]
     fn test_persistent_store_error_propagation() {
-        // Test with invalid path to trigger error
-        let invalid_path = "/invalid/path/that/cannot/be/created/test.db";
+        let temp_dir = tempfile::tempdir().unwrap();
+        // A regular file cannot be used as a parent directory on any platform.
+        let blocker = temp_dir.path().join("blocked");
+        std::fs::write(&blocker, b"blocker").unwrap();
+        let storage_path = blocker.join("test.db");
 
-        let mut store = PersistentGraphStore::new(invalid_path).unwrap(); // This should succeed (creates in-memory)
-
-        // Add node to make it dirty
+        let mut store = PersistentGraphStore::new(&storage_path).unwrap();
         let node_data = GraphData::new("test".to_string());
-        store.add_node(node_data).unwrap();
+        let node_id = store.add_node(node_data.clone()).unwrap();
 
-        // Flush should return error due to invalid path
-        let result = store.flush();
-        assert!(result.is_err());
+        let error = store.flush().unwrap_err();
+        assert!(matches!(
+            error,
+            OxidbError::Storage(message) if message.starts_with("Failed to create storage directory:")
+        ));
 
-        // Should still be dirty after failed flush
+        // Failed persistence neither discards unsaved nodes nor changes the blocker.
         assert!(store.is_dirty());
+        assert_eq!(store.get_node(node_id).unwrap().unwrap().data, node_data);
+        assert_eq!(std::fs::read(&blocker).unwrap(), b"blocker");
+        assert!(!storage_path.exists());
+
+        // After resolving the filesystem error, the same instance can be retried.
+        std::fs::remove_file(&blocker).unwrap();
+        store.flush().unwrap();
+        assert!(!store.is_dirty());
+        drop(store);
+
+        let reopened = PersistentGraphStore::new(&storage_path).unwrap();
+        assert!(!reopened.is_dirty());
+        assert_eq!(reopened.get_node(node_id).unwrap().unwrap().data, node_data);
     }
 }
