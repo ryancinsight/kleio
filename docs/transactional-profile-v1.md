@@ -83,3 +83,40 @@ the default API has no enforced exclusive writer lease, and historical
 autocommit/secondary-index persistence is not proven to be authoritative.
 Use the detached reviewed-snapshot migration for the narrowly qualified
 leased profile. Do not read a concurrently written legacy database.
+## Default legacy reopen and constraints (canonical integer catalog)
+
+The transitional default API now rebuilds in-memory primary and secondary
+UNIQUE indexes from transaction-visible rows rather than loading potentially
+stale SQL index bytes. Reopening a canonical catalog is qualified for one
+non-null integer primary key, integer/text columns without auto-increment,
+simple ASCII identifiers (underscores allowed except the historical
+"_pk_" delimiter), exact row locators and noncolliding index names. Empty
+SQL catalogs and non-SQL stores retain their existing raw-store route.
+
+A legacy file whose SQL schema or stored rows cannot prove this contract
+is rejected on reopen; it is not silently converted, and the failed admission
+does not checkpoint the source or remove its retained WAL. Unknown files
+under the legacy index directory or symlinks are also rejected. Matching old
+index files are not trusted or rewritten by recovery itself. A successful
+explicit persist may regenerate those derived files using the existing
+legacy persistence API.
+
+Text primary keys remain usable for newly opened/live legacy sessions where
+the old locator is not already occupied. The historical text codec can alias
+different strings, so text-key reopen is deliberately rejected, even where
+the original session had no observed collision. Keep the source unchanged;
+review/export typed content using the originating application, then import it
+under a new verified canonical integer-key schema. The bounded
+reviewed-snapshot migration rejects such text-key sources; there is no
+automatic conversion or proof of historical record ownership.
+
+Constraint validation checks the visible canonical row set; duplicate INSERT
+rows, duplicate/unknown column assignments, and multi-target UPDATEs that
+would assign one non-null UNIQUE value to several rows fail before data/index
+mutation. NULL remains admissible more than once in nullable UNIQUE columns.
+This does not make legacy transaction-zero implicit writes failure-atomic
+under I/O failure, qualify secondary uniqueness outside the documented typed
+subset, repair arbitrary historical formats, or assert general database
+parity. The default legacy writer is still single-owner by contract without
+an enforced lease. Use the leased profile for its explicitly qualified
+physical transaction and migration boundaries.
