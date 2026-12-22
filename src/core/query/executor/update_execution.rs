@@ -333,11 +333,12 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
                                             self.transaction_manager.get_active_transaction_mut()
                                         {
                                             active_tx_mut.add_undo_operation(
-                                                UndoOperation::IndexRevertInsert {
-                                                    // To revert delete, we insert
+                                                UndoOperation::IndexRevertDelete {
+                                                    // Restore the value removed from the index.
                                                     index_name: index_name.clone(),
                                                     key: key.clone(),
-                                                    value_for_index: old_serialized_column_value,
+                                                    old_value_for_index:
+                                                        old_serialized_column_value,
                                                 },
                                             );
                                         }
@@ -362,12 +363,11 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
                                             self.transaction_manager.get_active_transaction_mut()
                                         {
                                             active_tx_mut.add_undo_operation(
-                                                UndoOperation::IndexRevertDelete {
-                                                    // To revert insert, we delete
+                                                UndoOperation::IndexRevertInsert {
+                                                    // Remove the value added to the index.
                                                     index_name, // index_name is moved here
                                                     key: key.clone(),
-                                                    old_value_for_index:
-                                                        new_serialized_column_value, // This is the value that was inserted
+                                                    value_for_index: new_serialized_column_value,
                                                 },
                                             );
                                         }
@@ -427,13 +427,13 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
                         {
                             // These are for the "default_value_index", not the per-column ones.
                             active_tx_mut.add_undo_operation(UndoOperation::IndexRevertInsert {
-                                // To revert new value, insert it back
+                                // Remove the newly indexed value.
                                 index_name: "default_value_index".to_string(),
                                 key: key.clone(),
                                 value_for_index: updated_value_bytes.clone(),
                             });
                             active_tx_mut.add_undo_operation(UndoOperation::IndexRevertDelete {
-                                // To revert old value's deletion, delete it
+                                // Restore the old indexed value.
                                 index_name: "default_value_index".to_string(),
                                 key: key.clone(),
                                 old_value_for_index: current_value_bytes.clone(),

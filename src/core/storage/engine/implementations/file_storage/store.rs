@@ -310,6 +310,10 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
             self.committed.iter().chain(&self.retired_uncommitted).copied().max().unwrap_or(0);
         (self.committed.iter().copied().collect(), high.saturating_add(1))
     }
+    fn supports_physical_decisions(&self) -> bool {
+        true
+    }
+
     fn log_wal_entry(
         &mut self,
         entry: &super::super::super::wal::WalEntry,

@@ -141,6 +141,15 @@ pub trait KeyValueStore<K, V>: Send + Sync + 'static {
         Err(OxidbError::NotImplemented { feature: "Physical checkpoint".into() })
     }
 
+    /// Whether explicit decisions retire nonzero transaction versions and
+    /// rollback discards all versions/expirations of that transaction in
+    /// memory before returning success. For persistent stores, successful
+    /// decisions must also be recoverable according to their durable WAL.
+    /// An append-only/no-op marker implementation must leave this false.
+    fn supports_physical_decisions(&self) -> bool {
+        false
+    }
+
     /// Logs a raw WAL entry. Used for transaction commit/rollback markers.
     fn log_wal_entry(
         &mut self,

@@ -154,3 +154,23 @@ fn legacy_physical_decisions_survive_abrupt_process_exit() {
         assert_eq!(rows(&mut conn, "SELECT id,name FROM records"), expected);
     }
 }
+
+#[test]
+fn secondary_unique_update_rollback_restores_index_entries() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = Connection::open(dir.path().join("legacy.db")).unwrap();
+    conn.execute("CREATE TABLE records (id INTEGER PRIMARY KEY,name TEXT UNIQUE)").unwrap();
+    conn.execute("INSERT INTO records VALUES (1,'seed')").unwrap();
+    conn.execute("BEGIN").unwrap();
+    conn.execute("UPDATE records SET name='temporary' WHERE id=1").unwrap();
+    conn.execute("ROLLBACK").unwrap();
+    assert_eq!(
+        rows(&mut conn, "SELECT id,name FROM records"),
+        BTreeMap::from([(1, "seed".into())])
+    );
+    assert_eq!(
+        rows(&mut conn, "SELECT id,name FROM records WHERE name='seed'"),
+        BTreeMap::from([(1, "seed".into())])
+    );
+    assert!(rows(&mut conn, "SELECT id,name FROM records WHERE name='temporary'").is_empty());
+}

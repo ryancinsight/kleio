@@ -9,6 +9,16 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
     /// Handles the BEGIN TRANSACTION command.
     /// Starts a new transaction using the transaction manager.
     pub(crate) fn handle_begin_transaction(&mut self) -> Result<ExecutionResult, OxidbError> {
+        if !self
+            .store
+            .read()
+            .map_err(|e| OxidbError::LockTimeout(format!("store read: {e}")))?
+            .supports_physical_decisions()
+        {
+            return Err(OxidbError::NotImplemented {
+                feature: "Explicit transactions require storage decision semantics".into(),
+            });
+        }
         self.transaction_manager.begin_physical()?;
         Ok(ExecutionResult::Success)
     }
