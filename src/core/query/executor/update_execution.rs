@@ -211,6 +211,17 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
                 return Err(OxidbError::ConstraintViolation("Duplicate UPDATE column".into()));
             }
             let value = &assignment.value;
+            if matches!(
+                column.data_type,
+                crate::core::common::types::ColumnType::Integer
+                    | crate::core::common::types::ColumnType::Text
+            ) && !super::profile_rows::profile_value_matches(&column.data_type, value)
+            {
+                return Err(OxidbError::ConstraintViolation(format!(
+                    "Invalid type for {source_table_name}.{}",
+                    column.name
+                )));
+            }
             if value == &DataType::Null && !column.is_nullable {
                 return Err(OxidbError::ConstraintViolation("NOT NULL constraint failed".into()));
             }

@@ -47,10 +47,14 @@ pub struct SimpleFileKvStore {
 impl SimpleFileKvStore {
     /// Creates a new `SimpleFileKvStore` instance.
     pub fn new(path: impl AsRef<Path>) -> Result<Self, OxidbError> {
-        Self::new_with_mode(path.as_ref(), false)
+        Self::new_with_mode(path.as_ref(), false, false)
     }
 
-    fn new_with_mode(path: &Path, strict: bool) -> Result<Self, OxidbError> {
+    pub(crate) fn open_legacy_sql(path: &Path) -> Result<Self, OxidbError> {
+        Self::new_with_mode(path, false, true)
+    }
+
+    fn new_with_mode(path: &Path, strict: bool, sql_legacy: bool) -> Result<Self, OxidbError> {
         // Changed
         let path_buf = path.to_path_buf();
 
@@ -74,7 +78,21 @@ impl SimpleFileKvStore {
 
         // load_data_from_disk and replay_wal_into_cache still need the explicitly derived wal_file_path
         // because they operate before the store's wal_writer might have created its file.
-        persistence::load_data_from_disk(&path_buf, &wal_file_path, &mut cache)?;
+        if sql_legacy {
+            persistence::load_sql_data_from_disk(&path_buf, &mut cache)?;
+            match std::fs::symlink_metadata(&wal_file_path) {
+                Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {}
+                Ok(_) => {
+                    return Err(OxidbError::Storage(
+                        "Legacy SQL WAL requires a regular file".into(),
+                    ))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        } else {
+            persistence::load_data_from_disk(&path_buf, &wal_file_path, &mut cache)?;
+        }
         let recovered = recovery::replay_wal_into_cache(&mut cache, &wal_file_path, strict)?;
 
         Ok(Self {
@@ -104,7 +122,7 @@ impl SimpleFileKvStore {
                 "Transactional profile does not admit a legacy checkpoint".into(),
             ));
         }
-        let mut store = Self::new_with_mode(path, true)?;
+        let mut store = Self::new_with_mode(path, true, false)?;
         store.lease = Some(lease);
         if !store.wal_healthy.load(Ordering::Acquire) || store.next_recovered_lsn == u64::MAX {
             return Err(OxidbError::Storage(

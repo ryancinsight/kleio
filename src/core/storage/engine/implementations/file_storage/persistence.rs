@@ -67,6 +67,40 @@ pub(super) fn load_data_from_disk(
     read_data_into_cache_internal(cache, file_path)
 }
 
+/// SQL admission is read-only: never promote or remove an ambiguous staging
+/// file, and reject duplicate checkpoint keys before materializing rows.
+pub(super) fn load_sql_data_from_disk(
+    file_path: &Path,
+    cache: &mut HashMap<Vec<u8>, Vec<VersionedValue<Vec<u8>>>>,
+) -> Result<(), OxidbError> {
+    match std::fs::symlink_metadata(file_path.with_extension("tmp")) {
+        Ok(_) => {
+            return Err(OxidbError::Storage(
+                "Legacy SQL checkpoint staging exists; preserve both files for reviewed recovery"
+                    .into(),
+            ))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+    }
+    match std::fs::symlink_metadata(file_path) {
+        Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {}
+        Ok(_) => {
+            return Err(OxidbError::Storage("Legacy SQL checkpoint requires a regular file".into()))
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    }
+    read_snapshot_pairs(BufReader::new(File::open(file_path)?), 1_000_000_000, |key, value| {
+        if cache
+            .insert(key, vec![VersionedValue { value, created_tx_id: 0, expired_tx_id: None }])
+            .is_some()
+        {
+            return Err(OxidbError::Storage("Duplicate legacy SQL checkpoint key".into()));
+        }
+        Ok(())
+    })
+}
 /// Reads key-value pairs from the specified file path into the cache.
 /// Assumes data is version 0 (base version).
 fn read_data_into_cache_internal(

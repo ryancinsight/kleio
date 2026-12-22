@@ -195,3 +195,105 @@ fn unowned_raw_data_in_sql_catalog_reopen_is_not_reinterpreted() {
     assert!(Connection::open(&path).is_err());
     assert_eq!(std::fs::read(&path).unwrap(), data);
 }
+
+#[test]
+fn canonical_writes_reject_incompatible_types_before_any_row_change() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.db");
+    let mut db = Connection::open(&path).unwrap();
+    db.execute("CREATE TABLE records (id INTEGER PRIMARY KEY,name TEXT,quantity INTEGER)").unwrap();
+    db.execute("INSERT INTO records VALUES (1,'original',10),(2,NULL,NULL)").unwrap();
+    let initial = rows(&mut db, "SELECT id,name,quantity FROM records");
+    for sql in [
+        "INSERT INTO records VALUES (3,123,10)",
+        "INSERT INTO records VALUES (3,'valid','wrong')",
+        "INSERT INTO records VALUES (3,'ok',11),(4,42,12)",
+        "UPDATE records SET name=42 WHERE id=1",
+        "UPDATE records SET quantity='wrong' WHERE id=1",
+        "UPDATE records SET quantity='wrong'",
+    ] {
+        assert!(db.execute(sql).is_err(), "{sql}");
+    }
+    assert_eq!(rows(&mut db, "SELECT id,name,quantity FROM records"), initial);
+    db.execute("BEGIN").unwrap();
+    assert!(db.execute("UPDATE records SET quantity='wrong' WHERE id=1").is_err());
+    assert!(db.execute("COMMIT").is_err());
+    assert_eq!(rows(&mut db, "SELECT id,name,quantity FROM records"), initial);
+    db.execute("UPDATE records SET name=NULL,quantity=NULL WHERE id=1").unwrap();
+    db.execute("UPDATE records SET name='recovered',quantity=20 WHERE id=2").unwrap();
+    let final_rows = rows(&mut db, "SELECT id,name,quantity FROM records");
+    drop(db);
+    let mut db = Connection::open(&path).unwrap();
+    assert_eq!(rows(&mut db, "SELECT id,name,quantity FROM records"), final_rows);
+}
+
+#[test]
+fn reserved_delimiters_and_multiple_primary_columns_fail_before_schema_write() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.db");
+    let mut db = Connection::open(&path).unwrap();
+    for sql in [
+        "CREATE TABLE invalid (x_pk_y INTEGER PRIMARY KEY,name TEXT)",
+        "CREATE TABLE invalid (id INTEGER PRIMARY KEY,x_pk_y TEXT)",
+        "CREATE TABLE invalid (id INTEGER PRIMARY KEY,other INTEGER PRIMARY KEY)",
+    ] {
+        assert!(db.execute(sql).is_err(), "{sql}");
+        assert!(db.query_all("SELECT * FROM invalid").is_err());
+    }
+    db.execute("CREATE TABLE valid_name (valid_id INTEGER PRIMARY KEY,name TEXT)").unwrap();
+    db.execute("INSERT INTO valid_name VALUES (1,'ok')").unwrap();
+    drop(db);
+    let mut db = Connection::open(&path).unwrap();
+    assert_eq!(rows(&mut db, "SELECT valid_id,name FROM valid_name").len(), 1);
+}
+
+#[test]
+fn sql_open_preserves_original_and_valid_or_corrupt_checkpoint_staging() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.db");
+    let mut db = Connection::open(&path).unwrap();
+    db.execute("CREATE TABLE records (id TEXT PRIMARY KEY,name TEXT)").unwrap();
+    db.execute("INSERT INTO records VALUES ('text','original')").unwrap();
+    db.persist().unwrap();
+    drop(db);
+    let original = std::fs::read(&path).unwrap();
+    let index = dir.path().join("oxidb_indexes").join("idx_records_id.idx");
+    let sidecar = std::fs::read(&index).unwrap();
+    let alt_dir = tempfile::tempdir().unwrap();
+    let alt_path = alt_dir.path().join("candidate.db");
+    let mut alt = Connection::open(&alt_path).unwrap();
+    alt.execute("CREATE TABLE canonical (id INTEGER PRIMARY KEY,name TEXT)").unwrap();
+    alt.execute("INSERT INTO canonical VALUES (1,'valid candidate')").unwrap();
+    drop(alt);
+    let candidate = std::fs::read(&alt_path).unwrap();
+    let tmp = path.with_extension("tmp");
+    for bytes in [candidate, b"torn staging".to_vec()] {
+        std::fs::write(&tmp, &bytes).unwrap();
+        assert!(Connection::open(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+        assert_eq!(std::fs::read(&tmp).unwrap(), bytes);
+        assert_eq!(std::fs::read(&index).unwrap(), sidecar);
+    }
+    let canonical_tmp = alt_path.with_extension("tmp");
+    std::fs::copy(&alt_path, &canonical_tmp).unwrap();
+    assert!(Connection::open(&alt_path).is_err());
+    std::fs::rename(&canonical_tmp, alt_dir.path().join("staged-preserved")).unwrap();
+    let mut reopened = Connection::open(&alt_path).unwrap();
+    assert_eq!(rows(&mut reopened, "SELECT id,name FROM canonical").len(), 1);
+}
+
+#[test]
+fn duplicate_checkpoint_keys_fail_admission_without_rewriting_original() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.db");
+    let mut db = Connection::open(&path).unwrap();
+    db.execute("CREATE TABLE records (id INTEGER PRIMARY KEY,name TEXT)").unwrap();
+    db.execute("INSERT INTO records VALUES (1,'original')").unwrap();
+    drop(db);
+    let original = std::fs::read(&path).unwrap();
+    let mut duplicate = original.clone();
+    duplicate.extend_from_slice(&original);
+    std::fs::write(&path, &duplicate).unwrap();
+    assert!(Connection::open(&path).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), duplicate);
+}

@@ -119,6 +119,19 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> CommandProcesso
                             .cloned()
                             .unwrap_or(DataType::Null); // Treat missing columns in map as Null for constraint checks
 
+                        // Canonical integer/text catalogs must not write values
+                        // their own strict recovery format would reject.
+                        if matches!(col_def.data_type, ColumnType::Integer | ColumnType::Text)
+                            && !super::profile_rows::profile_value_matches(
+                                &col_def.data_type,
+                                &value_for_column,
+                            )
+                        {
+                            return Err(OxidbError::ConstraintViolation(format!(
+                                "Invalid type for {}.{}",
+                                table_name, col_def.name
+                            )));
+                        }
                         // NOT NULL Check
                         if !col_def.is_nullable && value_for_column == DataType::Null {
                             return Err(OxidbError::ConstraintViolation(format!(

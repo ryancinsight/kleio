@@ -113,7 +113,11 @@ pub(super) fn unambiguous_legacy_namespace(table: &str, column: &str) -> bool {
     let identifier = |name: &str| {
         !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
     };
-    identifier(table) && identifier(column) && !table.contains("_pk_") && column != "_kv_key"
+    identifier(table)
+        && identifier(column)
+        && !table.contains("_pk_")
+        && !column.contains("_pk_")
+        && column != "_kv_key"
 }
 pub(crate) fn legacy_sql_primary_key(table: &str, column: &str, value: &DataType) -> Vec<u8> {
     if let DataType::String(text) = value {

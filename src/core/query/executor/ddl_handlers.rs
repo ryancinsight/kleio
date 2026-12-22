@@ -26,6 +26,11 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
             return Err(OxidbError::AlreadyExists { name: format!("Table '{table_name}'") });
         }
 
+        if columns.iter().filter(|col| col.is_primary_key).count() > 1 {
+            return Err(OxidbError::NotImplemented {
+                feature: "Composite legacy primary keys require a reviewed migration".into(),
+            });
+        }
         // The old index naming convention is not injective when identifiers
         // contain underscores. Reject collisions before writing any schema.
         let mut names = std::collections::HashSet::new();

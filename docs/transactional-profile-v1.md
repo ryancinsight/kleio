@@ -120,3 +120,15 @@ subset, repair arbitrary historical formats, or assert general database
 parity. The default legacy writer is still single-owner by contract without
 an enforced lease. Use the leased profile for its explicitly qualified
 physical transaction and migration boundaries.
+
+Canonical INTEGER/TEXT payload types are checked before either implicit or
+explicit INSERT/UPDATE can acknowledge a row. The "_pk_" delimiter is
+reserved in both table and column names. Composite legacy primary keys are
+rejected before a schema is written. Existing pending checkpoint staging
+(".tmp", even if parseable) blocks legacy SQL connection admission before
+the loader promotes or removes anything. Duplicate checkpoint keys and
+symlink/nonregular checkpoint or physical WAL paths are also rejected.
+Preserve all candidates for a reviewed recovery decision; no automatic
+promotion is authorized by this SQL route. The low-level historical
+SimpleFileKvStore::new recovery contract is unchanged and is not the
+qualified SQL admission route.
