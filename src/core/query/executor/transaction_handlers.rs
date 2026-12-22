@@ -1,6 +1,7 @@
 use super::{ExecutionResult, QueryExecutor};
 use crate::core::common::OxidbError; // Changed
 use crate::core::storage::engine::traits::KeyValueStore;
+use crate::core::storage::engine::wal::WalEntry;
 use crate::core::transaction::{Transaction, UndoOperation}; // Removed TransactionState, adjusted path
 use std::collections::{HashMap, HashSet}; // Use super to refer to parent mod
 
@@ -8,13 +9,20 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
     /// Handles the BEGIN TRANSACTION command.
     /// Starts a new transaction using the transaction manager.
     pub(crate) fn handle_begin_transaction(&mut self) -> Result<ExecutionResult, OxidbError> {
-        self.transaction_manager.begin_transaction()?; // Use ? to handle the Result
+        if self.physical_authority {
+            self.transaction_manager.begin_external()?;
+        } else {
+            self.transaction_manager.begin_transaction()?;
+        } // Use ? to handle the Result
         Ok(ExecutionResult::Success)
     }
 
     /// Handles the COMMIT TRANSACTION command.
     /// Commits the currently active transaction, releasing its locks and making its changes permanent.
     pub(crate) fn handle_commit_transaction(&mut self) -> Result<ExecutionResult, OxidbError> {
+        if self.physical_authority {
+            return self.finish_physical(true);
+        }
         // Changed
         if let Some(active_tx) = self.transaction_manager.get_active_transaction_mut() {
             let tx_id_to_release = active_tx.id;
@@ -43,6 +51,9 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
     /// Aborts the currently active transaction, reverting any changes made by it
     /// using the undo log and releasing its locks.
     pub(crate) fn handle_rollback_transaction(&mut self) -> Result<ExecutionResult, OxidbError> {
+        if self.physical_authority {
+            return self.finish_physical(false);
+        }
         // Changed
         let tx_id_to_release = if let Some(tx) = self.transaction_manager.get_active_transaction() {
             tx.id
@@ -176,6 +187,30 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         }
     }
 
+    fn finish_physical(&mut self, committed: bool) -> Result<ExecutionResult, OxidbError> {
+        let tx = self
+            .transaction_manager
+            .current_active_transaction_id()
+            .ok_or(OxidbError::NoActiveTransaction)?;
+        let lsn = self.log_manager.next_lsn();
+        let marker = if committed {
+            WalEntry::TransactionCommit { lsn, transaction_id: tx.0 }
+        } else {
+            WalEntry::TransactionRollback { lsn, transaction_id: tx.0 }
+        };
+        self.poisoned = true;
+        self.store
+            .write()
+            .map_err(|e| OxidbError::LockTimeout(format!("store write: {e}")))?
+            .log_wal_entry(&marker)?;
+        self.transaction_manager.finish_external(tx, committed)?;
+        if !committed {
+            self.rebuild_primary_indexes()?;
+        }
+        self.lock_manager.release_locks(tx.0);
+        self.poisoned = false;
+        Ok(ExecutionResult::Success)
+    }
     /// Handles the VACUUM command.
     /// Performs garbage collection on the key-value store, removing versions of data
     /// that are no longer visible to any active or future transactions, based on

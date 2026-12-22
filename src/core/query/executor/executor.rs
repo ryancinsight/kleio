@@ -38,47 +38,67 @@ pub struct QueryExecutor<S: KeyValueStore<Vec<u8>, Vec<u8>>> {
     pub(crate) log_manager: Arc<LogManager>,
     /// Tracks the next auto-increment value for each table.column combination
     pub(crate) auto_increment_state: HashMap<String, i64>,
+    pub(crate) poisoned: bool,
+    pub(crate) physical_authority: bool,
 }
 
 impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
-    /// Create a new QueryExecutor instance
+    /// Create a legacy QueryExecutor instance.
     pub fn new(
         store: S,
         index_base_path: PathBuf,
         wal_writer: WalWriter,
         log_manager: Arc<LogManager>,
     ) -> Result<Self, OxidbError> {
-        let mut index_manager = IndexManager::new(index_base_path)?;
+        let mut manager = TransactionManager::new(wal_writer, log_manager.clone());
+        manager.add_committed_tx_id(TransactionId(0));
+        Self::construct(store, index_base_path, manager, log_manager, false)
+    }
 
+    pub(crate) fn new_external(
+        store: S,
+        index_base_path: PathBuf,
+        log_manager: Arc<LogManager>,
+    ) -> Result<Self, OxidbError> {
+        let mut manager = TransactionManager::new_external(log_manager.clone());
+        let (committed, next) = store.recovered_transactions();
+        manager.initialize_physical_epoch(committed, next);
+        Self::construct(store, index_base_path, manager, log_manager, true)
+    }
+
+    fn construct(
+        store: S,
+        index_base_path: PathBuf,
+        transaction_manager: TransactionManager,
+        log_manager: Arc<LogManager>,
+        physical_authority: bool,
+    ) -> Result<Self, OxidbError> {
+        let mut index_manager =
+            IndexManager::new_with_auto_discovery(index_base_path, !physical_authority)?;
         if index_manager.get_index(DEFAULT_VALUE_INDEX_NAME).is_none() {
-            index_manager.create_index(DEFAULT_VALUE_INDEX_NAME.to_string(), "hash").map_err(
-                |e| {
-                    OxidbError::Index(format!("Failed to create {}: {e}", DEFAULT_VALUE_INDEX_NAME))
-                },
-            )?;
+            if physical_authority {
+                index_manager.create_empty_hash_index(DEFAULT_VALUE_INDEX_NAME.into())?;
+            } else {
+                index_manager.create_index(DEFAULT_VALUE_INDEX_NAME.into(), "hash")?;
+            }
         }
-
-        // Pass a clone of log_manager to TransactionManager, store original in self
-        let mut transaction_manager = TransactionManager::new(wal_writer, log_manager.clone());
-        transaction_manager.add_committed_tx_id(TransactionId(0));
-        let index_manager_arc = Arc::new(RwLock::new(index_manager));
-
         let mut executor = Self {
             store: Arc::new(RwLock::new(store)),
             transaction_manager,
             lock_manager: LockManager::new(),
             optimizer: Optimizer::new(),
-            index_manager: index_manager_arc,
+            index_manager: Arc::new(RwLock::new(index_manager)),
             log_manager,
             auto_increment_state: HashMap::new(),
+            poisoned: false,
+            physical_authority,
         };
-
-        // Load auto-increment state from existing data
         executor.load_auto_increment_state()?;
-
+        if physical_authority {
+            executor.rebuild_primary_indexes()?;
+        }
         Ok(executor)
     }
-
     /// Load auto-increment state from storage
     fn load_auto_increment_state(&mut self) -> Result<(), OxidbError> {
         // This is a placeholder - in a real implementation, this would
@@ -128,6 +148,19 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
 
     /// Persist all data and indexes to disk
     pub fn persist(&mut self) -> Result<(), OxidbError> {
+        if self.poisoned {
+            return Err(OxidbError::Storage("authority outcome uncertain; reopen".into()));
+        }
+        if self.physical_authority {
+            if self.transaction_manager.current_active_transaction_id().is_some() {
+                return Err(OxidbError::Transaction("Cannot persist an active transaction".into()));
+            }
+            return self
+                .store
+                .read()
+                .map_err(|e| OxidbError::LockTimeout(format!("store read: {e}")))?
+                .checkpoint();
+        }
         // Persist store data
         self.persist_store()?;
 
@@ -205,21 +238,83 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
             .into_iter()
             .map(|id| id.0)
             .collect();
-        store.get(key, 0, &committed_tx_ids)
+        let snapshot =
+            self.transaction_manager.current_active_transaction_id().map_or(0, |id| id.0);
+        store.get(key, if self.physical_authority { snapshot } else { 0 }, &committed_tx_ids)
     }
 
     /// Simple wrapper for key-value storage with current transaction context  
     pub fn set(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<(), OxidbError> {
-        let tx = crate::core::transaction::Transaction::new(TransactionId(0));
-        let lsn: crate::core::common::types::Lsn = 0;
-
-        let mut store = self.store.write().map_err(|e| {
-            OxidbError::LockTimeout(format!("Failed to acquire write lock on store: {e}"))
-        })?;
-
-        store.put(key, value, &tx, lsn)
+        if !self.physical_authority {
+            let tx = crate::core::transaction::Transaction::new(TransactionId(0));
+            return self
+                .store
+                .write()
+                .map_err(|e| OxidbError::LockTimeout(format!("store write: {e}")))?
+                .put(key, value, &tx, 0);
+        }
+        let active = self
+            .transaction_manager
+            .get_active_transaction()
+            .ok_or(OxidbError::NoActiveTransaction)?;
+        let tx = active.clone_for_store();
+        let lsn = self.log_manager.next_lsn();
+        self.store
+            .write()
+            .map_err(|e| OxidbError::LockTimeout(format!("store write: {e}")))?
+            .put(key, value, &tx, lsn)
     }
 
+    /// Reconstruct indexes from canonical profile schema/PK rows
+    /// are admitted, and no stale on-disk index contents are trusted.
+    pub(crate) fn rebuild_primary_indexes(&mut self) -> Result<(), OxidbError> {
+        use super::profile_rows::{collect_profile_schemas, decode_profile_row};
+        use crate::core::common::serialization::serialize_data_type;
+        use crate::core::types::DataType;
+        let committed = self
+            .transaction_manager
+            .get_committed_tx_ids_snapshot()
+            .into_iter()
+            .map(|id| id.0)
+            .collect();
+        let rows = self
+            .store
+            .read()
+            .map_err(|e| OxidbError::LockTimeout(format!("store read: {e}")))?
+            .scan_visible(0, &committed)?;
+        let path = self.index_base_path()?;
+        let mut indexes = IndexManager::new_with_auto_discovery(path, false)?;
+        indexes.create_empty_hash_index(DEFAULT_VALUE_INDEX_NAME.into())?;
+        let schemas = collect_profile_schemas(&rows)?;
+        for (table, schema) in &schemas {
+            let col = schema
+                .columns
+                .iter()
+                .find(|col| col.is_primary_key)
+                .ok_or_else(|| OxidbError::Storage("missing primary key schema".into()))?;
+            indexes.create_empty_hash_index(format!("idx_{}_{}", table, col.name))?;
+        }
+        for (key, bytes) in &rows {
+            if key.starts_with(b"schema:") {
+                continue;
+            }
+            let (table, pk, _) = decode_profile_row(key, bytes, &schemas)?;
+            let col = schemas
+                .get(table)
+                .and_then(|schema| schema.columns.iter().find(|col| col.is_primary_key))
+                .ok_or_else(|| OxidbError::Storage("missing primary key schema".into()))?;
+            indexes.insert_into_index(
+                &format!("idx_{}_{}", table, col.name),
+                &serialize_data_type(&DataType::Integer(pk))?,
+                key,
+            )?;
+        }
+        *self
+            .index_manager
+            .write()
+            .map_err(|e| OxidbError::LockTimeout(format!("index write: {e}")))? = indexes;
+        Ok(())
+    }
     /// Persist data to disk - wrapper for store persistence
     pub fn persist_store(&self) -> Result<(), OxidbError> {
         // For file-based stores, persistence might be automatic
@@ -255,7 +350,13 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         statement: &str,
         parameters: &[crate::core::types::DataType],
     ) -> Result<crate::core::query::executor::types::ExecutionResult, OxidbError> {
-        let command = crate::core::query::parser::parse_query_with_params(statement, parameters)?;
+        let command = if self.physical_authority {
+            crate::core::query::parser::parse_query_with_params_transactional(
+                statement, parameters,
+            )?
+        } else {
+            crate::core::query::parser::parse_query_with_params(statement, parameters)?
+        };
         self.execute_command(command)
     }
 

@@ -74,16 +74,17 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
                 // Using "hash" as the index type for simplicity, good for exact lookups.
                 // The actual index implementation (e.g., BTree, Hash) would be determined by
                 // the string passed here and handled by the IndexManager.
-                match self
-                    .index_manager
-                    .write()
-                    .map_err(|e| {
-                        OxidbError::LockTimeout(format!(
-                            "Failed to acquire write lock on index manager for create index: {e}"
-                        ))
-                    })?
-                    .create_index(index_name.clone(), "hash")
-                {
+                let mut manager = self.index_manager.write().map_err(|e| {
+                    OxidbError::LockTimeout(format!(
+                        "Failed to acquire write lock on index manager for create index: {e}"
+                    ))
+                })?;
+                let result = if self.physical_authority {
+                    manager.create_empty_hash_index(index_name.clone())
+                } else {
+                    manager.create_index(index_name.clone(), "hash")
+                };
+                match result {
                     // Acquire write lock
                     Ok(()) => {
                         eprintln!("[Executor::handle_create_table] Successfully created index '{}' for table '{}', column '{}'.", index_name, table_name, col_def.name);
