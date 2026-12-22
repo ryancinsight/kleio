@@ -17,14 +17,13 @@ pub trait CommandProcessor<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 's
 // Implementation of CommandProcessor for the Command enum itself
 impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> CommandProcessor<S> for Command {
     fn process(&self, executor: &mut QueryExecutor<S>) -> Result<ExecutionResult, OxidbError> {
+        self.validate_select_execution()?;
         match self {
             Self::BeginTransaction => executor.handle_begin_transaction(),
             Self::CommitTransaction => executor.handle_commit_transaction(),
             Self::RollbackTransaction => executor.handle_rollback_transaction(),
             Self::Vacuum => executor.handle_vacuum(),
-            Self::Select { columns, source, condition, order_by: _order_by, limit: _limit } => {
-                // Updated pattern
-                // TODO: Pass order_by and limit to handle_select
+            Self::Select { columns, source, condition, .. } => {
                 executor.handle_select(columns.clone(), source.clone(), condition.clone())
             }
             Self::Update { source, assignments, condition } => {

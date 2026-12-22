@@ -22,6 +22,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
             }
             command => command,
         };
+        command.validate_select_execution()?;
         if self.physical_authority {
             self.validate_transactional_command(&command)?;
         }

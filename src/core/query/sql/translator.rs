@@ -6,6 +6,7 @@ use crate::core::query::executor::ValueConverter;
 use crate::core::types::{DataType, VectorData}; // Added VectorData
 
 pub fn translate_ast_to_command(ast_statement: ast::Statement) -> Result<Command, OxidbError> {
+    validate_select_shape(&ast_statement, false)?;
     translate_statement(ast_statement, &mut Binder { params: None::<&[Value]>, bound: 0 })
 }
 
@@ -29,8 +30,8 @@ pub(crate) fn translate_bound_ast<T: BindValue>(
 }
 
 /// Validate before translation discards syntax not represented by Command.
-/// Legacy unbound parsing is intentionally unchanged. Both parameter binding
-/// and the transactional profile reject query shapes not executed end to end.
+/// Both bound and unbound SQL reject shapes not executed end to end.
+/// The parser AST still represents these forms for future implementation.
 pub(crate) fn validate_select_shape(
     statement: &ast::Statement,
     strict_profile: bool,
@@ -51,7 +52,7 @@ pub(crate) fn validate_select_shape(
             feature: if strict_profile {
                 "transactional profile SELECT clause"
             } else {
-                "parameterized SELECT clause"
+                "SELECT clause is not implemented end to end"
             }
             .into(),
         });
