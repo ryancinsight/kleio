@@ -42,7 +42,7 @@ pub struct PoolConfig {
     pub max_connections: usize,
     /// Maximum time a connection can be idle before being closed
     pub max_idle_time: Duration,
-    /// Maximum time to wait for a connection from the pool
+    /// Maximum time spent waiting/retrying for a ready connection; callbacks are synchronous
     pub connection_timeout: Duration,
     /// How often to check for idle connections to clean up
     pub cleanup_interval: Duration,
@@ -97,11 +97,8 @@ impl<T: PoolableConnection> Drop for PooledConnection<T> {
         let Some(pool_inner) = self.pool_inner.upgrade() else { return };
 
         // Keep the slot reserved while user code resets the connection outside the lock.
-        let mut returned = ReturningSlot {
-            inner: &pool_inner,
-            available: self.connection_available.upgrade(),
-            connection: None,
-        };
+        let available = self.connection_available.upgrade();
+        let mut returned = SlotReservation::new(&pool_inner, available.as_deref());
         // On failure or unwind, dispose of the connection before releasing its slot.
         let mut connection = connection;
         if connection.reset().is_ok() && connection.is_valid() {
@@ -111,23 +108,44 @@ impl<T: PoolableConnection> Drop for PooledConnection<T> {
     }
 }
 
-struct ReturningSlot<'a, T: PoolableConnection> {
+// Reserve a slot until a candidate is disposed, returned ready, or transferred to checkout.
+struct SlotReservation<'a, T: PoolableConnection> {
     inner: &'a Mutex<PoolInner<T>>,
-    available: Option<Arc<Condvar>>,
+    available: Option<&'a Condvar>,
     connection: Option<T>,
+    transferred: bool,
 }
 
-impl<T: PoolableConnection> Drop for ReturningSlot<'_, T> {
+impl<'a, T: PoolableConnection> SlotReservation<'a, T> {
+    const fn new(inner: &'a Mutex<PoolInner<T>>, available: Option<&'a Condvar>) -> Self {
+        Self { inner, available, connection: None, transferred: false }
+    }
+    fn transfer(mut self) {
+        self.transferred = true;
+    }
+}
+
+impl<T: PoolableConnection> Drop for SlotReservation<'_, T> {
     fn drop(&mut self) {
+        if self.transferred {
+            return;
+        }
+        let mut published = false;
         if let Ok(mut inner) = self.inner.lock() {
             debug_assert!(inner.in_use > 0);
-            inner.in_use = inner.in_use.saturating_sub(1);
+            inner.in_use -= 1;
             if let Some(connection) = self.connection.take() {
                 inner.available.push_back(connection);
+                published = true;
             }
         }
         if let Some(available) = &self.available {
-            available.notify_one();
+            if published {
+                available.notify_one();
+            } else {
+                // Free capacity changes the predicate for every waiter.
+                available.notify_all();
+            }
         }
     }
 }
@@ -136,7 +154,7 @@ impl<T: PoolableConnection> Drop for ReturningSlot<'_, T> {
 struct PoolInner<T: PoolableConnection> {
     /// Available connections
     available: VecDeque<T>,
-    /// Number of connections currently in use
+    /// Checked-out connections and candidates reserved for validation/reset/disposal
     in_use: usize,
     /// Pool configuration
     config: PoolConfig,
@@ -152,6 +170,13 @@ impl<T: PoolableConnection> PoolInner<T> {
 
     fn total_connections(&self) -> usize {
         self.available.len().saturating_add(self.in_use)
+    }
+
+    // Move a ready connection into an accounted reservation before unlocking.
+    fn reserve_ready(&mut self) -> Option<T> {
+        let connection = self.available.pop_front()?;
+        self.in_use += 1;
+        Some(connection)
     }
 
     fn cleanup_idle_connections(&mut self) {
@@ -228,21 +253,29 @@ impl<T: PoolableConnection + 'static> ConnectionPool<T> {
         let timeout = inner.config.connection_timeout;
 
         loop {
-            // Try to get an available connection
-            while let Some(mut connection) = inner.available.pop_front() {
+            if let Some(candidate) = inner.reserve_ready() {
+                drop(inner);
+                let slot = SlotReservation::new(&self.inner, Some(&self.connection_available));
+                // Dispose the candidate before releasing the slot, even on unwind.
+                let mut connection = candidate;
                 if connection.is_valid() {
                     connection.mark_used();
-                    inner.in_use = inner.in_use.saturating_add(1);
-                    // Connection is valid, return it
-                    return Ok(PooledConnection::new(
+                    let checked_out = PooledConnection::new(
                         connection,
                         Arc::downgrade(&self.inner),
                         Arc::downgrade(&self.connection_available),
-                    ));
+                    );
+                    slot.transfer();
+                    return Ok(checked_out);
                 }
-                // Connection is invalid, discard it
+                drop(connection);
+                drop(slot);
+                if start_time.elapsed() >= timeout {
+                    return Err(OxidbError::Other("Timeout waiting for connection".to_string()));
+                }
+                inner = self.inner.lock().with_static_context("Failed to acquire pool lock")?;
+                continue;
             }
-
             // Check if we can create a new connection
             if inner.total_connections() < inner.config.max_connections {
                 // Would need a factory function to create new connections
@@ -287,6 +320,7 @@ impl<T: PoolableConnection + 'static> ConnectionPool<T> {
             self.connection_available.notify_one();
             Ok(())
         } else {
+            drop(inner); // The rejected connection may run user code in Drop.
             Err(OxidbError::Other("Pool is at maximum capacity".to_string()))
         }
     }
@@ -309,7 +343,7 @@ impl<T: PoolableConnection> Drop for ConnectionPool<T> {
 pub struct PoolStats {
     /// Number of available connections
     pub available: usize,
-    /// Number of connections currently in use
+    /// Checked-out connections and candidates reserved for validation/reset/disposal
     pub in_use: usize,
     /// Total number of connections
     pub total: usize,
@@ -329,6 +363,10 @@ mod tests {
         valid: AtomicBool,
         reset_count: AtomicUsize,
         on_reset: Option<Box<dyn FnOnce() + Send + Sync>>,
+        reset_fails: bool,
+        on_validate: Option<Box<dyn Fn() + Send + Sync>>,
+        on_mark: Option<Box<dyn Fn() + Send + Sync>>,
+        on_drop: Option<Box<dyn FnOnce() + Send + Sync>>,
     }
 
     impl MockConnection {
@@ -339,6 +377,10 @@ mod tests {
                 valid: AtomicBool::new(true),
                 reset_count: AtomicUsize::new(0),
                 on_reset: None,
+                reset_fails: false,
+                on_validate: None,
+                on_mark: None,
+                on_drop: None,
             }
         }
 
@@ -350,6 +392,9 @@ mod tests {
 
     impl PoolableConnection for MockConnection {
         fn is_valid(&self) -> bool {
+            if let Some(callback) = &self.on_validate {
+                callback();
+            }
             self.valid.load(Ordering::SeqCst)
         }
 
@@ -357,6 +402,9 @@ mod tests {
             self.reset_count.fetch_add(1, Ordering::SeqCst);
             if let Some(callback) = self.on_reset.take() {
                 callback();
+            }
+            if self.reset_fails {
+                return Err(OxidbError::Other("synthetic reset failure".into()));
             }
             Ok(())
         }
@@ -370,19 +418,261 @@ mod tests {
         }
 
         fn mark_used(&mut self) {
+            if let Some(callback) = &self.on_mark {
+                callback();
+            }
             self.last_used = Instant::now();
         }
     }
 
+    impl Drop for MockConnection {
+        fn drop(&mut self) {
+            if let Some(callback) = self.on_drop.take() {
+                callback();
+            }
+        }
+    }
+
     fn test_pool_without_cleanup() -> ConnectionPool<MockConnection> {
+        test_pool_capacity(1)
+    }
+
+    fn test_pool_capacity(max_connections: usize) -> ConnectionPool<MockConnection> {
         ConnectionPool {
             inner: Arc::new(Mutex::new(PoolInner::new(PoolConfig {
-                max_connections: 1,
+                max_connections,
                 ..PoolConfig::default()
             }))),
             connection_available: Arc::new(Condvar::new()),
             cleanup_handle: None,
             shutdown: Arc::new(AtomicBool::new(false)),
+        }
+    }
+
+    #[test]
+    fn checkout_validation_and_mark_are_reserved_without_pool_mutex() {
+        let pool = test_pool_without_cleanup();
+        let verify = || {
+            let weak = Arc::downgrade(&pool.inner);
+            Box::new(move || {
+                let owner = weak.upgrade().unwrap();
+                let state = owner.try_lock().expect("checkout callback must not own the mutex");
+                assert_eq!(
+                    (state.available.len(), state.in_use, state.total_connections()),
+                    (0, 1, 1)
+                );
+            }) as Box<dyn Fn() + Send + Sync>
+        };
+        let mut connection = MockConnection::new();
+        connection.on_validate = Some(verify());
+        connection.on_mark = Some(verify());
+        pool.add_connection(connection).unwrap();
+        drop(pool.get_connection().unwrap());
+        assert_eq!(pool.stats().unwrap().available, 1);
+    }
+
+    #[test]
+    #[allow(clippy::panic)]
+    fn checkout_callback_panics_release_reservation_without_poisoning() {
+        for validate in [true, false] {
+            let pool = test_pool_without_cleanup();
+            let mut connection = MockConnection::new();
+            let panic_callback = Box::new(|| panic!("synthetic checkout callback panic"));
+            if validate {
+                connection.on_validate = Some(panic_callback);
+            } else {
+                connection.on_mark = Some(panic_callback);
+            }
+            pool.add_connection(connection).unwrap();
+            assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                || pool.get_connection()
+            ))
+            .is_err());
+            let stats = pool.stats().expect("callback must not poison the pool");
+            assert_eq!((stats.available, stats.in_use, stats.total), (0, 0, 0));
+            pool.add_connection(MockConnection::new()).unwrap();
+            drop(pool.get_connection().unwrap());
+            assert_eq!(pool.stats().unwrap().available, 1);
+        }
+    }
+
+    #[test]
+    #[allow(clippy::panic)]
+    fn invalid_checkout_disposal_panic_keeps_reserved_slot_until_unwind() {
+        let pool = test_pool_without_cleanup();
+        let mut connection = MockConnection::new();
+        connection.invalidate();
+        let weak = Arc::downgrade(&pool.inner);
+        connection.on_drop = Some(Box::new(move || {
+            let owner = weak.upgrade().unwrap();
+            let state = owner.try_lock().expect("disposal must not own pool mutex");
+            assert_eq!((state.available.len(), state.in_use, state.total_connections()), (0, 1, 1));
+            drop(state);
+            panic!("synthetic destructor panic");
+        }));
+        pool.add_connection(connection).unwrap();
+        assert!(std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pool.get_connection()))
+            .is_err());
+        let stats = pool.stats().expect("destructor must not poison pool");
+        assert_eq!((stats.available, stats.in_use, stats.total), (0, 0, 0));
+        pool.add_connection(MockConnection::new()).unwrap();
+        drop(pool.get_connection().unwrap());
+    }
+
+    #[test]
+    fn checkout_in_progress_reserves_only_its_own_slot_and_other_checkout_proceeds() {
+        let pool = test_pool_capacity(2);
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release = Mutex::new(release_rx);
+        let mut first = MockConnection::new();
+        first.on_validate = Some(Box::new(move || {
+            entered_tx.send(()).unwrap();
+            release.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+        }));
+        pool.add_connection(first).unwrap();
+        pool.add_connection(MockConnection::new()).unwrap();
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                let mut checked = pool.get_connection().unwrap();
+                checked.as_mut().unwrap().on_validate = None;
+                drop(checked);
+            });
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let state =
+                pool.inner.try_lock().expect("validation must not block unrelated metadata");
+            assert_eq!((state.available.len(), state.in_use, state.total_connections()), (1, 1, 2));
+            drop(state);
+            assert!(pool.add_connection(MockConnection::new()).is_err());
+            let other = pool.get_connection().unwrap();
+            assert_eq!(pool.stats().unwrap().in_use, 2);
+            release_tx.send(()).unwrap();
+            drop(other);
+        });
+        let stats = pool.stats().unwrap();
+        assert_eq!((stats.available, stats.in_use, stats.total), (2, 0, 2));
+    }
+
+    #[test]
+    fn invalid_checkout_disposal_holds_capacity_and_releases_it_after_drop() {
+        let pool = test_pool_without_cleanup();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let mut connection = MockConnection::new();
+        connection.invalidate();
+        let release = Mutex::new(release_rx);
+        connection.on_drop = Some(Box::new(move || {
+            entered_tx.send(()).unwrap();
+            release.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+        }));
+        pool.add_connection(connection).unwrap();
+        thread::scope(|scope| {
+            let checking = scope.spawn(|| pool.get_connection().is_err());
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let state = pool.inner.try_lock().expect("disposal must not hold the mutex");
+            assert_eq!((state.available.len(), state.in_use, state.total_connections()), (0, 1, 1));
+            drop(state);
+            assert!(pool.add_connection(MockConnection::new()).is_err());
+            release_tx.send(()).unwrap();
+            assert!(checking.join().unwrap());
+        });
+        assert_eq!(pool.stats().unwrap().total, 0);
+        pool.add_connection(MockConnection::new()).unwrap();
+        drop(pool.get_connection().unwrap());
+    }
+
+    #[test]
+    fn expired_retry_budget_does_not_restart_after_invalid_candidate() {
+        let pool = test_pool_capacity(2);
+        pool.inner.lock().unwrap().config.connection_timeout = Duration::ZERO;
+        let invalid = MockConnection::new();
+        invalid.invalidate();
+        pool.add_connection(invalid).unwrap();
+        pool.add_connection(MockConnection::new()).unwrap();
+        assert!(
+            matches!(pool.get_connection(), Err(OxidbError::Other(message)) if message == "Timeout waiting for connection")
+        );
+        let stats = pool.stats().unwrap();
+        assert_eq!((stats.available, stats.in_use, stats.total), (1, 0, 1));
+        drop(pool.get_connection().unwrap());
+    }
+
+    #[test]
+    fn failed_return_notifies_every_waiter_that_capacity_is_free() {
+        let pool = test_pool_without_cleanup();
+        let mut connection = MockConnection::new();
+        connection.reset_fails = true;
+        let weak = Arc::downgrade(&pool.inner);
+        connection.on_drop = Some(Box::new(move || {
+            let owner = weak.upgrade().unwrap();
+            let state = owner.try_lock().expect("failed reset disposal must be outside lock");
+            assert_eq!((state.available.len(), state.in_use, state.total_connections()), (0, 1, 1));
+        }));
+        pool.add_connection(connection).unwrap();
+        let checked = pool.get_connection().unwrap();
+        let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+        thread::scope(|scope| {
+            for _ in 0..2 {
+                let started = waiting_tx.clone();
+                let owner = &pool;
+                scope.spawn(move || {
+                    let state = owner.inner.lock().unwrap();
+                    assert_eq!(state.in_use, 1);
+                    started.send(()).unwrap();
+                    let (state, timeout) = owner
+                        .connection_available
+                        .wait_timeout_while(state, Duration::from_secs(5), |state| {
+                            state.total_connections() == 1
+                        })
+                        .unwrap();
+                    assert!(!timeout.timed_out(), "free capacity must wake every waiting observer");
+                    assert_eq!(state.total_connections(), 0);
+                });
+            }
+            for _ in 0..2 {
+                waiting_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            drop(checked);
+        });
+        assert_eq!(pool.stats().unwrap().total, 0);
+        pool.add_connection(MockConnection::new()).unwrap();
+        drop(pool.get_connection().unwrap());
+    }
+
+    #[test]
+    #[allow(clippy::panic)]
+    fn return_validation_mark_and_destructor_panics_release_slot_without_poisoning() {
+        for phase in 0..3 {
+            let pool = test_pool_without_cleanup();
+            pool.add_connection(MockConnection::new()).unwrap();
+            let mut checked = pool.get_connection().unwrap();
+            let weak = Arc::downgrade(&pool.inner);
+            let verify = move || {
+                let owner = weak.upgrade().unwrap();
+                let state = owner.try_lock().expect("return callback must not hold pool mutex");
+                assert_eq!(
+                    (state.available.len(), state.in_use, state.total_connections()),
+                    (0, 1, 1)
+                );
+                drop(state);
+                panic!("synthetic return panic");
+            };
+            let connection = checked.as_mut().unwrap();
+            match phase {
+                0 => connection.on_validate = Some(Box::new(verify)),
+                1 => connection.on_mark = Some(Box::new(verify)),
+                _ => {
+                    connection.reset_fails = true;
+                    connection.on_drop = Some(Box::new(verify));
+                }
+            }
+            assert!(
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| drop(checked))).is_err()
+            );
+            let stats = pool.stats().unwrap();
+            assert_eq!((stats.available, stats.in_use, stats.total), (0, 0, 0));
+            pool.add_connection(MockConnection::new()).unwrap();
+            drop(pool.get_connection().unwrap());
         }
     }
 
