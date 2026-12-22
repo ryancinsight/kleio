@@ -282,11 +282,16 @@ fn abrupt_commit_and_abandon_rebuild_from_authority() {
         assert!(output.status.success(), "{output:?}");
         assert!(String::from_utf8_lossy(&output.stderr)
             .contains(&format!("SYNTHETIC CATALOG WORKER {mode}")));
-        let db = Connection::open_indexed_decimal_transactional(&path).unwrap();
+        let mut db = Connection::open_indexed_decimal_transactional(&path).unwrap();
         if mode == "commit" {
+            assert_eq!(ids(&mut db, "SELECT id FROM Samples WHERE amount=1"), [3]);
             assert_eq!(lookup(&db, C::Eq, "1"), vec![3]);
             assert!(lookup(&db, C::Ge, "9999999999999999.9998").is_empty());
         } else {
+            assert_eq!(
+                ids(&mut db, "SELECT id FROM Samples WHERE amount>=9999999999999999.9998"),
+                [2, 3]
+            );
             assert_eq!(lookup(&db, C::Ge, "9999999999999999.9998"), vec![2, 3]);
         }
         assert!(std::fs::read_dir(path.join("indexes")).unwrap().next().is_none());
@@ -727,4 +732,257 @@ fn acknowledged_sql_index_ddl_survives_abrupt_process_exit() {
         }
         assert!(std::fs::read_dir(path.join("indexes")).unwrap().next().is_none());
     }
+}
+
+fn condition(
+    column: &str,
+    op: &str,
+    value: crate::core::types::DataType,
+) -> crate::core::query::commands::SqlConditionTree {
+    use crate::core::query::commands::{ConditionValue, SqlConditionTree, SqlSimpleCondition};
+    SqlConditionTree::Comparison(SqlSimpleCondition {
+        column: column.into(),
+        operator: op.into(),
+        value: ConditionValue::Literal(value),
+    })
+}
+
+#[test]
+fn named_read_plan_is_selected_only_for_idle_exact_owner_and_supported_condition() {
+    use crate::core::types::DataType;
+    let (dir, mut db) = setup();
+    let good = condition("amount", ">=", DataType::Decimal(exact("9999999999999999.9998")));
+    assert!(db.executor.plan_named_decimal_read("Samples", Some(&good)).is_none());
+    db.execute("CREATE INDEX AmountIndex ON Samples (amount)").unwrap();
+    assert!(db.executor.plan_named_decimal_read("Samples", Some(&good)).is_some());
+    assert!(db.executor.plan_named_decimal_read("Samples2", Some(&good)).is_none());
+    assert!(db.executor.plan_named_decimal_read("samples", Some(&good)).is_none());
+    assert!(db.executor.plan_named_decimal_read("Samples", None).is_none());
+    for predicate in [
+        condition("id", "=", DataType::Integer(2)),
+        condition("amount", "=", DataType::Integer(1)),
+        condition("amount", "LIKE", DataType::Decimal(exact("1"))),
+        condition("amount", "IS NULL", DataType::Decimal(exact("1"))),
+    ] {
+        assert!(db.executor.plan_named_decimal_read("Samples", Some(&predicate)).is_none());
+    }
+    for op in ["=", "!=", "<", "<=", ">", ">=", "IS NULL", "IS NOT NULL"] {
+        let c = condition("amount", op, DataType::Null);
+        assert!(db.executor.plan_named_decimal_read("Samples", Some(&c)).is_some(), "{op}");
+    }
+    db.begin_transaction().unwrap();
+    assert!(db.executor.plan_named_decimal_read("Samples", Some(&good)).is_none());
+    db.execute("UPDATE Samples SET amount=1.0000 WHERE id=3").unwrap();
+    db.execute("DELETE FROM Samples WHERE id=2").unwrap();
+    db.execute("INSERT INTO Samples VALUES (8,9999999999999999.9999)").unwrap();
+    assert_eq!(ids(&mut db, "SELECT id FROM Samples WHERE amount>=9999999999999999.9998"), [8]);
+    db.rollback().unwrap();
+    assert!(db.executor.plan_named_decimal_read("Samples", Some(&good)).is_some());
+    assert_eq!(ids(&mut db, "SELECT id FROM Samples WHERE amount>=9999999999999999.9998"), [2, 3]);
+    db.begin_transaction().unwrap();
+    db.execute("UPDATE Samples SET amount=1.0000 WHERE id=3").unwrap();
+    db.commit().unwrap();
+    assert_eq!(ids(&mut db, "SELECT id FROM Samples WHERE amount>=9999999999999999.9998"), [2]);
+    drop(db);
+    let mut db =
+        Connection::open_indexed_decimal_transactional(dir.path().join("profile")).unwrap();
+    assert!(db.executor.plan_named_decimal_read("Samples", Some(&good)).is_some());
+    assert_eq!(ids(&mut db, "SELECT id FROM Samples WHERE amount>=9999999999999999.9998"), [2]);
+    db.execute("DROP INDEX AmountIndex").unwrap();
+    assert!(db.executor.plan_named_decimal_read("Samples", Some(&good)).is_none());
+    assert_eq!(ids(&mut db, "SELECT id FROM Samples WHERE amount>=9999999999999999.9998"), [2]);
+    drop(db);
+    let db = Connection::open_indexed_decimal_transactional(dir.path().join("profile")).unwrap();
+    assert!(db.executor.plan_named_decimal_read("Samples", Some(&good)).is_none());
+}
+
+#[test]
+fn indexed_select_matches_active_scan_independent_integer_oracle_and_typed_order() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("profile");
+    let mut db = Connection::open_indexed_decimal_transactional(&path).unwrap();
+    db.execute("CREATE TABLE Ledger (memo TEXT,id INTEGER PRIMARY KEY,amount DECIMAL(20,4),aux DECIMAL(20,4))").unwrap();
+    db.execute("CREATE TABLE Ledger2 (memo TEXT,id INTEGER PRIMARY KEY,amount DECIMAL(20,4),aux DECIMAL(20,4))").unwrap();
+    let rows = [
+        (i64::MIN, Some(-99999999999999999999_i128), "negative limit"),
+        (-4, Some(-1), "negative tiny"),
+        (7, Some(99999999999999999999), "high"),
+        (i64::MAX, Some(99999999999999999999), "same high"),
+        (2, Some(99999999999999999998), "adjacent"),
+        (5, None, "missing"),
+        (6, None, "missing 2"),
+    ];
+    for (id, coefficient, memo) in rows {
+        let value = coefficient.map_or(Value::Null, |coefficient| {
+            Value::Decimal(Decimal::from_coefficient(coefficient, 4).unwrap())
+        });
+        db.execute_with_params(
+            "INSERT INTO Ledger VALUES (?,?,?,?)",
+            &[Value::Text(memo.into()), Value::Integer(id), value, Value::Decimal(exact("1.0000"))],
+        )
+        .unwrap();
+    }
+    db.execute("INSERT INTO Ledger2 VALUES ('foreign',2,9999999999999999.9998,1.0000)").unwrap();
+    db.execute("CREATE INDEX AmountIndex ON Ledger (amount)").unwrap();
+    let wal = path.join("rows.db.wal");
+    let before = std::fs::read(&wal).unwrap();
+    let mut queries: Vec<(String, Vec<(i64, Option<i128>, &str)>)> = Vec::new();
+    for (op, predicate) in [
+        ("=", (|a, b| a == b) as fn(i128, i128) -> bool),
+        ("!=", (|a, b| a != b)),
+        ("<", (|a, b| a < b)),
+        ("<=", (|a, b| a <= b)),
+        (">", (|a, b| a > b)),
+        (">=", (|a, b| a >= b)),
+    ] {
+        for (threshold, text) in [
+            (-1000000000000000000000_i128, "-10000000000000000.00000"),
+            (-10_i128, "-0.00010"),
+            (999999999999999999985, "9999999999999999.99985"),
+            (999999999999999999990, "9999999999999999.99990"),
+            (1000000000000000000000, "10000000000000000.00000"),
+        ] {
+            let expected = rows
+                .iter()
+                .filter_map(|&(id, coefficient, memo)| {
+                    coefficient
+                        .filter(|c| predicate(*c * 10, threshold))
+                        .map(|c| (id, Some(c), memo))
+                })
+                .collect();
+            queries.push((format!("amount {op} {text}"), expected));
+        }
+    }
+    queries.push((
+        "amount IS NULL".into(),
+        rows.iter().copied().filter(|row| row.1.is_none()).collect(),
+    ));
+    queries.push((
+        "amount IS NOT NULL".into(),
+        rows.iter().copied().filter(|row| row.1.is_some()).collect(),
+    ));
+    queries.push(("amount = NULL".into(), Vec::new()));
+    queries.push(("amount != NULL".into(), Vec::new()));
+    for (where_clause, expected) in &mut queries {
+        // PostgreSQL DESC places NULL first, then descending coefficient,
+        // then ascending primary key; the model never invokes Decimal Ord.
+        expected.sort_by(|a, b| match (a.1, b.1) {
+            (None, None) => a.0.cmp(&b.0),
+            (None, Some(_)) => std::cmp::Ordering::Less,
+            (Some(_), None) => std::cmp::Ordering::Greater,
+            (Some(a_coef), Some(b_coef)) => b_coef.cmp(&a_coef).then(a.0.cmp(&b.0)),
+        });
+        let sql=format!("SELECT memo,amount,id,amount FROM Ledger WHERE {where_clause} ORDER BY amount DESC,id ASC");
+        let result = db.query(&sql).unwrap();
+        let crate::api::types::QueryResult::Data(data) = result else {
+            assert!(false, "expected indexed data");
+            continue;
+        };
+        assert_eq!(data.columns, ["memo", "amount", "id", "amount"]);
+        assert_eq!(data.rows.len(), expected.len(), "{where_clause}");
+        for (row, (id, coefficient, memo)) in data.rows.iter().zip(expected.iter()) {
+            assert_eq!(row.values[0], Value::Text((*memo).into()));
+            assert_eq!(row.values[2], Value::Integer(*id));
+            for index in [1, 3] {
+                match (&row.values[index], coefficient) {
+                    (Value::Decimal(value), Some(coefficient)) => {
+                        assert_eq!((value.coefficient(), value.scale()), (*coefficient, 4));
+                    }
+                    (Value::Null, None) => {}
+                    _ => assert!(false, "unexpected typed cell"),
+                }
+            }
+        }
+    }
+    assert_eq!(before, std::fs::read(&wal).unwrap());
+    // Same actual SQL queries forced through existing transaction-visible scans.
+    db.begin_transaction().unwrap();
+    for (where_clause, expected) in &queries {
+        let sql = format!(
+            "SELECT id,amount FROM Ledger WHERE {where_clause} ORDER BY amount DESC,id ASC"
+        );
+        let observed = db.query_all(&sql).unwrap();
+        assert_eq!(observed.len(), expected.len());
+        for (row, (id, coef, _)) in observed.iter().zip(expected.iter()) {
+            assert_eq!(row.values[0], Value::Integer(*id));
+            match (&row.values[1], coef) {
+                (Value::Decimal(value), Some(coefficient)) => {
+                    assert_eq!((value.coefficient(), value.scale()), (*coefficient, 4))
+                }
+                (Value::Null, None) => {}
+                _ => assert!(false, "unexpected scan cell"),
+            }
+        }
+    }
+    db.rollback().unwrap();
+    assert_eq!(ids(&mut db, "SELECT id FROM Ledger2 WHERE amount=9999999999999999.9998"), [2]);
+    assert_eq!(ids(&mut db, "SELECT id FROM Ledger WHERE aux=1.0000").len(), rows.len());
+    let prepared = db
+        .execute_with_params(
+            "SELECT id,amount FROM Ledger WHERE amount > ? ORDER BY amount ASC,id DESC",
+            &[Value::Decimal(exact("9999999999999999.99985"))],
+        )
+        .unwrap();
+    let crate::api::types::QueryResult::Data(prepared) = prepared else {
+        assert!(false, "expected result");
+        return;
+    };
+    assert_eq!(prepared.rows[0].values[0], Value::Integer(i64::MAX));
+    assert_eq!(prepared.rows[1].values[0], Value::Integer(7));
+    assert!(db.query("SELECT missing FROM Ledger WHERE amount=0.0000").is_err());
+    assert!(db.query("SELECT missing FROM Ledger WHERE amount=9999999999999999.9999").is_err());
+    assert!(db.query("SELECT id FROM Ledger WHERE amount=0.0000 ORDER BY amount").is_err());
+    assert!(db.query("SELECT id FROM Ledger WHERE amount=1.0000 AND id=2").is_err());
+    let malformed = Command::Select {
+        columns: crate::core::query::commands::SelectColumnSpec::Specific(vec![]),
+        source: "Ledger".into(),
+        condition: Some(condition(
+            "amount",
+            "=",
+            crate::core::types::DataType::Decimal(exact("0")),
+        )),
+        order_by: None,
+        limit: None,
+    };
+    assert!(db.executor.execute_command(malformed).is_err());
+}
+
+#[test]
+fn named_select_fails_closed_on_stale_revision_missing_or_foreign_point() {
+    // Synthetic internal invalid-cache injection only: demonstrate the
+    // optimized path is actually executed (a plain scan would return rows).
+    let (_dir, mut db) = setup();
+    db.execute("CREATE INDEX AmountIndex ON Samples (amount)").unwrap();
+    let stale = db.executor.decimal_catalog.take().unwrap();
+    db.execute("INSERT INTO Samples VALUES (8,0.0000)").unwrap();
+    let current = db.executor.decimal_catalog.replace(stale).unwrap();
+    assert!(db.query_all("SELECT id FROM Samples WHERE amount=0").is_err());
+    assert!(db.with_named_decimal_index("AmountIndex", |_| Ok(())).is_err());
+    db.executor.decimal_catalog = Some(current);
+    assert_eq!(ids(&mut db, "SELECT id FROM Samples WHERE amount=0"), [8]);
+    let foreign = db.executor.prepare_idle_decimal_snapshot("Samples2", "amount", false).unwrap();
+    let correct =
+        std::mem::replace(&mut db.executor.decimal_catalog.as_mut().unwrap().snapshot, foreign);
+    assert!(db.query_all("SELECT id FROM Samples WHERE amount=9999999999999999.9999").is_err());
+    db.executor.decimal_catalog.as_mut().unwrap().snapshot = correct;
+    let stale = db.executor.prepare_idle_decimal_snapshot("Samples", "amount", false).unwrap();
+    db.execute("DELETE FROM Samples WHERE id=3").unwrap();
+    let correct =
+        std::mem::replace(&mut db.executor.decimal_catalog.as_mut().unwrap().snapshot, stale);
+    assert!(db.query_all("SELECT id FROM Samples WHERE amount=9999999999999999.9999").is_err());
+    db.executor.decimal_catalog.as_mut().unwrap().snapshot = correct;
+    let stale = db.executor.prepare_idle_decimal_snapshot("Samples", "amount", false).unwrap();
+    db.execute("UPDATE Samples SET amount=2.0000 WHERE id=2").unwrap();
+    let correct =
+        std::mem::replace(&mut db.executor.decimal_catalog.as_mut().unwrap().snapshot, stale);
+    assert!(db.query_all("SELECT id FROM Samples WHERE amount=9999999999999999.9998").is_err());
+    db.begin_transaction().unwrap();
+    // Active scan still owns actual visibility; it never consults the cache.
+    assert!(db
+        .query_all("SELECT id FROM Samples WHERE amount=9999999999999999.9998")
+        .unwrap()
+        .is_empty());
+    db.rollback().unwrap();
+    db.executor.decimal_catalog.as_mut().unwrap().snapshot = correct;
+    assert_eq!(ids(&mut db, "SELECT id FROM Samples WHERE amount=2"), [2]);
 }

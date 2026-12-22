@@ -43,7 +43,7 @@ impl FilterOperator {
     /// * `Ok(true)` if the predicate evaluates to true for the tuple.
     /// * `Ok(false)` if the predicate evaluates to false for the tuple.
     /// * `Err(OxidbError)` if an error occurs during evaluation (e.g., type mismatch, unimplemented operator).
-    fn static_evaluate_predicate(
+    pub(crate) fn static_evaluate_predicate(
         tuple: &Tuple,
         predicate: &Expression,
         schema: Option<&Arc<Schema>>,

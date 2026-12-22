@@ -1,6 +1,27 @@
 use crate::core::common::OxidbError;
 use crate::core::execution::{ExecutionOperator, Tuple};
 
+/// Project an already hydrated SQL tuple using the same schema indices as
+/// the streaming operator. Empty indices preserve the all-column tuple.
+pub(crate) fn project_tuple(tuple: Tuple, indices: &[usize]) -> Result<Tuple, OxidbError> {
+    if indices.is_empty() {
+        return Ok(tuple);
+    }
+    let mut projected_tuple = Vec::with_capacity(indices.len());
+    for &index in indices {
+        if index < tuple.len() {
+            projected_tuple.push(tuple[index].clone());
+        } else {
+            return Err(OxidbError::Internal(format!(
+                "Projection index {} out of bounds for tuple length {}",
+                index,
+                tuple.len()
+            )));
+        }
+    }
+    Ok(projected_tuple)
+}
+
 pub struct ProjectOperator {
     /// The input operator that provides tuples to project.
     input: Box<dyn ExecutionOperator + Send + Sync>,
@@ -33,22 +54,7 @@ impl ExecutionOperator for ProjectOperator {
         } else {
             let indices_clone = self.column_indices.clone();
             let iterator = input_iter.map(move |tuple_result| {
-                tuple_result.and_then(|tuple| {
-                    let mut projected_tuple = Vec::with_capacity(indices_clone.len());
-                    for &index in &indices_clone {
-                        if index < tuple.len() {
-                            projected_tuple.push(tuple[index].clone());
-                        } else {
-                            return Err(OxidbError::Internal(format!(
-                                // Changed
-                                "Projection index {} out of bounds for tuple length {}",
-                                index,
-                                tuple.len()
-                            )));
-                        }
-                    }
-                    Ok(projected_tuple)
-                })
+                tuple_result.and_then(|tuple| project_tuple(tuple, &indices_clone))
             });
             Ok(Box::new(iterator))
         }

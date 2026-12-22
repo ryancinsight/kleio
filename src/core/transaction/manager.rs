@@ -315,6 +315,12 @@ impl TransactionManager {
     }
 
     #[must_use]
+    /// The greatest committed ID in the current physical epoch. The committed
+    /// set is sorted; no snapshot allocation is needed for a revision check.
+    pub(crate) fn latest_committed_tx_id(&self) -> u64 {
+        self.committed_tx_ids.last().map_or(0, |id| id.0)
+    }
+
     pub fn get_committed_tx_ids_snapshot(&self) -> Vec<CommonTransactionId> {
         // Use CommonTransactionId
         self.committed_tx_ids.clone()

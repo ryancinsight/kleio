@@ -116,6 +116,18 @@ pub(crate) fn decode_profile_row<'a>(
         .ok_or_else(|| OxidbError::Storage("invalid row locator".into()))?;
     let schema =
         schemas.get(table).ok_or_else(|| OxidbError::Storage("unowned row locator".into()))?;
+    let (pk, values) = decode_profile_row_for_schema(key, bytes, table, schema)?;
+    Ok((table, pk, values))
+}
+
+/// Decode and verify a canonical row when its owning schema is already known.
+/// The same locator/type validation is used by reconstruction and point reads.
+pub(crate) fn decode_profile_row_for_schema(
+    key: &[u8],
+    bytes: &[u8],
+    table: &str,
+    schema: &Schema,
+) -> Result<(i64, Vec<DataType>), OxidbError> {
     let primary = schema
         .columns
         .iter()
@@ -145,5 +157,5 @@ pub(crate) fn decode_profile_row<'a>(
     if !fields.is_empty() {
         return Err(OxidbError::Storage("row contains unknown columns".into()));
     }
-    Ok((table, pk, values))
+    Ok((pk, values))
 }

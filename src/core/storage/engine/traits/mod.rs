@@ -196,6 +196,19 @@ pub trait KeyValueStore<K, V>: Send + Sync + 'static {
         Err(OxidbError::NotImplemented { feature: "Transaction-visible storage scan".into() })
     }
 
+    /// Borrow one transaction-visible value while the caller holds the store
+    /// read guard. Providers lacking this capability must fail explicitly.
+    fn borrowed_visible_value(
+        &self,
+        _key: &K,
+        _snapshot_id: u64,
+        _committed_ids: &HashSet<u64>,
+    ) -> Result<Option<&V>, OxidbError> {
+        Err(OxidbError::NotImplemented {
+            feature: "Borrowed transaction-visible point lookup".into(),
+        })
+    }
+
     /// Borrow the transaction-visible row set without copying materialized rows.
     /// Providers must explicitly implement this capability; unsupported stores
     /// return an error rather than pretending to have no records.

@@ -57,6 +57,21 @@ impl DecimalIndexDescriptor {
 pub(crate) struct DecimalCatalog {
     pub(crate) descriptor: DecimalIndexDescriptor,
     pub(crate) snapshot: DecimalIndexSnapshot,
+    revision: u64,
+}
+
+impl DecimalCatalog {
+    /// This revision is memory-only; the WAL still owns all durable state.
+    pub(crate) fn verify_committed_revision(&self, latest: u64) -> Result<(), OxidbError> {
+        if self.revision != latest
+            || self.descriptor.table != self.snapshot.table()
+            || self.descriptor.column != self.snapshot.column()
+            || self.descriptor.spec != self.snapshot.descriptor()
+        {
+            return Err(index_error("Stale or foreign committed Decimal index cache"));
+        }
+        Ok(())
+    }
 }
 
 impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
@@ -82,7 +97,8 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         if snapshot.descriptor() != descriptor.spec {
             return Err(index_error("Decimal catalog descriptor differs from its owning column"));
         }
-        Ok(Some(DecimalCatalog { descriptor, snapshot }))
+        let revision = self.transaction_manager.latest_committed_tx_id().max(snapshot_id);
+        Ok(Some(DecimalCatalog { descriptor, snapshot, revision }))
     }
 }
 

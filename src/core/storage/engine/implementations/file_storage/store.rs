@@ -303,10 +303,19 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
         snapshot_id: u64,
         committed_ids: &HashSet<u64>,
     ) -> Result<Option<Vec<u8>>, OxidbError> {
+        Ok(self.borrowed_visible_value(key, snapshot_id, committed_ids)?.cloned())
+    }
+
+    fn borrowed_visible_value(
+        &self,
+        key: &Vec<u8>,
+        snapshot_id: u64,
+        committed_ids: &HashSet<u64>,
+    ) -> Result<Option<&Vec<u8>>, OxidbError> {
         Ok(self
             .cache
             .get(key)
-            .and_then(|versions| visible_version(versions, snapshot_id, committed_ids).cloned()))
+            .and_then(|versions| visible_version(versions, snapshot_id, committed_ids)))
     }
 
     fn delete(

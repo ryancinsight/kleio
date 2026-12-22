@@ -48,6 +48,10 @@ fn file_scan_and_lookup_agree_on_creators_and_expirations() {
                 store.get(key, reader, &committed).expect("point lookup"),
                 expected.get(key).cloned()
             );
+            assert_eq!(
+                store.borrowed_visible_value(key, reader, &committed).expect("borrowed point"),
+                expected.get(key)
+            );
         }
     }
 }
