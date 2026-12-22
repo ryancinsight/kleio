@@ -212,7 +212,7 @@ fn decimal_snapshot_temp_env_worker() {
     })
     .unwrap();
     // Callback must never return in this guarded worker.
-    panic!("Synthetic live snapshot worker returned");
+    std::process::exit(1);
 }
 
 #[test]
