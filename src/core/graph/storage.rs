@@ -912,19 +912,17 @@ mod tests {
         let path = temp_dir.path().join("graph.db");
         std::fs::write(&path, original).unwrap();
 
-        match PersistentGraphStore::new(&path) {
-            Err(OxidbError::Storage(message)) => {
-                assert!(message.starts_with("Failed to deserialize graph data:"));
-            }
-            Err(error) => panic!("unexpected error: {error}"),
-            Ok(mut store) => {
-                // This branch independently demonstrates the old data-loss behavior.
-                store.add_node(GraphData::new("replacement".to_string())).unwrap();
-                store.flush().unwrap();
-                assert_eq!(std::fs::read(&path).unwrap(), original, "existing bytes were replaced");
-                panic!("invalid existing graph was accepted");
-            }
+        let mut result = PersistentGraphStore::new(&path);
+        if let Ok(store) = &mut result {
+            // This branch independently demonstrates the old data-loss behavior.
+            store.add_node(GraphData::new("replacement".to_string())).unwrap();
+            store.flush().unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), original, "existing bytes were replaced");
         }
+        assert!(matches!(
+            result.unwrap_err(),
+            OxidbError::Storage(message) if message.starts_with("Failed to deserialize graph data:")
+        ));
         assert_eq!(std::fs::read(&path).unwrap(), original);
     }
 
