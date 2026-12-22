@@ -43,6 +43,8 @@ pub struct WalWriter {
     config: WalWriterConfig,
     /// Timestamp of the last flush operation
     last_flush_time: Option<Instant>,
+    #[cfg(test)]
+    test_now: Option<Instant>,
 }
 
 impl WalWriter {
@@ -57,7 +59,24 @@ impl WalWriter {
         let last_flush_time =
             if config.flush_interval_ms.is_some() { Some(Instant::now()) } else { None };
 
-        Self { buffer: Vec::new(), wal_file_path, config, last_flush_time }
+        Self {
+            buffer: Vec::new(),
+            wal_file_path,
+            config,
+            last_flush_time,
+            #[cfg(test)]
+            test_now: None,
+        }
+    }
+
+    // Test-only clock state is compiled out of production.
+    #[inline]
+    fn now(&self) -> Instant {
+        #[cfg(test)]
+        if let Some(now) = self.test_now {
+            return now;
+        }
+        Instant::now()
     }
 
     /// Add a log record to the buffer and optionally trigger a flush.
@@ -167,7 +186,7 @@ impl WalWriter {
 
         // Clear buffer and update flush time
         self.buffer.clear();
-        self.last_flush_time = Some(Instant::now());
+        self.last_flush_time = Some(self.now());
 
         Ok(())
     }
@@ -200,7 +219,7 @@ impl WalWriter {
     fn is_periodic_flush_due(&self) -> bool {
         self.config.flush_interval_ms.is_some_and(|interval_ms| {
             self.last_flush_time.is_none_or(|last_flush| {
-                let elapsed_ms = last_flush.elapsed().as_millis();
+                let elapsed_ms = self.now().saturating_duration_since(last_flush).as_millis();
                 elapsed_ms >= u128::from(interval_ms)
             })
         })
@@ -215,8 +234,15 @@ mod tests {
     use std::fs::{self, File};
     use std::io::{BufReader, Read};
     use std::path::Path;
-    use std::thread; // For testing periodic flush
-    use std::time::Duration as StdDuration; // For testing periodic flush
+    use std::time::Duration as StdDuration;
+
+    fn deterministic_clock(writer: &mut WalWriter) {
+        writer.test_now = Some(writer.last_flush_time.unwrap_or_else(Instant::now));
+    }
+
+    fn advance_clock(writer: &mut WalWriter, milliseconds: u64) {
+        writer.test_now = Some(writer.test_now.unwrap() + StdDuration::from_millis(milliseconds));
+    }
 
     // Helper function to clean up test files
     fn cleanup_file(path: &Path) {
@@ -636,6 +662,7 @@ mod tests {
             WalWriterConfig { max_buffer_size: 100, flush_interval_ms: Some(flush_interval_ms) };
 
         let mut writer = WalWriter::new(test_file_path.clone(), config);
+        deterministic_clock(&mut writer);
         let initial_last_flush_time = writer.last_flush_time;
         assert!(initial_last_flush_time.is_some(), "last_flush_time should be set at init");
 
@@ -656,7 +683,7 @@ mod tests {
         assert_eq!(writer.last_flush_time, initial_last_flush_time);
 
         // Wait for longer than the flush interval
-        thread::sleep(StdDuration::from_millis(flush_interval_ms + 50)); // Wait a bit longer
+        advance_clock(&mut writer, flush_interval_ms + 50);
 
         // Add another record. This add_record call should notice the interval has passed and trigger a flush.
         // The flush will include record1 (already in buffer) and record2 (being added).
@@ -697,6 +724,7 @@ mod tests {
         let config = WalWriterConfig { max_buffer_size: 100, flush_interval_ms: None };
 
         let mut writer = WalWriter::new(test_file_path.clone(), config);
+        deterministic_clock(&mut writer);
         assert!(
             writer.last_flush_time.is_none(),
             "last_flush_time should be None when interval is None"
@@ -713,10 +741,12 @@ mod tests {
         assert!(writer.add_record(&record1.clone()).is_ok());
         assert_eq!(writer.buffer.len(), 1);
 
-        thread::sleep(StdDuration::from_millis(100)); // Wait for some time
+        advance_clock(&mut writer, 100);
+        let record2 = LogRecord::BeginTransaction { lsn: next_lsn(), tx_id: TransactionId(501) };
+        writer.add_record(&record2).unwrap();
 
-        // No flush should occur as periodic flush is disabled
-        assert_eq!(writer.buffer.len(), 1, "Buffer should still contain the record");
+        // Even a later arrival cannot trigger a disabled interval.
+        assert_eq!(writer.buffer.len(), 2);
         assert!(!test_file_path.exists(), "WAL file should not exist");
 
         // Explicit flush to write record and clean up
@@ -725,8 +755,9 @@ mod tests {
         assert!(test_file_path.exists());
         let records_from_file =
             read_records_from_file(&test_file_path).expect("Failed to read records");
-        assert_eq!(records_from_file.len(), 1);
+        assert_eq!(records_from_file.len(), 2);
         assert_eq!(records_from_file[0], record1);
+        assert_eq!(records_from_file[1], record2);
 
         cleanup_file(&test_file_path);
     }
@@ -835,6 +866,7 @@ mod tests {
         // interval_ms = 0 means elapsed time will always be >= 0.
         let config = WalWriterConfig { max_buffer_size: 100, flush_interval_ms: Some(0) };
         let mut writer = WalWriter::new(test_file_path.clone(), config);
+        deterministic_clock(&mut writer);
         let mut lsn_counter: u64 = 0;
         let mut next_lsn = || {
             let current = lsn_counter;
@@ -843,8 +875,6 @@ mod tests {
         };
 
         let record1 = LogRecord::BeginTransaction { lsn: next_lsn(), tx_id: TransactionId(800) };
-        // Sleep a tiny bit to ensure elapsed time > 0, though Instant::now() should differ.
-        thread::sleep(StdDuration::from_micros(10));
         assert!(writer.add_record(&record1).is_ok());
         assert!(
             writer.buffer.is_empty(),
@@ -859,7 +889,6 @@ mod tests {
         cleanup_file(&test_file_path);
 
         let record2 = LogRecord::BeginTransaction { lsn: next_lsn(), tx_id: TransactionId(801) };
-        thread::sleep(StdDuration::from_micros(10));
         assert!(writer.add_record(&record2).is_ok());
         assert!(
             writer.buffer.is_empty(),
@@ -881,6 +910,7 @@ mod tests {
         let config =
             WalWriterConfig { max_buffer_size: 100, flush_interval_ms: Some(flush_interval_ms) };
         let mut writer = WalWriter::new(test_file_path.clone(), config);
+        deterministic_clock(&mut writer);
         let mut lsn_counter: u64 = 0;
         let mut next_lsn = || {
             let current = lsn_counter;
@@ -894,15 +924,16 @@ mod tests {
 
         // Add records quickly
         assert!(writer.add_record(&record1.clone()).is_ok()); // last_flush_time updated at init
-        thread::sleep(StdDuration::from_millis(flush_interval_ms / 3));
+        advance_clock(&mut writer, flush_interval_ms / 3);
         assert!(writer.add_record(&record2.clone()).is_ok()); // Should not flush yet
-        thread::sleep(StdDuration::from_millis(flush_interval_ms / 3));
+        advance_clock(&mut writer, flush_interval_ms - 1 - flush_interval_ms / 3);
         assert!(writer.add_record(&record3.clone()).is_ok()); // Should not flush yet
 
         assert_eq!(writer.buffer.len(), 3, "Buffer should have 3 records before periodic flush");
 
-        // Wait for periodic flush to trigger
-        thread::sleep(StdDuration::from_millis(flush_interval_ms * 2)); // Ensure time passes for flush
+        // The boundary is inclusive: an arrival at interval - 1 stays buffered; at interval it flushes.
+        advance_clock(&mut writer, 1);
+        assert!(!test_file_path.exists());
 
         // Add another record to trigger the check
         let record4 = LogRecord::BeginTransaction { lsn: next_lsn(), tx_id: TransactionId(903) };
@@ -937,6 +968,7 @@ mod tests {
         let config =
             WalWriterConfig { max_buffer_size: 100, flush_interval_ms: Some(flush_interval_ms) };
         let mut writer = WalWriter::new(test_file_path.clone(), config);
+        deterministic_clock(&mut writer);
         let mut lsn_counter: u64 = 0;
         let mut next_lsn = || {
             let current = lsn_counter;
@@ -952,7 +984,7 @@ mod tests {
         // No flush yet, so last_flush_time should be from init
         assert_eq!(writer.last_flush_time, initial_last_flush_time);
 
-        thread::sleep(StdDuration::from_millis(flush_interval_ms + 50));
+        advance_clock(&mut writer, flush_interval_ms + 50);
 
         let record2 = LogRecord::BeginTransaction { lsn: next_lsn(), tx_id: TransactionId(1001) };
         // This add_record will add record2 to buffer, then trigger flush of [record1, record2].
@@ -975,7 +1007,7 @@ mod tests {
         cleanup_file(&test_file_path); // Clear file for next check
 
         let last_flush_time_after_r1_r2_flush = writer.last_flush_time;
-        thread::sleep(StdDuration::from_millis(flush_interval_ms + 50));
+        advance_clock(&mut writer, flush_interval_ms + 50);
 
         let record3 = LogRecord::BeginTransaction { lsn: next_lsn(), tx_id: TransactionId(1002) };
         // This add_record will add record3 to buffer, then trigger flush of [record3].
@@ -1003,6 +1035,7 @@ mod tests {
         let config =
             WalWriterConfig { max_buffer_size: 100, flush_interval_ms: Some(flush_interval_ms) };
         let mut writer = WalWriter::new(test_file_path.clone(), config);
+        deterministic_clock(&mut writer);
         let mut lsn_counter: u64 = 0;
         let mut next_lsn = || {
             let current = lsn_counter;
@@ -1012,11 +1045,11 @@ mod tests {
 
         let record1 = LogRecord::BeginTransaction { lsn: next_lsn(), tx_id: TransactionId(1100) };
         assert!(writer.add_record(&record1).is_ok());
-        let time_after_record1 = Instant::now();
+        let time_after_record1 = writer.now();
         writer.last_flush_time = Some(time_after_record1); // Simulate this was the last flush time
 
         // Wait for a duration less than the interval, then commit
-        thread::sleep(StdDuration::from_millis(flush_interval_ms / 2));
+        advance_clock(&mut writer, flush_interval_ms / 2);
 
         let LogRecord::BeginTransaction { lsn: prev_lsn_for_commit, .. } = record1 else {
             assert!(false, "Expected BeginTransaction record for record1");
@@ -1044,8 +1077,16 @@ mod tests {
 
         let last_flush_after_commit = writer.last_flush_time.unwrap();
 
-        // Wait past original periodic interval.
-        thread::sleep(StdDuration::from_millis(flush_interval_ms * 2)); // Ensure enough time for periodic if it were to happen
+        // The original deadline has elapsed, but commit moved the deadline.
+        advance_clock(&mut writer, flush_interval_ms / 2);
+        let buffered = LogRecord::BeginTransaction { lsn: next_lsn(), tx_id: TransactionId(1102) };
+        writer.add_record(&buffered).unwrap();
+        assert_eq!(writer.buffer.len(), 1);
+        assert_eq!(writer.last_flush_time, Some(last_flush_after_commit));
+        assert_eq!(read_records_from_file(&test_file_path).unwrap().len(), 2);
+
+        // Exactly one interval after the commit, the next arrival flushes both.
+        advance_clock(&mut writer, flush_interval_ms / 2);
         let record_after_wait =
             LogRecord::BeginTransaction { lsn: next_lsn(), tx_id: TransactionId(1101) };
 
@@ -1064,13 +1105,14 @@ mod tests {
         // Verify record_after_wait was flushed
         let records_after_wait_flush =
             read_records_from_file(&test_file_path).expect("Read failed after wait");
-        // The file initially had record1 & record_commit. Now record_after_wait is appended.
+        // The file initially had record1 and record_commit. Append both new arrivals.
         assert_eq!(
             records_after_wait_flush.len(),
-            3,
-            "File should contain record1, commit, and record_after_wait"
+            4,
+            "File should contain the committed records and both new arrivals"
         );
-        assert_eq!(records_after_wait_flush[2], record_after_wait);
+        assert_eq!(records_after_wait_flush[2], buffered);
+        assert_eq!(records_after_wait_flush[3], record_after_wait);
 
         cleanup_file(&test_file_path);
     }
@@ -1083,6 +1125,7 @@ mod tests {
         let config =
             WalWriterConfig { max_buffer_size: 100, flush_interval_ms: Some(flush_interval_ms) };
         let mut writer = WalWriter::new(test_file_path.clone(), config);
+        deterministic_clock(&mut writer);
         let mut lsn_counter: u64 = 0;
         let mut next_lsn = || {
             let current = lsn_counter;
@@ -1095,10 +1138,9 @@ mod tests {
         let time_after_record1_add = writer.last_flush_time.unwrap_or_else(Instant::now);
 
         // Wait for periodic flush to be due
-        thread::sleep(StdDuration::from_millis(flush_interval_ms + 50));
+        advance_clock(&mut writer, flush_interval_ms + 50);
 
-        // Adding a commit record now. The periodic flush should trigger first for record1.
-        // Then the commit record is added and immediately flushed because it's a commit.
+        // A commit takes priority even if periodic flushing is due; both records flush together.
         let LogRecord::BeginTransaction { lsn: prev_lsn_for_commit2, .. } = record1 else {
             assert!(false, "Expected BeginTransaction record for record1");
             unreachable!()
@@ -1110,7 +1152,7 @@ mod tests {
         };
         assert!(writer.add_record(&record_commit).is_ok(), "Add record commit failed");
 
-        // After periodic flush (for record1) and then commit flush (for record_commit)
+        // One commit-triggered flush includes both records.
         assert!(writer.buffer.is_empty(), "Buffer should be empty");
         assert!(test_file_path.exists(), "WAL file should exist");
         assert!(
@@ -1123,7 +1165,7 @@ mod tests {
         assert_eq!(
             flushed_records.len(),
             2,
-            "Should have flushed record1 (periodic) and then record_commit (commit)"
+            "Should have flushed record1 and record_commit together"
         );
         assert_eq!(flushed_records[0], record1);
         assert_eq!(flushed_records[1], record_commit);
@@ -1137,6 +1179,7 @@ mod tests {
         cleanup_file(&test_file_path);
         let config = WalWriterConfig { max_buffer_size: 2, flush_interval_ms: Some(100_000) }; // Long interval
         let mut writer = WalWriter::new(test_file_path.clone(), config);
+        deterministic_clock(&mut writer);
         let initial_last_flush_time = writer.last_flush_time;
         assert!(initial_last_flush_time.is_some());
 
@@ -1158,6 +1201,7 @@ mod tests {
             "last_flush_time should not change before flush condition met"
         );
 
+        advance_clock(&mut writer, 1);
         writer
             .add_record(&LogRecord::BeginTransaction {
                 lsn: next_lsn(),
@@ -1179,6 +1223,7 @@ mod tests {
         cleanup_file(&test_file_path);
         let config = WalWriterConfig { max_buffer_size: 100, flush_interval_ms: Some(100_000) }; // Long interval
         let mut writer = WalWriter::new(test_file_path.clone(), config);
+        deterministic_clock(&mut writer);
         let initial_last_flush_time = writer.last_flush_time;
         assert!(initial_last_flush_time.is_some());
 
@@ -1205,6 +1250,7 @@ mod tests {
             tx_id: TransactionId(1400),
             prev_lsn: prev_lsn_for_commit3,
         };
+        advance_clock(&mut writer, 1);
         writer.add_record(&record_commit).unwrap(); // Triggers commit-based flush
         assert!(
             writer.last_flush_time > initial_last_flush_time,
