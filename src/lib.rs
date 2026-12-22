@@ -100,22 +100,21 @@
 //!
 //! ## Quick Start
 //!
-//! ```no_run
-//! use kleio::api::Connection;
+//! ```rust
+//! use kleio::{Connection, QueryResult, Value};
 //!
 //! # fn main() -> Result<(), Box<dyn std::error::Error>> {
-//! // Open a database connection
-//! let conn = Connection::open("my_database.db")?;
+//! // Use an isolated database; the directory lives as long as the connection.
+//! let directory = tempfile::tempdir()?;
+//! let mut conn = Connection::open(directory.path().join("my_database.db"))?;
 //!
-//! // Create a table
 //! conn.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT, age INTEGER)")?;
+//! conn.execute("INSERT INTO users VALUES (1, 'Alice', 30)")?;
 //!
-//! // Insert data
-//! conn.execute("INSERT INTO users (name, age) VALUES ('Alice', 30)")?;
-//!
-//! // Query data
-//! let result = conn.query("SELECT * FROM users WHERE age > 25")?;
-//!
+//! let QueryResult::Data(result) = conn.query("SELECT name FROM users WHERE age > 25")? else {
+//!     return Err("expected query rows".into());
+//! };
+//! assert_eq!(result.rows[0].values, vec![Value::Text("Alice".into())]);
 //! # Ok(())
 //! # }
 //! ```

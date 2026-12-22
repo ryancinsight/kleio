@@ -218,15 +218,18 @@ impl Connection {
     ///
     /// # Examples
     ///
-    /// ```no_run
-    /// # use kleio::Connection;
-    /// # use kleio::Config;
+    /// ```rust
+    /// use kleio::{Connection, QueryResult, Value};
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// let mut conn = Connection::new(Config::default())?;
-    /// let result = conn.query("SELECT * FROM users WHERE age > 18")?;
-    /// for row in result.rows {
-    ///     println!("{:?}", row);
-    /// }
+    /// let directory = tempfile::tempdir()?;
+    /// let mut conn = Connection::open(directory.path().join("query.db"))?;
+    /// conn.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, age INTEGER)")?;
+    /// conn.execute("INSERT INTO users VALUES (1, 25), (2, 16)")?;
+    /// let QueryResult::Data(result) = conn.query("SELECT id FROM users WHERE age > 18")? else {
+    ///     return Err("expected query rows".into());
+    /// };
+    /// assert_eq!(result.rows.len(), 1);
+    /// assert_eq!(result.rows[0].values, vec![Value::Integer(1)]);
     /// # Ok(())
     /// # }
     /// ```
@@ -298,17 +301,18 @@ impl Connection {
 
     /// Execute a SQL statement that modifies the database.
     ///
-    /// Returns the number of rows affected by the operation.
+    /// Returns a query result; use its `row_count` method for affected rows.
     ///
     /// # Examples
     ///
-    /// ```no_run
-    /// # use kleio::Connection;
-    /// # use kleio::Config;
+    /// ```rust
+    /// use kleio::Connection;
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// let mut conn = Connection::new(Config::default())?;
-    /// let affected = conn.execute("INSERT INTO users (name, age) VALUES ('Alice', 25)")?;
-    /// println!("Inserted {} rows", affected);
+    /// let directory = tempfile::tempdir()?;
+    /// let mut conn = Connection::open(directory.path().join("execute.db"))?;
+    /// conn.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")?;
+    /// let result = conn.execute("INSERT INTO users VALUES (1, 'Alice')")?;
+    /// assert_eq!(result.row_count(), 1);
     /// # Ok(())
     /// # }
     /// ```
@@ -540,14 +544,17 @@ impl Connection {
     ///
     /// # Examples
     ///
-    /// ```no_run
-    /// # use kleio::Connection;
-    /// # use kleio::Config;
+    /// ```rust
+    /// use kleio::{Connection, Value};
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// let mut conn = Connection::new(Config::default())?;
-    /// if let Some(row) = conn.query_first("SELECT * FROM users WHERE id = 1")? {
-    ///     println!("Found user: {:?}", row);
-    /// }
+    /// let directory = tempfile::tempdir()?;
+    /// let mut conn = Connection::open(directory.path().join("first.db"))?;
+    /// conn.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")?;
+    /// conn.execute("INSERT INTO users VALUES (1, 'Alice')")?;
+    /// let row = conn.query_first("SELECT name FROM users WHERE id = 1")?
+    ///     .ok_or("expected one row")?;
+    /// assert_eq!(row.values, vec![Value::Text("Alice".into())]);
+    /// assert!(conn.query_first("SELECT name FROM users WHERE id = 2")?.is_none());
     /// # Ok(())
     /// # }
     /// ```
@@ -563,15 +570,17 @@ impl Connection {
     ///
     /// # Examples
     ///
-    /// ```no_run
-    /// # use kleio::Connection;
-    /// # use kleio::Config;
+    /// ```rust
+    /// use kleio::{Connection, Value};
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// let mut conn = Connection::new(Config::default())?;
-    /// let rows = conn.query_all("SELECT * FROM users")?;
-    /// for row in rows {
-    ///     println!("{:?}", row);
-    /// }
+    /// let directory = tempfile::tempdir()?;
+    /// let mut conn = Connection::open(directory.path().join("all.db"))?;
+    /// conn.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")?;
+    /// conn.execute("INSERT INTO users VALUES (1, 'Alice'), (2, 'Bob')")?;
+    /// let rows = conn.query_all("SELECT id FROM users")?;
+    /// assert_eq!(rows.len(), 2);
+    /// assert!(rows.iter().any(|row| row.values == vec![Value::Integer(1)]));
+    /// assert!(rows.iter().any(|row| row.values == vec![Value::Integer(2)]));
     /// # Ok(())
     /// # }
     /// ```
