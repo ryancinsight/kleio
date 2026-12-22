@@ -34,6 +34,7 @@ async-trait = "0.1"
 rand = "0.8"
 regex = "1.10"
 chrono = { version = "0.4", features = ["serde"] }
+tempfile = "3.20"
 
 # Platform-specific dependencies
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
@@ -52,7 +53,6 @@ reqwest = { version = "0.11", features = ["json"], default-features = false }
 uuid = { version = "1.8.0", features = ["v4", "js"] }
 
 [dev-dependencies]
-tempfile = "3.8" # Or a more recent compatible version
 approx = "0.5" # For floating point comparisons in tests
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] } # For async tests
 criterion = { version = "0.5", features = ["html_reports"] } # For benchmarking

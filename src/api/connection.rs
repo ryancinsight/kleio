@@ -35,6 +35,8 @@ pub struct Connection {
     executor: QueryExecutor<SimpleFileKvStore>,
     /// Performance monitoring context
     performance: PerformanceContext,
+    // Drop after the executor has closed/checkpointed its private store.
+    _temporary_directory: Option<tempfile::TempDir>,
 }
 
 // Helper function to convert DataType to Value
@@ -147,28 +149,31 @@ impl Connection {
         let store = SimpleFileKvStore::open_wal_only(&path.join("rows.db"), lease)?;
         let log_manager = Arc::new(LogManager::with_next_lsn(store.recovered_lsn()));
         let executor = QueryExecutor::new_external(store, path.join("indexes"), log_manager)?;
-        Ok(Self { executor, performance: PerformanceContext::new() })
+        Ok(Self { executor, performance: PerformanceContext::new(), _temporary_directory: None })
     }
-    /// Opens a new in-memory database connection.
+    /// Opens a new ephemeral database backed by an owned temporary directory.
+    ///
+    /// Each connection has independent row, index and WAL paths. Despite the
+    /// historical name, this is file-backed storage, not a memory-only engine.
+    /// The directory is removed on normal drop (best effort; a process crash
+    /// may leave temporary files but later connections never reuse them).
     ///
     /// # Errors
-    /// Returns `OxidbError` if:
-    /// - Temporary file creation fails
-    /// - Storage engine initialization fails
-    /// - Memory allocation for database structures fails
+    /// Returns `OxidbError` if the temporary directory or storage engine
+    /// cannot be initialized.
     pub fn open_in_memory() -> Result<Self, OxidbError> {
-        let mut config = Config::default();
-
-        // Use a unique temporary file path to avoid conflicts between concurrent tests
-        use std::sync::atomic::{AtomicU64, Ordering};
-        /// Counter for generating unique database file names in tests
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let unique_id = COUNTER.fetch_add(1, Ordering::SeqCst);
-
-        let temp_db_name = format!("temp_oxidb_{}_{}.db", std::process::id(), unique_id);
-        config.database_file = std::path::PathBuf::from(temp_db_name);
-
-        Self::new_with_config(&config)
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("kleio-ephemeral-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Use owner-only access at creation, not a later chmod.
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let directory = builder.tempdir()?;
+        let mut connection = Self::open(directory.path().join("rows.db"))?;
+        connection._temporary_directory = Some(directory);
+        Ok(connection)
     }
 
     /// Creates a connection with a specific config (internal helper)
@@ -184,7 +189,7 @@ impl Connection {
         let executor = QueryExecutor::new(store, config.index_path(), tm_wal_writer, log_manager)?;
         let performance = PerformanceContext::new();
 
-        Ok(Self { executor, performance })
+        Ok(Self { executor, performance, _temporary_directory: None })
     }
 
     /// Enables performance monitoring for this connection.
@@ -707,6 +712,50 @@ mod tests {
             .row_count(),
             0
         );
+        Ok(())
+    }
+
+    #[test]
+    fn ephemeral_connections_own_distinct_paths_and_clean_up_after_close() -> Result<(), OxidbError>
+    {
+        let mut first = Connection::open_in_memory()?;
+        let mut second = Connection::open_in_memory()?;
+        let first_dir = first._temporary_directory.as_ref().unwrap().path().to_owned();
+        let second_dir = second._temporary_directory.as_ref().unwrap().path().to_owned();
+        assert_ne!(first_dir, second_dir);
+        for (conn, label) in [(&mut first, "first"), (&mut second, "second")] {
+            conn.execute("CREATE TABLE same_table (id INTEGER PRIMARY KEY,name TEXT)")?;
+            conn.execute_with_params(
+                "INSERT INTO same_table VALUES (?,?)",
+                &[Value::Integer(1), Value::Text(label.into())],
+            )?;
+            conn.persist()?;
+        }
+        for (dir, conn, label) in
+            [(&first_dir, &mut first, "first"), (&second_dir, &mut second, "second")]
+        {
+            assert_eq!(conn.executor.store.read().unwrap().file_path(), dir.join("rows.db"));
+            assert!(dir.join("rows.db.wal").is_file());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(std::fs::metadata(dir)?.permissions().mode() & 0o077, 0);
+            }
+            assert!(dir.join("oxidb_indexes").is_dir());
+            assert_eq!(
+                conn.query_all("SELECT name FROM same_table WHERE id=1")?[0].values,
+                vec![Value::Text(label.into())]
+            );
+        }
+        drop(first);
+        assert!(!first_dir.exists());
+        assert!(second_dir.exists());
+        assert_eq!(
+            second.query_all("SELECT name FROM same_table WHERE id=1")?[0].values,
+            vec![Value::Text("second".into())]
+        );
+        drop(second);
+        assert!(!second_dir.exists());
         Ok(())
     }
 
