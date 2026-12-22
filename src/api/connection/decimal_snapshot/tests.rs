@@ -179,34 +179,48 @@ fn decimal_snapshot_temp_env_worker() {
     let Some(raw) = std::env::var_os("KLEIO_SYNTHETIC_DECIMAL_SNAPSHOT_PROFILE") else {
         return;
     };
-    let path = std::path::PathBuf::from(raw);
-    let parent = path.parent().unwrap();
-    assert_eq!(path.file_name().unwrap(), "profile");
-    assert!(parent.file_name().unwrap().to_string_lossy().starts_with("kleio-snapshot-env-"));
+    let Ok(nonce) = std::env::var("KLEIO_SYNTHETIC_DECIMAL_SNAPSHOT_NONCE") else {
+        return;
+    };
+    let raw_path = std::path::PathBuf::from(raw);
+    let parent = raw_path.parent().unwrap();
+    assert_eq!(raw_path.file_name().unwrap(), "profile");
+    assert!(nonce.starts_with("kleio-snapshot-env-"));
+    assert_eq!(parent.file_name().unwrap(), nonce.as_str());
     let marker = parent.join("fixture-marker");
     assert!(std::fs::symlink_metadata(&marker).unwrap().file_type().is_file());
-    assert_eq!(std::fs::read(&marker).unwrap(), b"synthetic leased snapshot environment v1");
-    assert!(path.join("manifest").is_file());
+    assert_eq!(std::fs::read(&marker).unwrap(), nonce.as_bytes());
+    assert!(std::fs::symlink_metadata(&raw_path).unwrap().file_type().is_dir());
+    let path = raw_path.canonicalize().unwrap();
+    assert_eq!(path, parent.canonicalize().unwrap().join("profile"));
+    assert_eq!(std::env::temp_dir().canonicalize().unwrap(), path);
+    for name in ["TEMP", "TMP", "TMPDIR"] {
+        let configured = std::path::PathBuf::from(std::env::var_os(name).unwrap());
+        assert_eq!(configured.canonicalize().unwrap(), path);
+    }
+    assert_eq!(std::fs::read(path.join("manifest")).unwrap(), b"KLEIO_SQL_TX_V2_DECIMAL\n");
     let before = std::fs::read(path.join("rows.db.wal")).unwrap();
     let mut db = Connection::open_decimal_transactional(&path).unwrap();
-    db.with_decimal_index_snapshot("samples", "amount", false, |snapshot| {
+    db.with_decimal_index_snapshot::<()>("samples", "amount", false, |snapshot| {
         assert_eq!(snapshot.lookup(DecimalIndexComparison::Eq, Some(decimal("1")))?, vec![1, 2]);
-        Ok(())
+        assert_eq!(std::fs::read(path.join("rows.db.wal")).unwrap(), before);
+        // Exit INSIDE the live callback: neither the connection nor the
+        // snapshot may run a destructor. A temp-file-backed alternative
+        // would leave its live scratch artifact inside the profile.
+        eprintln!("SYNTHETIC LIVE SNAPSHOT WORKER VERIFIED");
+        std::process::exit(0);
     })
     .unwrap();
-    assert_eq!(std::fs::read(path.join("rows.db.wal")).unwrap(), before);
-    // Deliberately skip all normal destructors. The derived snapshot has no
-    // file or directory to strand, even when system TEMP is the DB directory.
-    eprintln!("SYNTHETIC SNAPSHOT WORKER VERIFIED");
-    std::process::exit(0);
+    // Callback must never return in this guarded worker.
+    panic!("Synthetic live snapshot worker returned");
 }
 
 #[test]
 fn custom_temp_inside_profile_does_not_create_snapshot_sidecars() {
     let dir = tempfile::Builder::new().prefix("kleio-snapshot-env-").tempdir().unwrap();
     let path = dir.path().join("profile");
-    std::fs::write(dir.path().join("fixture-marker"), b"synthetic leased snapshot environment v1")
-        .unwrap();
+    let nonce = dir.path().file_name().unwrap().to_str().unwrap().to_owned();
+    std::fs::write(dir.path().join("fixture-marker"), nonce.as_bytes()).unwrap();
     let mut db = Connection::open_decimal_transactional(&path).unwrap();
     db.execute("CREATE TABLE samples (id INTEGER PRIMARY KEY,amount DECIMAL(20,4))").unwrap();
     db.execute("INSERT INTO samples VALUES (1,1.0000),(2,1.0000)").unwrap();
@@ -229,13 +243,16 @@ fn custom_temp_inside_profile_does_not_create_snapshot_sidecars() {
             "--nocapture",
         ])
         .env("KLEIO_SYNTHETIC_DECIMAL_SNAPSHOT_PROFILE", &path)
+        .env("KLEIO_SYNTHETIC_DECIMAL_SNAPSHOT_NONCE", &nonce)
         .env("TEMP", &path)
         .env("TMP", &path)
         .env("TMPDIR", &path)
         .output()
         .unwrap();
     assert!(output.status.success(), "{output:?}");
-    assert!(String::from_utf8_lossy(&output.stderr).contains("SYNTHETIC SNAPSHOT WORKER VERIFIED"));
+    assert!(
+        String::from_utf8_lossy(&output.stderr).contains("SYNTHETIC LIVE SNAPSHOT WORKER VERIFIED")
+    );
     assert_eq!(listing(), before);
     assert_eq!(std::fs::read(path.join("rows.db.wal")).unwrap(), wal);
     let mut db = Connection::open_decimal_transactional(&path).unwrap();
