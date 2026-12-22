@@ -424,3 +424,74 @@ fn named_sql_selectivity_curve() {
         }
     }
 }
+
+#[test]
+#[ignore = "manual same-runner release mutation benchmark, synthetic leased v3"]
+fn named_sql_indexed_mutation_vs_scan() {
+    use kleio::QueryResult;
+    let dir = tempfile::tempdir().unwrap();
+    let mut db =
+        Connection::open_indexed_decimal_transactional(dir.path().join("profile")).unwrap();
+    let amount =
+        |id: i64| Value::Decimal(Decimal::from_coefficient(i128::from(id) * 10_000, 4).unwrap());
+    db.execute("CREATE TABLE samples (id INTEGER PRIMARY KEY,amount DECIMAL(20,4),memo TEXT)")
+        .unwrap();
+    db.begin_transaction().unwrap();
+    for id in 0_i64..256 {
+        db.execute_with_params(
+            "INSERT INTO samples VALUES (?,?,?)",
+            &[Value::Integer(id), amount(id), Value::Text("seed".into())],
+        )
+        .unwrap();
+    }
+    db.commit().unwrap();
+    db.execute("CREATE INDEX AmountIndex ON samples (amount)").unwrap();
+    for threshold in [8_i64, 128, 192, 224] {
+        let query = format!("UPDATE samples SET memo='changed' WHERE amount<{threshold}");
+        let reset = format!("UPDATE samples SET memo='seed' WHERE amount<{threshold}");
+        let expected = (0..threshold).collect::<Vec<_>>();
+        for _ in 0..4 {
+            let (result, ns, allocs, bytes) = measure(|| db.execute(&query).unwrap());
+            assert_eq!(result, QueryResult::RowsAffected(threshold as u64));
+            let rows = db.query_all("SELECT id,amount,memo FROM samples").unwrap();
+            let mut changed = Vec::new();
+            for row in rows {
+                let id = match row.values[0] {
+                    Value::Integer(id) => id,
+                    _ => unreachable!(),
+                };
+                assert_eq!(row.values[1], amount(id));
+                if row.values[2] == Value::Text("changed".into()) {
+                    changed.push(id);
+                } else {
+                    assert_eq!(row.values[2], Value::Text("seed".into()));
+                }
+            }
+            changed.sort_unstable();
+            assert_eq!(changed, expected);
+            eprintln!("mutation mode=update{threshold} rows={threshold} ns={ns} allocation_calls={allocs} requested_bytes={bytes}");
+            assert_eq!(db.execute(&reset).unwrap(), QueryResult::RowsAffected(threshold as u64));
+        }
+    }
+    for _ in 0..4 {
+        let (result, ns, allocs, bytes) =
+            measure(|| db.execute("DELETE FROM samples WHERE amount<8").unwrap());
+        assert_eq!(result, QueryResult::RowsAffected(8));
+        assert!(db.query_all("SELECT id FROM samples WHERE amount<8").unwrap().is_empty());
+        assert_eq!(db.query_all("SELECT id FROM samples").unwrap().len(), 248);
+        eprintln!("mutation mode=delete8 rows=8 ns={ns} allocation_calls={allocs} requested_bytes={bytes}");
+        db.begin_transaction().unwrap();
+        for id in 0_i64..8 {
+            db.execute_with_params(
+                "INSERT INTO samples VALUES (?,?,?)",
+                &[Value::Integer(id), amount(id), Value::Text("seed".into())],
+            )
+            .unwrap();
+        }
+        db.commit().unwrap();
+    }
+    drop(db);
+    let mut db =
+        Connection::open_indexed_decimal_transactional(dir.path().join("profile")).unwrap();
+    assert_eq!(db.query_all("SELECT id FROM samples").unwrap().len(), 256);
+}
