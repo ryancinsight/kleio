@@ -1,4 +1,4 @@
-# Experimental transactional profile v1 (not legacy migration)
+# Experimental transactional profile v1
 
 `Connection::open_transactional(directory)` is an opt-in, append-only physical
 WAL profile for synthetic/local qualification. It is not an automatic upgrade
@@ -71,3 +71,15 @@ schemas, a non-first integer primary key, a value above 2^53, NULL, signed value
 and Unicode text. It verifies preservation and subsequent unique insertion in
 a reopened migrated profile. Malformed/foreign inputs must not create a
 destination root.
+## Legacy explicit transactions
+
+The transitional default API preserves the legacy zero-transaction
+autocommit records and snapshot format. Explicit nonzero DML writes and
+decisions now share the physical WAL; rollback restores the preceding rows
+and derived index entries. Explicit legacy CREATE/DROP and persistent index
+writes during an active transaction are rejected rather than producing an
+unrecoverable partial change. This is not a general legacy recovery upgrade:
+the default API has no enforced exclusive writer lease, and historical
+autocommit/secondary-index persistence is not proven to be authoritative.
+Use the detached reviewed-snapshot migration for the narrowly qualified
+leased profile. Do not read a concurrently written legacy database.
