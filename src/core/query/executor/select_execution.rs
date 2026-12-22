@@ -196,7 +196,15 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
         // Named Decimal indexes are read access paths only. Active
         // transaction queries still use the original execution tree for
         // read-your-writes semantics, and mutations never enter this seam.
-        if let Some(plan) = self.plan_named_decimal_read(&source_table_name, condition_opt.as_ref())
+        if self.decimal_catalog_mode
+            && matches!(&select_columns_spec, SelectColumnSpec::Specific(columns) if columns.is_empty())
+        {
+            return Err(OxidbError::SqlParsing(
+                "SELECT projection must contain at least one column".into(),
+            ));
+        }
+        if let Some(plan) =
+            self.plan_named_decimal_read(&source_table_name, condition_opt.as_ref())?
         {
             let mut rows = self.execute_named_decimal_read(
                 plan,

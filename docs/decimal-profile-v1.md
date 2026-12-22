@@ -332,12 +332,22 @@ shapes use the previous scan/primary-index planner. Unsupported shapes
 still reject before execution. It uses a borrowed point read under one
 store guard, verifies each canonical locator and the original shared SQL
 predicate, and projects rows using the same helper as the scan operator.
-Projection is validated even for no matches. Optional supported ORDER BY
+The exact numeric key windows from the shared codec also supply candidate
+cardinality without allocating primary keys. The planner uses an index
+only when the candidate count is at most 75% of the owning rows
+(including NULL), otherwise falling back to the existing scan before
+materializing any candidates. This conservative threshold is based on
+same-runner 1,024-row synthetic selectivity measurements (crossover around
+86%); it is a heuristic, not a guarantee of optimal choice for every workload.
+Indexed SQL streams the chosen borrowed locators directly, with no
+intermediate PK vector. Projection is validated even for no matches. Optional supported ORDER BY
 uses the same stable Decimal/NULL/PK sort; without an explicit tie-breaker
 SQL does not guarantee equal-key row order. A memory-only committed epoch
-revision and exact catalog identity check rejects a stale or foreign
-cache; missing or mismatched selected rows are errors, not silently
-discarded rows. The index returns at most 1,024 row locators, not a
+revision, per-leased-instance owner token and exact catalog identity
+check reject stale or foreign caches before even zero-hit or broad-scan
+decisions. The producing stamp and snapshot are one immutable capsule,
+not independently mutable fields. Missing or mismatched selected rows
+are errors, not silently discarded rows. The index returns at most 1,024 row locators, not a
 bound on total result bytes. UPDATE and DELETE do not route through
 this secondary-index access path. Inline UNIQUE, general index catalog,
 arbitrary SQL DDL, concurrent writer or arbitrary vendor parity is not claimed.

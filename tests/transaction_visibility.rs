@@ -55,3 +55,17 @@ fn file_scan_and_lookup_agree_on_creators_and_expirations() {
         }
     }
 }
+
+#[test]
+fn providers_without_borrowed_point_capability_fail_explicitly() {
+    use kleio::core::storage::engine::implementations::InMemoryKvStore;
+    let mut store = InMemoryKvStore::new();
+    let key = b"point".to_vec();
+    store.put(key.clone(), b"value".to_vec(), &Transaction::new(TransactionId(0)), 0).unwrap();
+    let committed = HashSet::new();
+    assert_eq!(store.get(&key, 0, &committed).unwrap(), Some(b"value".to_vec()));
+    assert!(matches!(
+        store.borrowed_visible_value(&key, 0, &committed),
+        Err(kleio::OxidbError::NotImplemented { .. })
+    ));
+}

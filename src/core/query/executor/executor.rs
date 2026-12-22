@@ -43,6 +43,8 @@ pub struct QueryExecutor<S: KeyValueStore<Vec<u8>, Vec<u8>>> {
     pub(crate) decimal_profile: bool,
     pub(crate) decimal_catalog_mode: bool,
     pub(crate) decimal_catalog: Option<super::decimal_catalog::DecimalCatalog>,
+    // Identity of this one leased executor, not a persisted index field.
+    decimal_catalog_owner: Option<Arc<()>>,
 }
 
 impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
@@ -130,6 +132,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
             decimal_profile,
             decimal_catalog_mode,
             decimal_catalog: None,
+            decimal_catalog_owner: decimal_catalog_mode.then(|| Arc::new(())),
         };
         executor.load_auto_increment_state()?;
         if physical_authority {
@@ -140,6 +143,12 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         }
         Ok(executor)
     }
+    pub(super) fn decimal_catalog_owner(&self) -> Result<&Arc<()>, OxidbError> {
+        self.decimal_catalog_owner.as_ref().ok_or_else(|| {
+            OxidbError::Storage("Decimal catalog lease identity is unavailable".into())
+        })
+    }
+
     /// Load auto-increment state from storage
     fn load_auto_increment_state(&mut self) -> Result<(), OxidbError> {
         // This is a placeholder - in a real implementation, this would

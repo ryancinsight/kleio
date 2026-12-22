@@ -243,6 +243,15 @@ impl SimpleFileKvStore {
     }
 
     #[cfg(test)]
+    pub(crate) fn replace_cache_entry_for_test(
+        &mut self,
+        key: Vec<u8>,
+        versions: Vec<VersionedValue<Vec<u8>>>,
+    ) -> Option<Vec<VersionedValue<Vec<u8>>>> {
+        self.cache.insert(key, versions)
+    }
+
+    #[cfg(test)]
     pub(crate) fn get_cache_entry_for_test(
         &self,
         key: &Vec<u8>,

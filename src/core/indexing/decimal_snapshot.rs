@@ -62,6 +62,20 @@ impl DecimalIndexSnapshot {
         comparison: DecimalIndexComparison,
         threshold: Option<Decimal>,
     ) -> Result<Vec<i64>, OxidbError> {
+        let selection = self.plan_lookup(comparison, threshold)?;
+        let mut result = Vec::new();
+        result.try_reserve_exact(selection.len()).map_err(index_error)?;
+        result.extend(selection.primary_keys());
+        Ok(result)
+    }
+
+    /// Resolve at most two index windows without allocating candidate keys.
+    /// Callers can inspect the exact cardinality before choosing an access path.
+    pub(crate) fn plan_lookup(
+        &self,
+        comparison: DecimalIndexComparison,
+        threshold: Option<Decimal>,
+    ) -> Result<DecimalLookup<'_>, OxidbError> {
         let codec = DecimalIndexKeyCodec::new(self.spec);
         let windows = codec.ranges(comparison, threshold).map_err(index_error)?.map(|range| {
             range.map(|range| {
@@ -70,13 +84,28 @@ impl DecimalIndexSnapshot {
                 (first, last)
             })
         });
-        let mut result = Vec::new();
         let count = windows.iter().flatten().map(|(first, last)| last - first).sum();
-        result.try_reserve_exact(count).map_err(index_error)?;
-        for (first, last) in windows.into_iter().flatten() {
-            result.extend(self.keys[first..last].iter().map(|(_, pk)| *pk));
-        }
-        Ok(result)
+        Ok(DecimalLookup { keys: &self.keys, windows, count })
+    }
+}
+
+/// Borrowed, allocation-free selection of exact numeric windows.
+pub(crate) struct DecimalLookup<'a> {
+    keys: &'a [([u8; 16], i64)],
+    windows: [Option<(usize, usize)>; 2],
+    count: usize,
+}
+
+impl DecimalLookup<'_> {
+    pub(crate) fn len(&self) -> usize {
+        self.count
+    }
+
+    pub(crate) fn primary_keys(&self) -> impl Iterator<Item = i64> + '_ {
+        self.windows
+            .iter()
+            .flatten()
+            .flat_map(|&(first, last)| self.keys[first..last].iter().map(|(_, pk)| *pk))
     }
 }
 

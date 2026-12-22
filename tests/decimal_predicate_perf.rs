@@ -369,3 +369,58 @@ fn named_sql_indexed_select_vs_scan() {
         }
     }
 }
+
+#[test]
+#[ignore = "manual same-runner selectivity curve, exact synthetic ordered rows"]
+fn named_sql_selectivity_curve() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut scan = Connection::open_decimal_transactional(dir.path().join("scan")).unwrap();
+    let mut indexed =
+        Connection::open_indexed_decimal_transactional(dir.path().join("indexed")).unwrap();
+    for db in [&mut scan, &mut indexed] {
+        db.execute("CREATE TABLE samples (id INTEGER PRIMARY KEY,amount DECIMAL(20,4),memo TEXT)")
+            .unwrap();
+        db.begin_transaction().unwrap();
+        for id in 0_i64..1024 {
+            let amount = if id % 64 == 1 {
+                Value::Null
+            } else {
+                Value::Decimal(Decimal::from_coefficient(i128::from(id) * 10_000, 4).unwrap())
+            };
+            db.execute_with_params(
+                "INSERT INTO samples VALUES (?,?,?)",
+                &[Value::Integer(id), amount, Value::Text(format!("memo-{id}"))],
+            )
+            .unwrap();
+        }
+        db.commit().unwrap();
+    }
+    indexed.execute("CREATE INDEX AmountIndex ON samples (amount)").unwrap();
+    for threshold in [32_i64, 128, 256, 512, 768, 896, 1024] {
+        let sql=format!("SELECT id,amount,memo FROM samples WHERE amount < {threshold} ORDER BY amount ASC,id ASC");
+        let expected: Vec<_> = (0..threshold).filter(|id| id % 64 != 1).collect();
+        let check = |rows: &[kleio::Row]| {
+            assert_eq!(rows.len(), expected.len());
+            for (row, &id) in rows.iter().zip(&expected) {
+                assert_eq!(row.values[0], Value::Integer(id));
+                let Value::Decimal(amount) = row.values[1] else { panic!("expected decimal") };
+                assert_eq!((amount.coefficient(), amount.scale()), (i128::from(id) * 10_000, 4));
+                assert_eq!(row.values[2], Value::Text(format!("memo-{id}")));
+            }
+        };
+        let run = |db: &mut Connection| db.query_all(&sql).unwrap();
+        check(&run(&mut scan));
+        check(&run(&mut indexed));
+        for pair in 0..5 {
+            for with_catalog in [pair % 2 == 0, pair % 2 != 0] {
+                let (rows, ns, allocs, bytes) = if with_catalog {
+                    measure(|| run(&mut indexed))
+                } else {
+                    measure(|| run(&mut scan))
+                };
+                check(&rows);
+                eprintln!("selectivity threshold={threshold} catalog={with_catalog} rows={} ns={ns} allocation_calls={allocs} requested_bytes={bytes}",rows.len());
+            }
+        }
+    }
+}

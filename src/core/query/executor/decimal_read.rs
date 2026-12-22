@@ -4,10 +4,10 @@ use super::decimal_catalog::DecimalCatalog;
 use super::profile_rows::decode_profile_row_for_schema;
 use super::utils::legacy_sql_primary_key;
 use super::QueryExecutor;
-use crate::core::common::types::{ColumnType, Decimal};
+use crate::core::common::types::ColumnType;
 use crate::core::common::OxidbError;
 use crate::core::execution::operators::{filter::FilterOperator, project::project_tuple};
-use crate::core::indexing::decimal_key::DecimalIndexComparison;
+use crate::core::indexing::{decimal_key::DecimalIndexComparison, decimal_snapshot::DecimalLookup};
 use crate::core::optimizer::Expression;
 use crate::core::query::commands::{
     ConditionValue, SelectColumnSpec, SqlConditionTree, SqlSimpleCondition,
@@ -17,8 +17,8 @@ use crate::core::types::{DataType, Schema};
 use std::collections::HashSet;
 use std::sync::Arc;
 
-enum DecimalReadSelector {
-    Compare(DecimalIndexComparison, Option<Decimal>),
+enum DecimalReadSelector<'a> {
+    Compare(DecimalLookup<'a>),
     Null,
     Nonnull,
 }
@@ -27,7 +27,8 @@ enum DecimalReadSelector {
 /// predicate. It is never used as an update/delete locator.
 pub(crate) struct NamedDecimalRead<'a> {
     catalog: &'a DecimalCatalog,
-    selector: DecimalReadSelector,
+    selector: DecimalReadSelector<'a>,
+    count: usize,
     predicate: &'a SqlSimpleCondition,
 }
 
@@ -36,7 +37,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         &'a self,
         table: &str,
         condition: Option<&'a SqlConditionTree>,
-    ) -> Option<NamedDecimalRead<'a>> {
+    ) -> Result<Option<NamedDecimalRead<'a>>, OxidbError> {
         // A mutable owner holds the sole writer lease. Any active physical
         // transaction has a distinct visibility set and must use the original
         // scan path rather than the cached committed index.
@@ -45,15 +46,18 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
             || self.poisoned
             || self.transaction_manager.current_active_transaction_id().is_some()
         {
-            return None;
+            return Ok(None);
         }
-        let catalog = self.decimal_catalog.as_ref()?;
-        let SqlConditionTree::Comparison(predicate) = condition? else {
-            return None;
+        let Some(catalog) = self.decimal_catalog.as_ref() else {
+            return Ok(None);
         };
-        if catalog.descriptor.table != table || catalog.descriptor.column != predicate.column {
-            return None;
+        let Some(SqlConditionTree::Comparison(predicate)) = condition else {
+            return Ok(None);
+        };
+        if !catalog.matches_owner(table, &predicate.column) {
+            return Ok(None);
         }
+        self.verify_decimal_catalog(catalog)?;
         use DecimalIndexComparison as C;
         let selector = match (&predicate.value, predicate.operator.as_str()) {
             (ConditionValue::Literal(DataType::Null), "IS NULL") => DecimalReadSelector::Null,
@@ -64,7 +68,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
                 let threshold = match value {
                     DataType::Decimal(value) => Some(*value),
                     DataType::Null => None,
-                    _ => return None,
+                    _ => return Ok(None),
                 };
                 let comparison = match operator {
                     "=" => C::Eq,
@@ -73,13 +77,25 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
                     "<=" => C::Le,
                     ">" => C::Gt,
                     ">=" => C::Ge,
-                    _ => return None,
+                    _ => return Ok(None),
                 };
-                DecimalReadSelector::Compare(comparison, threshold)
+                DecimalReadSelector::Compare(catalog.snapshot().plan_lookup(comparison, threshold)?)
             }
-            _ => return None,
+            _ => return Ok(None),
         };
-        Some(NamedDecimalRead { catalog, selector, predicate })
+        let count = match &selector {
+            DecimalReadSelector::Compare(lookup) => lookup.len(),
+            DecimalReadSelector::Null => catalog.snapshot().null_rows(),
+            DecimalReadSelector::Nonnull => catalog.snapshot().indexed_rows(),
+        };
+        // Exact candidate count includes NULL owner rows in the denominator.
+        // Same-runner selectivity measurements support a conservative 75%
+        // threshold; broad reads retain the existing scan path.
+        let owner_rows = catalog.snapshot().indexed_rows() + catalog.snapshot().null_rows();
+        if count * 4 > owner_rows * 3 {
+            return Ok(None);
+        }
+        Ok(Some(NamedDecimalRead { catalog, selector, count, predicate }))
     }
 
     pub(super) fn execute_named_decimal_read(
@@ -91,9 +107,8 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
     ) -> Result<Vec<Vec<DataType>>, OxidbError> {
         let invariant =
             || OxidbError::Storage("Committed Decimal index and authoritative row disagree".into());
-        plan.catalog
-            .verify_committed_revision(self.transaction_manager.latest_committed_tx_id())?;
-        let snapshot = &plan.catalog.snapshot;
+        self.verify_decimal_catalog(plan.catalog)?;
+        let snapshot = plan.catalog.snapshot();
         let col = schema
             .columns
             .iter()
@@ -139,17 +154,12 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         // committed store read guard and exclusive writer lease.
         let store =
             self.store.read().map_err(|error| OxidbError::LockTimeout(error.to_string()))?;
-        let keys = match plan.selector {
-            DecimalReadSelector::Compare(op, threshold) => snapshot.lookup(op, threshold)?,
-            DecimalReadSelector::Null => snapshot.null_primary_keys().to_vec(),
-            DecimalReadSelector::Nonnull => snapshot.nonnull_primary_keys().collect(),
-        };
         let mut rows = Vec::new();
-        rows.try_reserve_exact(keys.len())
+        rows.try_reserve_exact(plan.count)
             .map_err(|error| OxidbError::Execution(error.to_string()))?;
         // No row-byte or DB-wide scan clones. Derive the exact canonical
         // locator, validate owner and original predicate, fail closed if stale.
-        for id in keys {
+        let mut hydrate = |id| -> Result<(), OxidbError> {
             let key =
                 legacy_sql_primary_key(snapshot.table(), &primary.name, &DataType::Integer(id));
             let bytes = store.borrowed_visible_value(&key, 0, committed)?.ok_or_else(invariant)?;
@@ -161,6 +171,20 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
                 return Err(invariant());
             }
             rows.push(project_tuple(tuple, &indices)?);
+            Ok(())
+        };
+        // Iterate the borrowed range/null postings directly; no intermediate
+        // Vec of primary locators is needed by SQL.
+        match plan.selector {
+            DecimalReadSelector::Compare(lookup) => {
+                lookup.primary_keys().try_for_each(&mut hydrate)?
+            }
+            DecimalReadSelector::Null => {
+                snapshot.null_primary_keys().iter().copied().try_for_each(&mut hydrate)?
+            }
+            DecimalReadSelector::Nonnull => {
+                snapshot.nonnull_primary_keys().try_for_each(&mut hydrate)?
+            }
         }
         Ok(rows)
     }

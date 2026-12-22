@@ -49,12 +49,10 @@ impl Connection {
             .executor
             .decimal_catalog
             .as_ref()
-            .filter(|catalog| catalog.descriptor.name == name)
+            .filter(|catalog| catalog.name() == name)
             .ok_or_else(|| index_error("Unknown named Decimal index"))?;
-        catalog.verify_committed_revision(
-            self.executor.transaction_manager.latest_committed_tx_id(),
-        )?;
-        use_index(&catalog.snapshot)
+        self.executor.verify_decimal_catalog(catalog)?;
+        use_index(catalog.snapshot())
     }
 }
 

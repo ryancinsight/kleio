@@ -752,32 +752,39 @@ fn named_read_plan_is_selected_only_for_idle_exact_owner_and_supported_condition
     use crate::core::types::DataType;
     let (dir, mut db) = setup();
     let good = condition("amount", ">=", DataType::Decimal(exact("9999999999999999.9998")));
-    assert!(db.executor.plan_named_decimal_read("Samples", Some(&good)).is_none());
+    assert!(db.executor.plan_named_decimal_read("Samples", Some(&good)).unwrap().is_none());
     db.execute("CREATE INDEX AmountIndex ON Samples (amount)").unwrap();
-    assert!(db.executor.plan_named_decimal_read("Samples", Some(&good)).is_some());
-    assert!(db.executor.plan_named_decimal_read("Samples2", Some(&good)).is_none());
-    assert!(db.executor.plan_named_decimal_read("samples", Some(&good)).is_none());
-    assert!(db.executor.plan_named_decimal_read("Samples", None).is_none());
+    assert!(db.executor.plan_named_decimal_read("Samples", Some(&good)).unwrap().is_some());
+    assert!(db.executor.plan_named_decimal_read("Samples2", Some(&good)).unwrap().is_none());
+    assert!(db.executor.plan_named_decimal_read("samples", Some(&good)).unwrap().is_none());
+    assert!(db.executor.plan_named_decimal_read("Samples", None).unwrap().is_none());
     for predicate in [
         condition("id", "=", DataType::Integer(2)),
         condition("amount", "=", DataType::Integer(1)),
         condition("amount", "LIKE", DataType::Decimal(exact("1"))),
         condition("amount", "IS NULL", DataType::Decimal(exact("1"))),
     ] {
-        assert!(db.executor.plan_named_decimal_read("Samples", Some(&predicate)).is_none());
+        assert!(db
+            .executor
+            .plan_named_decimal_read("Samples", Some(&predicate))
+            .unwrap()
+            .is_none());
     }
     for op in ["=", "!=", "<", "<=", ">", ">=", "IS NULL", "IS NOT NULL"] {
         let c = condition("amount", op, DataType::Null);
-        assert!(db.executor.plan_named_decimal_read("Samples", Some(&c)).is_some(), "{op}");
+        assert!(
+            db.executor.plan_named_decimal_read("Samples", Some(&c)).unwrap().is_some(),
+            "{op}"
+        );
     }
     db.begin_transaction().unwrap();
-    assert!(db.executor.plan_named_decimal_read("Samples", Some(&good)).is_none());
+    assert!(db.executor.plan_named_decimal_read("Samples", Some(&good)).unwrap().is_none());
     db.execute("UPDATE Samples SET amount=1.0000 WHERE id=3").unwrap();
     db.execute("DELETE FROM Samples WHERE id=2").unwrap();
     db.execute("INSERT INTO Samples VALUES (8,9999999999999999.9999)").unwrap();
     assert_eq!(ids(&mut db, "SELECT id FROM Samples WHERE amount>=9999999999999999.9998"), [8]);
     db.rollback().unwrap();
-    assert!(db.executor.plan_named_decimal_read("Samples", Some(&good)).is_some());
+    assert!(db.executor.plan_named_decimal_read("Samples", Some(&good)).unwrap().is_some());
     assert_eq!(ids(&mut db, "SELECT id FROM Samples WHERE amount>=9999999999999999.9998"), [2, 3]);
     db.begin_transaction().unwrap();
     db.execute("UPDATE Samples SET amount=1.0000 WHERE id=3").unwrap();
@@ -786,14 +793,14 @@ fn named_read_plan_is_selected_only_for_idle_exact_owner_and_supported_condition
     drop(db);
     let mut db =
         Connection::open_indexed_decimal_transactional(dir.path().join("profile")).unwrap();
-    assert!(db.executor.plan_named_decimal_read("Samples", Some(&good)).is_some());
+    assert!(db.executor.plan_named_decimal_read("Samples", Some(&good)).unwrap().is_some());
     assert_eq!(ids(&mut db, "SELECT id FROM Samples WHERE amount>=9999999999999999.9998"), [2]);
     db.execute("DROP INDEX AmountIndex").unwrap();
-    assert!(db.executor.plan_named_decimal_read("Samples", Some(&good)).is_none());
+    assert!(db.executor.plan_named_decimal_read("Samples", Some(&good)).unwrap().is_none());
     assert_eq!(ids(&mut db, "SELECT id FROM Samples WHERE amount>=9999999999999999.9998"), [2]);
     drop(db);
     let db = Connection::open_indexed_decimal_transactional(dir.path().join("profile")).unwrap();
-    assert!(db.executor.plan_named_decimal_read("Samples", Some(&good)).is_none());
+    assert!(db.executor.plan_named_decimal_read("Samples", Some(&good)).unwrap().is_none());
 }
 
 #[test]
@@ -948,41 +955,121 @@ fn indexed_select_matches_active_scan_independent_integer_oracle_and_typed_order
 }
 
 #[test]
-fn named_select_fails_closed_on_stale_revision_missing_or_foreign_point() {
-    // Synthetic internal invalid-cache injection only: demonstrate the
-    // optimized path is actually executed (a plain scan would return rows).
+fn named_select_rejects_grafted_same_owner_old_zero_hit_capsule() {
+    let (_dir, mut db) = setup();
+    db.execute("DELETE FROM Samples WHERE amount IS NULL").unwrap();
+    db.execute("CREATE INDEX AmountIndex ON Samples (amount)").unwrap();
+    let dense = condition("amount", "IS NOT NULL", crate::core::types::DataType::Null);
+    assert!(db.executor.plan_named_decimal_read("Samples", Some(&dense)).unwrap().is_none());
+    assert!(db.query_all("SELECT id FROM Samples WHERE amount=0").unwrap().is_empty());
+    let mut old = db.executor.decimal_catalog.take().unwrap();
+    db.execute("INSERT INTO Samples VALUES (8,0.0000)").unwrap();
+    assert_eq!(ids(&mut db, "SELECT id FROM Samples WHERE amount=0"), [8]);
+    // Only the immutable snapshot+owner+stamp moves. The current outer
+    // catalog/descriptor remains in place; old zero candidates must not
+    // bypass the revision check even though no point hydration would occur.
+    db.executor.decimal_catalog.as_mut().unwrap().swap_committed_capsule_for_test(&mut old);
+    assert!(db.query_all("SELECT id FROM Samples WHERE amount=0").is_err());
+    assert!(db.query_all("SELECT id FROM Samples WHERE amount IS NOT NULL").is_err());
+    assert!(db.with_named_decimal_index("AmountIndex", |_| Ok(())).is_err());
+    db.begin_transaction().unwrap();
+    assert_eq!(ids(&mut db, "SELECT id FROM Samples WHERE amount=0"), [8]);
+    db.rollback().unwrap();
+    db.executor.decimal_catalog.as_mut().unwrap().swap_committed_capsule_for_test(&mut old);
+    assert_eq!(ids(&mut db, "SELECT id FROM Samples WHERE amount=0"), [8]);
+
+    // Same name, owner table and committed ordinal, different leased instance:
+    // its independent capsule must also fail instead of returning foreign data.
+    let (_other_dir, mut other_db) = setup();
+    other_db.execute("DELETE FROM Samples WHERE amount IS NULL").unwrap();
+    other_db.execute("CREATE INDEX AmountIndex ON Samples (amount)").unwrap();
+    other_db.execute("INSERT INTO Samples VALUES (9,1.0000)").unwrap();
+    assert_eq!(
+        db.executor.transaction_manager.latest_committed_tx_id(),
+        other_db.executor.transaction_manager.latest_committed_tx_id()
+    );
+    let mut foreign = other_db.executor.decimal_catalog.take().unwrap();
+    db.executor.decimal_catalog.as_mut().unwrap().swap_committed_capsule_for_test(&mut foreign);
+    assert!(db.query_all("SELECT id FROM Samples WHERE amount=0").is_err());
+    db.executor.decimal_catalog.as_mut().unwrap().swap_committed_capsule_for_test(&mut foreign);
+    assert_eq!(ids(&mut db, "SELECT id FROM Samples WHERE amount=0"), [8]);
+}
+
+#[test]
+fn named_select_fails_closed_if_authoritative_selected_point_is_missing_or_mismatched() {
+    use crate::core::common::serialization::{deserialize_data_type, serialize_data_type};
+    use crate::core::query::executor::utils::legacy_sql_primary_key;
+    use crate::core::types::DataType;
     let (_dir, mut db) = setup();
     db.execute("CREATE INDEX AmountIndex ON Samples (amount)").unwrap();
-    let stale = db.executor.decimal_catalog.take().unwrap();
-    db.execute("INSERT INTO Samples VALUES (8,0.0000)").unwrap();
-    let current = db.executor.decimal_catalog.replace(stale).unwrap();
-    assert!(db.query_all("SELECT id FROM Samples WHERE amount=0").is_err());
-    assert!(db.with_named_decimal_index("AmountIndex", |_| Ok(())).is_err());
-    db.executor.decimal_catalog = Some(current);
-    assert_eq!(ids(&mut db, "SELECT id FROM Samples WHERE amount=0"), [8]);
-    let foreign = db.executor.prepare_idle_decimal_snapshot("Samples2", "amount", false).unwrap();
-    let correct =
-        std::mem::replace(&mut db.executor.decimal_catalog.as_mut().unwrap().snapshot, foreign);
-    assert!(db.query_all("SELECT id FROM Samples WHERE amount=9999999999999999.9999").is_err());
-    db.executor.decimal_catalog.as_mut().unwrap().snapshot = correct;
-    let stale = db.executor.prepare_idle_decimal_snapshot("Samples", "amount", false).unwrap();
-    db.execute("DELETE FROM Samples WHERE id=3").unwrap();
-    let correct =
-        std::mem::replace(&mut db.executor.decimal_catalog.as_mut().unwrap().snapshot, stale);
-    assert!(db.query_all("SELECT id FROM Samples WHERE amount=9999999999999999.9999").is_err());
-    db.executor.decimal_catalog.as_mut().unwrap().snapshot = correct;
-    let stale = db.executor.prepare_idle_decimal_snapshot("Samples", "amount", false).unwrap();
-    db.execute("UPDATE Samples SET amount=2.0000 WHERE id=2").unwrap();
-    let correct =
-        std::mem::replace(&mut db.executor.decimal_catalog.as_mut().unwrap().snapshot, stale);
-    assert!(db.query_all("SELECT id FROM Samples WHERE amount=9999999999999999.9998").is_err());
-    db.begin_transaction().unwrap();
-    // Active scan still owns actual visibility; it never consults the cache.
-    assert!(db
-        .query_all("SELECT id FROM Samples WHERE amount=9999999999999999.9998")
+    let key = legacy_sql_primary_key("Samples", "id", &DataType::Integer(3));
+    // Synthetic test-only storage fault injection: corrupt the authoritative
+    // point cache without modifying WAL bytes or the immutable index stamp.
+    let original = db
+        .executor
+        .store
+        .write()
         .unwrap()
-        .is_empty());
-    db.rollback().unwrap();
-    db.executor.decimal_catalog.as_mut().unwrap().snapshot = correct;
-    assert_eq!(ids(&mut db, "SELECT id FROM Samples WHERE amount=2"), [2]);
+        .replace_cache_entry_for_test(key.clone(), Vec::new())
+        .unwrap();
+    assert!(db.query_all("SELECT id FROM Samples WHERE amount=9999999999999999.9999").is_err());
+    let mut corrupt = original.clone();
+    let row = corrupt.last_mut().unwrap();
+    let DataType::Map(mut map) = deserialize_data_type(&row.value).unwrap() else {
+        assert!(false, "row not map");
+        return;
+    };
+    map.0.insert(b"amount".to_vec(), DataType::Decimal(exact("2.0000")));
+    row.value = serialize_data_type(&DataType::Map(map)).unwrap();
+    db.executor.store.write().unwrap().replace_cache_entry_for_test(key.clone(), corrupt);
+    assert!(db.query_all("SELECT id FROM Samples WHERE amount=9999999999999999.9999").is_err());
+    let mut wrong_owner = original.clone();
+    let row = wrong_owner.last_mut().unwrap();
+    let DataType::Map(mut map) = deserialize_data_type(&row.value).unwrap() else {
+        assert!(false, "row not map");
+        return;
+    };
+    map.0.insert(b"id".to_vec(), DataType::Integer(333));
+    row.value = serialize_data_type(&DataType::Map(map)).unwrap();
+    db.executor.store.write().unwrap().replace_cache_entry_for_test(key.clone(), wrong_owner);
+    assert!(db.query_all("SELECT id FROM Samples WHERE amount=9999999999999999.9999").is_err());
+    db.executor.store.write().unwrap().replace_cache_entry_for_test(key, original);
+    assert_eq!(ids(&mut db, "SELECT id FROM Samples WHERE amount=9999999999999999.9999"), [3]);
+}
+
+#[test]
+fn exact_selectivity_cutoff_counts_null_owners_before_materializing_keys() {
+    use crate::core::types::DataType;
+    let dir = tempfile::tempdir().unwrap();
+    let mut db =
+        Connection::open_indexed_decimal_transactional(dir.path().join("profile")).unwrap();
+    db.execute("CREATE TABLE Samples (id INTEGER PRIMARY KEY,amount DECIMAL(20,4))").unwrap();
+    db.execute("INSERT INTO Samples VALUES (1,1),(2,2),(3,3),(4,4),(5,5),(6,6),(7,7),(8,NULL)")
+        .unwrap();
+    db.execute("CREATE INDEX AmountIndex ON Samples (amount)").unwrap();
+    // Five of eight, six of eight (exactly 75%), seven of eight (above).
+    for (threshold, expected, selected) in [(5, 5, true), (6, 6, true), (7, 7, false)] {
+        let cond = condition(
+            "amount",
+            "<=",
+            DataType::Decimal(Decimal::from_coefficient(threshold, 0).unwrap()),
+        );
+        assert_eq!(
+            db.executor.plan_named_decimal_read("Samples", Some(&cond)).unwrap().is_some(),
+            selected
+        );
+        assert_eq!(
+            ids(&mut db, &format!("SELECT id FROM Samples WHERE amount<={threshold}")).len(),
+            expected
+        );
+    }
+    let null = condition("amount", "IS NULL", DataType::Null);
+    let nonnull = condition("amount", "IS NOT NULL", DataType::Null);
+    assert!(db.executor.plan_named_decimal_read("Samples", Some(&null)).unwrap().is_some());
+    assert!(db.executor.plan_named_decimal_read("Samples", Some(&nonnull)).unwrap().is_none());
+    assert_eq!(ids(&mut db, "SELECT id FROM Samples WHERE amount IS NULL"), [8]);
+    assert_eq!(
+        ids(&mut db, "SELECT id FROM Samples WHERE amount IS NOT NULL"),
+        [1, 2, 3, 4, 5, 6, 7]
+    );
 }

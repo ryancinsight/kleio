@@ -6,18 +6,19 @@ use crate::core::common::OxidbError;
 use crate::core::indexing::decimal_snapshot::{build, index_error, prepare, DecimalIndexSnapshot};
 use crate::core::storage::engine::traits::KeyValueStore;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 pub(crate) const CATALOG_KEY: &[u8] = b"catalog:decimal-index:v1";
 const MAX_DESCRIPTOR_BYTES: usize = 1024;
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
-pub(crate) struct DecimalIndexDescriptor {
-    pub(crate) name: String,
-    pub(crate) table: String,
-    pub(crate) column: String,
-    pub(crate) unique: bool,
-    pub(crate) spec: DecimalType,
+struct DecimalIndexDescriptor {
+    name: String,
+    table: String,
+    column: String,
+    unique: bool,
+    spec: DecimalType,
 }
 
 fn validate_identifiers(name: &str, table: &str, column: &str) -> Result<(), OxidbError> {
@@ -47,7 +48,7 @@ impl DecimalIndexDescriptor {
         Ok(descriptor)
     }
 
-    pub(crate) fn encode(&self) -> Result<Vec<u8>, OxidbError> {
+    fn encode(&self) -> Result<Vec<u8>, OxidbError> {
         self.validate()?;
         Ok(serde_json::to_vec(self)?)
     }
@@ -55,25 +56,50 @@ impl DecimalIndexDescriptor {
 
 #[derive(Debug)]
 pub(crate) struct DecimalCatalog {
-    pub(crate) descriptor: DecimalIndexDescriptor,
-    pub(crate) snapshot: DecimalIndexSnapshot,
+    descriptor: DecimalIndexDescriptor,
+    committed: CommittedDecimalIndex,
+}
+
+// Private immutable capsule: a snapshot can never be retagged independently
+// of the leased instance and committed revision which produced it.
+#[derive(Debug)]
+struct CommittedDecimalIndex {
+    snapshot: DecimalIndexSnapshot,
+    owner: Arc<()>,
     revision: u64,
 }
 
 impl DecimalCatalog {
-    /// This revision is memory-only; the WAL still owns all durable state.
-    pub(crate) fn verify_committed_revision(&self, latest: u64) -> Result<(), OxidbError> {
-        if self.revision != latest
-            || self.descriptor.table != self.snapshot.table()
-            || self.descriptor.column != self.snapshot.column()
-            || self.descriptor.spec != self.snapshot.descriptor()
+    pub(crate) fn name(&self) -> &str {
+        &self.descriptor.name
+    }
+    pub(crate) fn matches_owner(&self, table: &str, column: &str) -> bool {
+        self.descriptor.table == table && self.descriptor.column == column
+    }
+    pub(crate) fn snapshot(&self) -> &DecimalIndexSnapshot {
+        &self.committed.snapshot
+    }
+
+    fn verify_committed_revision(&self, owner: &Arc<()>, latest: u64) -> Result<(), OxidbError> {
+        let snapshot = self.snapshot();
+        if !Arc::ptr_eq(&self.committed.owner, owner)
+            || self.committed.revision != latest
+            || self.descriptor.table != snapshot.table()
+            || self.descriptor.column != snapshot.column()
+            || self.descriptor.spec != snapshot.descriptor()
         {
             return Err(index_error("Stale or foreign committed Decimal index cache"));
         }
         Ok(())
     }
-}
 
+    #[cfg(test)]
+    pub(crate) fn swap_committed_capsule_for_test(&mut self, other: &mut Self) {
+        // Fault injection retains the immutable producing stamp. It cannot
+        // manufacture a current stamp for an old snapshot.
+        std::mem::swap(&mut self.committed, &mut other.committed);
+    }
+}
 impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
     pub(crate) fn prepare_decimal_catalog(
         &self,
@@ -98,7 +124,12 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
             return Err(index_error("Decimal catalog descriptor differs from its owning column"));
         }
         let revision = self.transaction_manager.latest_committed_tx_id().max(snapshot_id);
-        Ok(Some(DecimalCatalog { descriptor, snapshot, revision }))
+        let committed = CommittedDecimalIndex {
+            snapshot,
+            revision,
+            owner: Arc::clone(self.decimal_catalog_owner()?),
+        };
+        Ok(Some(DecimalCatalog { descriptor, committed }))
     }
 }
 
@@ -116,6 +147,16 @@ fn build_snapshot<'a>(
 }
 
 impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
+    pub(crate) fn verify_decimal_catalog(
+        &self,
+        catalog: &DecimalCatalog,
+    ) -> Result<(), OxidbError> {
+        catalog.verify_committed_revision(
+            self.decimal_catalog_owner()?,
+            self.transaction_manager.latest_committed_tx_id(),
+        )
+    }
+
     pub(crate) fn require_decimal_catalog_idle(&self) -> Result<(), OxidbError> {
         if !self.physical_authority
             || !self.decimal_catalog_mode
@@ -191,7 +232,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         name: &str,
     ) -> Result<ExecutionResult, OxidbError> {
         self.require_decimal_catalog_idle()?;
-        if !self.decimal_catalog.as_ref().is_some_and(|catalog| catalog.descriptor.name == name) {
+        if !self.decimal_catalog.as_ref().is_some_and(|catalog| catalog.name() == name) {
             return Err(index_error("Unknown named Decimal index"));
         }
         self.handle_begin_transaction()?;
