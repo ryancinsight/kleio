@@ -305,6 +305,44 @@ impl TablePage {
         Ok(final_slot_id)
     }
 
+    /// Validate the directory, frontier, and disjoint live record ranges before
+    /// recovery uses an on-disk page. The fixed-size bitmap requires no heap.
+    pub(crate) fn validate_layout(page_data: &[u8]) -> Result<(), OxidbError> {
+        let count = usize::from(Self::get_num_records(page_data)?);
+        let directory_end = SLOTS_ARRAY_DATA_OFFSET + count * Slot::SERIALIZED_SIZE;
+        let frontier = usize::from(Self::get_free_space_pointer(page_data)?);
+        let invalid = || OxidbError::Deserialization("Invalid slotted page layout".into());
+        if page_data.len() > Self::PAGE_DATA_AREA_SIZE
+            || directory_end > frontier
+            || frontier > page_data.len()
+        {
+            return Err(invalid());
+        }
+        let mut occupied = [0u64; PAGE_SIZE / 64];
+        for bytes in
+            page_data[SLOTS_ARRAY_DATA_OFFSET..directory_end].chunks_exact(Slot::SERIALIZED_SIZE)
+        {
+            let slot = Slot::deserialize(bytes)?;
+            if slot.length == 0 {
+                continue;
+            }
+            let start = usize::from(slot.offset);
+            let end = start + usize::from(slot.length);
+            if start < directory_end || end > frontier {
+                return Err(invalid());
+            }
+            for byte in start..end {
+                let word = &mut occupied[byte / 64];
+                let bit = 1u64 << (byte % 64);
+                if *word & bit != 0 {
+                    return Err(invalid());
+                }
+                *word |= bit;
+            }
+        }
+        Ok(())
+    }
+
     pub fn get_record(page_data: &[u8], slot_id: SlotId) -> Result<Option<Vec<u8>>, OxidbError> {
         match Self::get_slot_info(page_data, slot_id)? {
             Some(slot) if slot.length > 0 => {

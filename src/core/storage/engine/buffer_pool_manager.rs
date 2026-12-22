@@ -44,6 +44,12 @@ pub struct BufferPoolManager {
 }
 
 impl BufferPoolManager {
+    /// Number of pages resident in this pool, pinned or unpinned.
+    #[must_use]
+    pub(crate) fn resident_page_count(&self) -> usize {
+        self.page_table.len()
+    }
+
     pub fn new(pool_size: usize, disk_manager: Arc<Mutex<DiskManager>>) -> Self {
         let mut frames = Vec::with_capacity(pool_size);
         let mut free_list = VecDeque::with_capacity(pool_size);
