@@ -109,11 +109,101 @@ mod route_tests {
         assert_eq!(std::fs::read_dir(&static_dir).unwrap().count(), 0);
     }
 
-    #[tokio::test]
-    async fn public_assets_available_and_private_uploads_not_served() {
+    const WORKER_ROOT: &str = "KLEIO_FILE_SERVER_WITNESS_ROOT";
+    const WORKER_NONCE: &str = "KLEIO_FILE_SERVER_WITNESS_NONCE";
+    const MARKER: &str = ".kleio-file-server-witness";
+
+    fn worker(cwd: &std::path::Path) -> std::process::Command {
+        let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--ignored",
+                "--exact",
+                "route_tests::private_upload_route_worker",
+                "--nocapture",
+            ])
+            .current_dir(cwd)
+            .env_remove(WORKER_ROOT)
+            .env_remove(WORKER_NONCE);
+        command
+    }
+
+    #[test]
+    fn public_assets_available_and_private_uploads_not_served() {
         let root = tempfile::tempdir().unwrap();
-        let static_dir = root.path().join("static");
-        let uploads_dir = root.path().join("uploads");
+        // Direct invocation of ignored fixture tests must never write into the caller's cwd.
+        let direct = worker(root.path()).output().unwrap();
+        assert!(direct.status.success());
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+
+        let nonce = uuid::Uuid::new_v4().to_string();
+        let missing_marker = worker(root.path())
+            .env(WORKER_ROOT, root.path())
+            .env(WORKER_NONCE, &nonce)
+            .output()
+            .unwrap();
+        assert!(!missing_marker.status.success());
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+
+        std::fs::write(root.path().join(MARKER), &nonce).unwrap();
+        let wrong_nonce = worker(root.path())
+            .env(WORKER_ROOT, root.path())
+            .env(WORKER_NONCE, "not-the-parent-nonce")
+            .output()
+            .unwrap();
+        assert!(!wrong_nonce.status.success());
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+        let unrelated = tempfile::tempdir().unwrap();
+        std::fs::write(unrelated.path().join("sentinel"), b"unrelated fixture").unwrap();
+        let wrong_root = worker(unrelated.path())
+            .env(WORKER_ROOT, root.path())
+            .env(WORKER_NONCE, &nonce)
+            .output()
+            .unwrap();
+        assert!(!wrong_root.status.success());
+        assert_eq!(std::fs::read(unrelated.path().join("sentinel")).unwrap(), b"unrelated fixture");
+        assert_eq!(std::fs::read_dir(unrelated.path()).unwrap().count(), 1);
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 1);
+
+        let output = worker(root.path())
+            .env(WORKER_ROOT, root.path())
+            .env(WORKER_NONCE, &nonce)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "child stdout={} stderr={}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[tokio::test]
+    #[ignore = "subprocess fixture"]
+    async fn private_upload_route_worker() {
+        let (Some(root), Ok(nonce)) = (std::env::var_os(WORKER_ROOT), std::env::var(WORKER_NONCE))
+        else {
+            return;
+        };
+        let root = std::path::PathBuf::from(root);
+        let metadata = std::fs::symlink_metadata(&root).unwrap();
+        assert!(metadata.is_dir() && !metadata.file_type().is_symlink());
+        assert_eq!(
+            std::fs::canonicalize(&root).unwrap(),
+            std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap()
+        );
+        let marker = root.join(MARKER);
+        let metadata = std::fs::symlink_metadata(&marker).unwrap();
+        assert!(metadata.is_file() && !metadata.file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(marker).unwrap(), nonce);
+        assert_eq!(
+            std::fs::read_dir(&root).unwrap().count(),
+            1,
+            "worker requires a pristine parent-owned fixture directory"
+        );
+        // Relative paths intentionally match the historical router's working-directory lookup.
+        let static_dir = root.join("static");
+        let uploads_dir = root.join("uploads");
         std::fs::create_dir(&static_dir).unwrap();
         std::fs::create_dir(&uploads_dir).unwrap();
         std::fs::write(static_dir.join("index.html"), b"public fixture").unwrap();
