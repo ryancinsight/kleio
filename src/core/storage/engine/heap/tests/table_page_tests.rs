@@ -75,9 +75,9 @@ fn test_insert_and_get_record() {
     let retrieved2 = TablePage::get_record(&page_data, slot_id2).unwrap().unwrap();
     assert_eq!(retrieved2, record_data2);
 
-    let expected_slot_array_end_for_2_slots =
-        (SLOTS_ARRAY_DATA_OFFSET + 2 * Slot::SERIALIZED_SIZE) as u16;
-    let expected_data_offset2 = expected_slot_array_end_for_2_slots.max(expected_fsp1);
+    // Growing the slot directory moves the packed payload by one slot width.
+    assert_eq!(TablePage::get_record(&page_data, slot_id1).unwrap().unwrap(), record_data1);
+    let expected_data_offset2 = expected_fsp1 + Slot::SERIALIZED_SIZE as u16;
 
     let s_info2 = TablePage::get_slot_info(&page_data, slot_id2).unwrap().unwrap();
     assert_eq!(s_info2.offset, expected_data_offset2);
@@ -85,6 +85,64 @@ fn test_insert_and_get_record() {
 
     let expected_fsp2 = expected_data_offset2 + record_data2.len() as u16;
     assert_eq!(TablePage::get_free_space_pointer(&page_data).unwrap(), expected_fsp2);
+}
+
+#[test]
+fn append_preserves_prior_slots_and_ids() {
+    let mut page = create_test_page_data();
+    let records: [&[u8]; 4] = [b"other!", b"before", &[0, 255, 0], b"last"];
+    for (index, record) in records.iter().enumerate() {
+        assert_eq!(TablePage::insert_record(&mut page, record).unwrap(), SlotId(index as u16));
+        for (id, expected) in records[..=index].iter().enumerate() {
+            assert_eq!(
+                TablePage::get_record(&page, SlotId(id as u16)).unwrap().as_deref(),
+                Some(*expected)
+            );
+        }
+    }
+}
+
+#[test]
+fn append_capacity_failure_does_not_touch_any_bytes() {
+    let mut page = [0u8; 24];
+    TablePage::init(&mut page).unwrap();
+    TablePage::insert_record(&mut page, b"existing").unwrap();
+    let before = page;
+    // Eight old data bytes, two 4-byte slots, 4-byte metadata, eight new bytes = 28 > 24.
+    assert!(matches!(
+        TablePage::insert_record(&mut page, b"wouldfit"),
+        Err(OxidbError::Storage(_))
+    ));
+    assert_eq!(page, before);
+}
+
+#[test]
+fn append_does_not_move_disjoint_legacy_data() {
+    let mut page = create_test_page_data();
+    let old_slot = Slot { offset: 32, length: 6 };
+    TablePage::set_num_records(&mut page, 1).unwrap();
+    TablePage::set_free_space_pointer(&mut page, 38).unwrap();
+    TablePage::set_slot_info(&mut page, SlotId(0), old_slot).unwrap();
+    page[32..38].copy_from_slice(b"legacy");
+    let result = TablePage::insert_record(&mut page, b"second").unwrap();
+    assert_eq!(result, SlotId(1));
+    assert_eq!(TablePage::get_slot_info(&page, SlotId(0)).unwrap(), Some(old_slot));
+    assert_eq!(&page[32..38], b"legacy");
+    assert_eq!(
+        TablePage::get_record(&page, SlotId(1)).unwrap().as_deref(),
+        Some(b"second".as_slice())
+    );
+}
+
+#[test]
+fn append_rejects_a_live_slot_inside_its_existing_directory_without_changes() {
+    let mut page = create_test_page_data();
+    TablePage::set_num_records(&mut page, 1).unwrap();
+    TablePage::set_free_space_pointer(&mut page, 15).unwrap();
+    TablePage::set_slot_info(&mut page, SlotId(0), Slot { offset: 6, length: 6 }).unwrap();
+    let before = page.clone();
+    assert!(TablePage::insert_record(&mut page, b"second").is_err());
+    assert_eq!(page, before);
 }
 
 #[test]

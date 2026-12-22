@@ -225,97 +225,82 @@ impl TablePage {
                 message: "Record data cannot be empty".to_string(),
             });
         }
-        let data_len = data.len() as u16;
-        if data_len == 0 {
-            // Should be caught by is_empty, but as u16 check.
-            return Err(OxidbError::InvalidInput {
-                message: "Record data length cannot be zero".to_string(),
-            });
-        }
-        if data.len() > u16::MAX as usize {
-            // data_len already u16, this check is more about original data.len()
-            return Err(OxidbError::InvalidInput {
-                message: "Record data too large for u16 length".to_string(),
-            });
-        }
-
+        let data_len = u16::try_from(data.len()).map_err(|_| OxidbError::InvalidInput {
+            message: "Record data too large for u16 length".to_string(),
+        })?;
         let num_records = Self::get_num_records(page_data)?;
-        // current_data_append_ptr is the end of the last written record's data,
-        // or SLOTS_ARRAY_DATA_OFFSET if no records yet.
-        let current_data_append_ptr = Self::get_free_space_pointer(page_data)?;
+        let old_directory_end =
+            SLOTS_ARRAY_DATA_OFFSET + usize::from(num_records) * Slot::SERIALIZED_SIZE;
+        let frontier = usize::from(Self::get_free_space_pointer(page_data)?);
+        if old_directory_end > frontier || frontier > page_data.len() {
+            return Err(OxidbError::Deserialization(
+                "Invalid slot directory or free space pointer".into(),
+            ));
+        }
 
-        // Find an empty slot or determine if a new one is needed
-        let mut target_slot_id_obj = None;
-        for i in 0..num_records {
-            let slot_id = SlotId(i);
-            if let Some(slot_info) = Self::get_slot_info(page_data, slot_id)? {
-                if slot_info.length == 0 {
-                    // Found an empty (deleted) slot
-                    target_slot_id_obj = Some(slot_id);
-                    break;
+        let mut reusable = None;
+        let mut first_live = None::<usize>;
+        for (index, bytes) in page_data[SLOTS_ARRAY_DATA_OFFSET..old_directory_end]
+            .chunks_exact(Slot::SERIALIZED_SIZE)
+            .enumerate()
+        {
+            let slot = Slot::deserialize(bytes)?;
+            if slot.length == 0 {
+                reusable.get_or_insert(SlotId(index as u16));
+            } else {
+                let start = usize::from(slot.offset);
+                if start < old_directory_end || start + usize::from(slot.length) > frontier {
+                    return Err(OxidbError::Deserialization(
+                        "Live slot overlaps its directory or exceeds page data".into(),
+                    ));
                 }
+                first_live = Some(first_live.map_or(start, |first| first.min(start)));
             }
         }
 
-        let final_slot_id;
-        let is_new_slot;
-        if let Some(slot_id) = target_slot_id_obj {
-            final_slot_id = slot_id;
-            is_new_slot = false;
+        let final_slot_id = reusable.unwrap_or(SlotId(num_records));
+        let next_count = if reusable.is_some() {
+            num_records
         } else {
-            final_slot_id = SlotId(num_records); // Index for the new slot
-            is_new_slot = true;
-        }
-
-        // Determine the end of the slot array IF this operation completes.
-        // If it's a new slot, the array effectively grows.
-        let end_of_slot_array_if_op_completes = if is_new_slot {
-            SLOTS_ARRAY_DATA_OFFSET + ((num_records + 1) as usize * Slot::SERIALIZED_SIZE)
-        } else {
-            SLOTS_ARRAY_DATA_OFFSET + (num_records as usize * Slot::SERIALIZED_SIZE)
-            // Current end
+            num_records
+                .checked_add(1)
+                .ok_or_else(|| OxidbError::Storage("Page full: too many slots".into()))?
         };
-
-        // Data must be written after the slot array.
-        // Also, data is appended to where previous data ended (current_data_append_ptr).
-        // So, the actual write offset for data is the max of these two.
-        let record_data_write_offset =
-            (end_of_slot_array_if_op_completes as u16).max(current_data_append_ptr);
-
-        let record_data_write_end =
-            record_data_write_offset.checked_add(data_len).ok_or_else(|| {
-                OxidbError::Storage("Record data offset calculation overflow".to_string())
-            })?;
-
-        // Final space check: does the end of data exceed page capacity?
-        if record_data_write_end as usize > page_data.len() {
+        let new_directory_end =
+            SLOTS_ARRAY_DATA_OFFSET + usize::from(next_count) * Slot::SERIALIZED_SIZE;
+        let shift = first_live.map_or(0, |start| new_directory_end.saturating_sub(start));
+        let write_start = new_directory_end.max(frontier + shift);
+        let write_end = write_start + usize::from(data_len);
+        if write_end > page_data.len() {
             return Err(OxidbError::Storage(
                 "Page full: no space for record data (after considering slot array)".to_string(),
             ));
         }
+        let next_frontier = u16::try_from(write_end)
+            .map_err(|_| OxidbError::Storage("Record data offset calculation overflow".into()))?;
 
-        // The overlap check `end_of_slot_array_after_this_op > record_data_write_offset`
-        // is now implicitly handled because `record_data_write_offset` is guaranteed to be
-        // at or after `end_of_slot_array_if_op_completes` (if it's a new slot)
-        // or after the current slot array end (if reusing an old slot, where current_data_append_ptr might be even further).
-
-        // All checks passed, proceed with writes:
-        // 1. Write record data
-        page_data[record_data_write_offset as usize..record_data_write_end as usize]
-            .copy_from_slice(data);
-
-        // 2. Write/Update slot information for `final_slot_id`
-        let slot_info = Slot { offset: record_data_write_offset, length: data_len };
-        Self::set_slot_info(page_data, final_slot_id, slot_info)?;
-
-        // 3. Update free space pointer to be after the newly written data.
-        Self::set_free_space_pointer(page_data, record_data_write_end)?;
-
-        // 4. Update number of records if it's a brand new slot
-        if is_new_slot {
-            Self::set_num_records(page_data, num_records + 1)?;
+        // Capacity and every source range were checked above. Move the live
+        // suffix before extending the directory into its previous location.
+        if let Some(start) = first_live.filter(|_| shift != 0) {
+            page_data.copy_within(start..frontier, start + shift);
+            for bytes in page_data[SLOTS_ARRAY_DATA_OFFSET..old_directory_end]
+                .chunks_exact_mut(Slot::SERIALIZED_SIZE)
+            {
+                let slot = Slot::deserialize(bytes)?;
+                if slot.length != 0 {
+                    let relocated = (usize::from(slot.offset) + shift) as u16;
+                    bytes[..2].copy_from_slice(&relocated.to_le_bytes());
+                }
+            }
         }
-        // If reusing a slot, num_records (high water mark of slots) doesn't change. Slot.length > 0 marks it occupied.
+
+        page_data[write_start..write_end].copy_from_slice(data);
+        let slot = Slot { offset: write_start as u16, length: data_len };
+        Self::set_slot_info(page_data, final_slot_id, slot)?;
+        Self::set_free_space_pointer(page_data, next_frontier)?;
+        if reusable.is_none() {
+            Self::set_num_records(page_data, next_count)?;
+        }
 
         Ok(final_slot_id)
     }
