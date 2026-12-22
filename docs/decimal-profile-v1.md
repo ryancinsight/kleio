@@ -216,3 +216,56 @@ return ordered integer PKs using the checked fixed-scale key range; canonical lo
 admission rejects malformed or duplicate locators. SQL secondary index
 DDL, indexed mutations, durable index sidecars, and optimizer use remain
 unsupported until authoritative lifecycle integration is qualified.
+
+### Reviewed vendor logical projection import v1
+
+The experimental one-table importer accepts separate reviewed JSON
+manifest and typed TSV bytes (or bounded, regular source files). The
+manifest carries format version 1, supplied PostgreSQL/MariaDB engine and
+version, source namespace, a complete caller-reviewed object inventory,
+exact target/table and column names, column declarations and expected
+row count. This is a reviewed logical projection, not a SQL dump
+interpreter, physical reader, general schema converter or a server
+connection. Source provenance is reported as supplied, not independently
+verified by the importer itself. The current source oracle CI builds
+fresh disposable PostgreSQL 17 and MariaDB 11.4 fixtures, verifies
+exported projection rows against the independent oracle and invokes the
+same native import example; actual execution requires a hosted receipt.
+
+Only a single table with the existing leased identifier and nonnullable
+INTEGER primary-key contract is admitted. Types are signed int64, exact
+DECIMAL(p,s) with declared scale retained, and UTF8 text. The fixture's
+VARCHAR(64) is represented by its reviewed logical UTF8 projection; its
+source length/collation/dialect constraints are not migrated. The
+manifest must declare exactly the one table; unsupported object kinds
+such as trigger or event are rejected, and an omitted object in a false
+inventory cannot be detected without an upstream catalog audit.
+
+Numeric fields are canonical decimal text (no leading zeros, signs
+without values, exponents, floating conversion or rounding), text is
+T-prefixed uppercase UTF8 hex, actual NULL is N, empty text is T, and
+literal "NULL" is T4E554C4C. Newline-delimited TSV rows have exactly
+declared arity and PKs are unique. The strict manifest and complete
+projection preflight allow at most 64 KiB manifest, 16 MiB projection,
+10,000 rows, 32 columns and 64 KiB decoded text per cell. These are input
+bounds, not a claim about total peak memory; expected rows and typed
+reopen verification also allocate.
+
+A new absent, exclusively owned destination root is created only after
+full read-only validation. The shared staged import writes one SQL
+transaction under explicit Decimal v2 authority, commits, closes and
+reopens, then compares every typed cell (Decimal coefficient AND scale),
+schema and primary-key result before renaming staging to profile. An
+ordinary write error rolls back; a failed/uncertain write, commit,
+verification or rename does not publish and may retain staging evidence.
+An abrupt uncommitted write reopens without its partial schema or rows.
+Caller retains ownership of the absent destination and its children;
+concurrent external modifications are unsupported. Input bytes/files are
+never altered. No existing destination is overwritten.
+
+Example: cargo run --locked --example vendor_logical_import -- MANIFEST.json PROJECTION.tsv ABSENT_DESTINATION
+
+The static projection.expected.tsv is independently derived from the
+hand-written #68 oracle, not an observed server export. The hosted source
+fixture supplies real vendor-generated TSV separately; neither path
+claims complete PostgreSQL/MariaDB schema or SQL compatibility.

@@ -40,6 +40,8 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803
         with:
           persist-credentials: false
+      - name: Install stable Rust toolchain
+        run: rustup toolchain install stable --profile minimal
       - name: Compare source engine output to independent typed rows
         working-directory: tests/fixtures/logical-migration/v1
         env:
@@ -81,3 +83,21 @@ jobs:
             "${client[@]}" < mariadb-query.sql > projection.tsv
           fi
           python3 verify.py projection.tsv
+          if [[ "$VENDOR" == postgresql ]]; then
+            source_version=$(printf 'SHOW server_version;\n' | "${client[@]}" -A -t)
+            source_namespace=public
+          else
+            source_version=$(printf 'SELECT VERSION();\n' | "${client[@]}")
+            source_namespace=kleio_migration
+          fi
+          SOURCE_VERSION="$source_version" SOURCE_NAMESPACE="$source_namespace" python3 - <<'PY'
+          import json, os
+          from pathlib import Path
+          manifest = json.loads(Path("import-manifest.json").read_text())
+          manifest["source"] = {"engine": os.environ["VENDOR"],
+                                "version": os.environ["SOURCE_VERSION"].strip(),
+                                "namespace": os.environ["SOURCE_NAMESPACE"]}
+          Path("runtime-import-manifest.json").write_text(json.dumps(manifest))
+          PY
+          staging_root=$(mktemp -d)
+          cargo +stable run --locked --manifest-path ../../../../Cargo.toml --example vendor_logical_import -- runtime-import-manifest.json projection.tsv "$staging_root/import"
