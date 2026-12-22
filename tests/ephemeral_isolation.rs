@@ -1,10 +1,42 @@
 use kleio::{Connection, Value};
+const WORKER_ROOT: &str = "KLEIO_EPHEMERAL_WITNESS_ROOT";
+const WORKER_NONCE: &str = "KLEIO_EPHEMERAL_WITNESS_NONCE";
+const MARKER: &str = ".kleio-ephemeral-witness";
+
+fn worker(root: &std::path::Path) -> std::process::Command {
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--ignored", "--exact", "ephemeral_subprocess_worker", "--nocapture"])
+        .current_dir(root)
+        .env_remove(WORKER_ROOT)
+        .env_remove(WORKER_NONCE);
+    command
+}
+
 #[test]
 fn ephemeral_open_never_reuses_historical_pid_file() {
     let root = tempfile::tempdir().unwrap();
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--ignored", "--exact", "ephemeral_subprocess_worker", "--nocapture"])
-        .current_dir(root.path())
+    // Running all ignored tests directly must not create a fixture in the caller's cwd.
+    let direct = worker(root.path()).output().unwrap();
+    assert!(direct.status.success());
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+
+    let nonce = uuid::Uuid::new_v4().to_string();
+    std::fs::write(root.path().join(MARKER), &nonce).unwrap();
+    let unrelated = tempfile::tempdir().unwrap();
+    std::fs::write(unrelated.path().join("sentinel"), b"unrelated fixture").unwrap();
+    let wrong_root = worker(unrelated.path())
+        .env(WORKER_ROOT, root.path())
+        .env(WORKER_NONCE, &nonce)
+        .output()
+        .unwrap();
+    assert!(!wrong_root.status.success());
+    assert_eq!(std::fs::read(unrelated.path().join("sentinel")).unwrap(), b"unrelated fixture");
+    assert_eq!(std::fs::read_dir(unrelated.path()).unwrap().count(), 1);
+
+    let output = worker(root.path())
+        .env(WORKER_ROOT, root.path())
+        .env(WORKER_NONCE, &nonce)
         .output()
         .unwrap();
     assert!(
@@ -14,11 +46,31 @@ fn ephemeral_open_never_reuses_historical_pid_file() {
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
 #[test]
 #[ignore = "subprocess fixture"]
 fn ephemeral_subprocess_worker() {
-    let old =
-        std::env::current_dir().unwrap().join(format!("temp_oxidb_{}_0.db", std::process::id()));
+    let (Some(root), Ok(nonce)) = (std::env::var_os(WORKER_ROOT), std::env::var(WORKER_NONCE))
+    else {
+        return;
+    };
+    let root = std::path::PathBuf::from(root);
+    let metadata = std::fs::symlink_metadata(&root).unwrap();
+    assert!(metadata.is_dir() && !metadata.file_type().is_symlink());
+    assert_eq!(
+        std::fs::canonicalize(&root).unwrap(),
+        std::fs::canonicalize(std::env::current_dir().unwrap()).unwrap()
+    );
+    let marker = root.join(MARKER);
+    let metadata = std::fs::symlink_metadata(&marker).unwrap();
+    assert!(metadata.is_file() && !metadata.file_type().is_symlink());
+    assert_eq!(std::fs::read_to_string(marker).unwrap(), nonce);
+    assert_eq!(
+        std::fs::read_dir(&root).unwrap().count(),
+        1,
+        "worker requires a pristine parent-owned fixture directory"
+    );
+    let old = root.join(format!("temp_oxidb_{}_0.db", std::process::id()));
     let mut prior = Connection::open(&old).unwrap();
     prior.execute("CREATE TABLE old_table (id INTEGER)").unwrap();
     prior.execute("INSERT INTO old_table VALUES (9)").unwrap();
