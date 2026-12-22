@@ -205,10 +205,10 @@ async fn upload_file(
         let path = PathBuf::from(&filename);
         let extension = path.extension().and_then(|ext| ext.to_str()).unwrap_or("");
         let stored_filename = format!("{}.{}", file_id, extension);
-        let file_path = format!("uploads/{}/{}", &auth_user.user_id, stored_filename);
+        let file_path = format!("uploads/{}/{}", auth_user.user_id, stored_filename);
 
         // Create user directory if it doesn't exist
-        let user_dir = format!("uploads/{}", &auth_user.user_id);
+        let user_dir = format!("uploads/{}", auth_user.user_id);
         tokio::fs::create_dir_all(&user_dir).await?;
 
         // Save file
@@ -290,7 +290,7 @@ async fn list_files(
                 )
                 .ok()
                 .map(|dt| dt.with_timezone(&Utc))
-                .unwrap_or_else(|| Utc::now()),
+                .unwrap_or_else(Utc::now),
                 is_public: row.get(8).and_then(value_as_integer).unwrap_or(0) != 0,
             };
             owned_files.push(file);
@@ -325,7 +325,7 @@ async fn list_files(
                     )
                     .ok()
                     .map(|dt| dt.with_timezone(&Utc))
-                    .unwrap_or_else(|| Utc::now()),
+                    .unwrap_or_else(Utc::now),
                     is_public: row.get(8).and_then(value_as_integer).unwrap_or(0) != 0,
                 };
 
@@ -376,7 +376,7 @@ async fn get_file(
                 )
                 .ok()
                 .map(|dt| dt.with_timezone(&Utc))
-                .unwrap_or_else(|| Utc::now()),
+                .unwrap_or_else(Utc::now),
                 is_public: row.get(8).and_then(value_as_integer).unwrap_or(0) != 0,
             };
             Ok(Json(file))

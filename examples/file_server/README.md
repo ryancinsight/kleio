@@ -1,6 +1,6 @@
 # Kleio file-server prototype
 
-This is a local UI/API demonstration, not a secure file-storage service. The mounted API contains mock user and file responses, does not verify login passwords or session tokens, and accepts any correctly prefixed bearer header for its simulated protected routes. Do not store real or confidential files, credentials, or user data in the example. Do not deploy it.
+This is a local UI/API demonstration, not a secure file-storage service. The mounted API contains mock user and file responses, does not verify login passwords or session tokens, and accepts any correctly prefixed bearer header for its simulated protected routes. Do not store real or confidential files, credentials, or user data in the example. Do not deploy it. The mock server does not create a database or upload directory; those belong to the unfinished persistent storage implementation.
 
 ## Active routes
 
@@ -22,11 +22,11 @@ The upload, download, deletion, sharing and logout routes are not mounted. The b
 
 - `src/main.rs` assembles the active routes and binds only the local interface.
 - `src/api.rs` contains the currently mounted mock API.
-- `src/db.rs` contains the older database initialization; its text primary-key schema still needs a reviewed migration before durable reopening is claimed.
+- `src/db.rs` contains the older, inactive database initialization; its text primary-key schema still needs a reviewed migration before durable reopening is claimed.
 - `src/auth.rs`, `src/handlers.rs`, `src/handlers_v2.rs`, `src/minimal.rs`, `src/models.rs`, `src/test.rs` and `src/working.rs` contain prior alternative implementations, not mounted authenticated endpoints.
 - `static/` is strictly public example content. Do not place private uploads or a symlink to them inside it.
 
-The route regression uses an isolated temporary directory with synthetic bytes and in-process HTTP requests. It verifies public UI/health remain reachable while the raw private upload route is unavailable, without opening a socket or reading an existing upload folder.
+The route regressions use isolated temporary directories with synthetic bytes and in-process HTTP requests. They verify public UI/health, mock account and metadata responses without persistent storage, and the raw private upload route remaining unavailable, without opening a socket or reading an existing upload folder.
 
 ```bash
 cargo test --locked -p file_server route_tests
