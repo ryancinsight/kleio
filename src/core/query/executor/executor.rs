@@ -51,6 +51,8 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         log_manager: Arc<LogManager>,
     ) -> Result<Self, OxidbError> {
         let mut manager = TransactionManager::new(wal_writer, log_manager.clone());
+        let (committed, next) = store.recovered_transactions();
+        manager.initialize_physical_epoch(committed, next);
         manager.add_committed_tx_id(TransactionId(0));
         Self::construct(store, index_base_path, manager, log_manager, false)
     }
@@ -151,6 +153,11 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         if self.poisoned {
             return Err(OxidbError::Storage("authority outcome uncertain; reopen".into()));
         }
+        if self.transaction_manager.current_active_transaction_id().is_some_and(|id| id.0 != 0) {
+            return Err(OxidbError::Transaction(
+                "Cannot persist an active explicit transaction".into(),
+            ));
+        }
         if self.physical_authority {
             if self.transaction_manager.current_active_transaction_id().is_some() {
                 return Err(OxidbError::Transaction("Cannot persist an active transaction".into()));
@@ -240,31 +247,26 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
             .collect();
         let snapshot =
             self.transaction_manager.current_active_transaction_id().map_or(0, |id| id.0);
-        store.get(key, if self.physical_authority { snapshot } else { 0 }, &committed_tx_ids)
+        store.get(key, snapshot, &committed_tx_ids)
     }
 
     /// Simple wrapper for key-value storage with current transaction context  
     pub fn set(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<(), OxidbError> {
-        if !self.physical_authority {
-            let tx = crate::core::transaction::Transaction::new(TransactionId(0));
-            return self
-                .store
-                .write()
-                .map_err(|e| OxidbError::LockTimeout(format!("store write: {e}")))?
-                .put(key, value, &tx, 0);
+        let tx = self.transaction_manager.get_active_transaction().map_or_else(
+            || crate::core::transaction::Transaction::new(TransactionId(0)),
+            crate::core::transaction::Transaction::clone_for_store,
+        );
+        if self.physical_authority && tx.id.0 == 0 {
+            return Err(OxidbError::NoActiveTransaction);
         }
-        let active = self
-            .transaction_manager
-            .get_active_transaction()
-            .ok_or(OxidbError::NoActiveTransaction)?;
-        let tx = active.clone_for_store();
-        let lsn = self.log_manager.next_lsn();
+        // Preserve the legacy tx0 data-record contract, but explicit writes
+        // must be associated with the transaction that can commit/abort them.
+        let lsn = if tx.id.0 == 0 { 0 } else { self.log_manager.next_lsn() };
         self.store
             .write()
             .map_err(|e| OxidbError::LockTimeout(format!("store write: {e}")))?
             .put(key, value, &tx, lsn)
     }
-
     /// Reconstruct indexes from canonical profile schema/PK rows
     /// are admitted, and no stale on-disk index contents are trusted.
     pub(crate) fn rebuild_primary_indexes(&mut self) -> Result<(), OxidbError> {

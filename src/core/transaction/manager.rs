@@ -65,11 +65,8 @@ impl TransactionManager {
     }
 
     /// Begin a metadata-only transaction. Physical WAL owns all durable decisions.
-    pub(crate) fn begin_external(&mut self) -> Result<Transaction, IoError> {
-        if self.wal_writer.is_some()
-            || self.current_active_transaction_id.is_some()
-            || self.next_transaction_id.0 == u64::MAX
-        {
+    pub(crate) fn begin_physical(&mut self) -> Result<Transaction, IoError> {
+        if self.current_active_transaction_id.is_some() || self.next_transaction_id.0 == u64::MAX {
             return Err(IoError::other("Cannot start nested transaction or exhausted ID epoch"));
         }
         let id = self.generate_tx_id();
@@ -80,12 +77,12 @@ impl TransactionManager {
     }
 
     /// Finish only after the physical store confirms its durable marker.
-    pub(crate) fn finish_external(
+    pub(crate) fn finish_physical_decision(
         &mut self,
         tx_id: CommonTransactionId,
         committed: bool,
     ) -> Result<(), IoError> {
-        if self.wal_writer.is_some() || self.current_active_transaction_id != Some(tx_id) {
+        if self.current_active_transaction_id != Some(tx_id) {
             return Err(IoError::other("Physical decision does not match external transaction"));
         }
         let mut transaction = self.take_for_completion(tx_id, "physical decision")?;

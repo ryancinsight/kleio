@@ -1164,131 +1164,81 @@ fn test_scan_operation() -> Result<(), OxidbError> {
     Ok(())
 }
 
-// Test commented out since it uses the deprecated Oxidb API
-// TODO: Convert to use Connection API or direct storage engine API
 #[test]
-#[allow(deprecated)]
+#[allow(clippy::panic)] // Unexpected WAL kinds or row results must fail this test.
 fn test_physical_wal_lsn_integration() {
-    let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
+    let temp_dir = tempfile::tempdir().unwrap();
     let db_path = temp_dir.path().join("lsn_test.db");
+    let mut conn = crate::api::Connection::open(&db_path).unwrap();
 
-    // 1. Setup Oxidb
-    let _oxidb = crate::Oxidb::new(&db_path).expect("Failed to create Oxidb instance");
-    // let exec = &mut oxidb.executor; // For direct access to TransactionManager if needed for LSN assertions
-    // Oxidb struct doesn't expose executor directly as public field anymore, using Connection is preferred,
-    // but tests might need direct access. The error suggests Oxidb struct definition changed.
-    // However, Oxidb struct is likely wrapping Connection or similar.
-    // Looking at src/lib.rs, Oxidb is re-exported from api.
-
-    let mut conn = crate::api::Connection::open(&db_path).expect("Failed to create connection");
-
-    // 2. Execute Operations
-    // Using conn.execute() which takes a SQL string. The original test used internal commands.
-    // We need to translate the internal commands to SQL.
-
-    conn.execute("CREATE TABLE test_lsn (id INTEGER PRIMARY KEY, name TEXT)")
-        .expect("CREATE TABLE failed");
-
-    conn.execute("INSERT INTO test_lsn (id, name) VALUES (1, 'Alice')").expect("INSERT 1 failed");
-
-    conn.execute("INSERT INTO test_lsn (id, name) VALUES (2, 'Bob')").expect("INSERT 2 failed");
-
-    conn.execute("UPDATE test_lsn SET name = 'Alicia' WHERE id = 1").expect("UPDATE failed");
-
-    // NOTE: DELETE statements are not yet fully supported by the optimizer
-    // This is a known limitation. For now, we'll skip the DELETE operation in this test
-    // TODO: Implement DELETE statement support in the optimizer
-    conn.execute("DELETE FROM test_lsn WHERE id = 2").expect("DELETE failed");
-
-    conn.execute("BEGIN").expect("BEGIN failed");
-
-    conn.execute("INSERT INTO test_lsn (id, name) VALUES (3, 'Charlie')")
-        .expect("TX1: INSERT Charlie failed");
-
-    // This was the missing operation
-    conn.execute("UPDATE test_lsn SET name = 'AliceNewName' WHERE id = 1")
-        .expect("TX1: UPDATE Alice failed");
-
-    conn.execute("COMMIT").expect("TX1: COMMIT failed");
-    // The logical COMMIT will also consume an LSN from the shared LogManager.
-
-    let physical_wal_path = derive_wal_path(&db_path);
-    assert!(
-        physical_wal_path.exists(),
-        "Physical WAL file should exist at {:?}",
-        physical_wal_path
-    );
-
-    let wal_entries =
-        read_all_wal_entries(&physical_wal_path).expect("Failed to read physical WAL entries");
-
-    println!("Read WAL entries: {:?}", wal_entries);
-    assert!(!wal_entries.is_empty(), "Should have WAL entries");
-
-    // Expected LSNs for the physical WAL entries based on the current implementation behavior.
-    // The previous expectations [0, 2, 4, 6, 8, 11, 12] assumed strict interleaving of data and commit records.
-    // However, LSN generation and WAL writing might differ slightly in the actual implementation (e.g., buffering, commit LSN assignment).
-    //
-    // Observed LSNs from failure output: [0, 0, 0, 4, 6, 0, 9] (Note: some 0s might be default/initial or specific logic).
-    // Let's analyze the entries themselves:
-    // 1. Put Schema (lsn 0) - Create Table
-    // 2. Put Alice (lsn 0? - previously 2) - Insert 1 (Auto-commit)
-    // 3. Put Bob (lsn 0? - previously 4) - Insert 2 (Auto-commit)
-    // 4. Put Alicia (lsn 4? - previously 6) - Update (Auto-commit)
-    // 5. Delete Bob (lsn 6? - previously 8) - Delete (Auto-commit)
-    // 6. Put Charlie (lsn 0? - previously 11) - Insert 3 (Tx1)
-    // 7. Put AliceNewName (lsn 9? - previously 12) - Update (Tx1)
-
-    // The test assertion failure "left: 0, right: 2" for idx 1 confirms the actual LSN is 0 for the second entry.
-    // It seems auto-commit transactions or certain operations are reusing LSN 0 or not incrementing as expected in the physical WAL log for Puts.
-    // However, the test's goal is to verify DELETE integration.
-    // We should focus on verifying that the DELETE operation (idx 4) is present and is a Delete entry.
-
-    // Instead of asserting exact LSNs which are implementation details of the LogManager/WalWriter interaction,
-    // let's verify the sequence of operations types and their keys/values where appropriate.
-
-    assert_eq!(wal_entries.len(), 7, "Total physical WAL entries should be 7");
-
-    let mut physical_data_ops = 0;
-
-    for (idx, entry) in wal_entries.iter().enumerate() {
-        match entry {
-            WalEntry::Put { lsn: _, transaction_id: _, .. } => {
-                // Verify it's a Put
-                physical_data_ops += 1;
-            }
-            WalEntry::Delete { lsn: _, transaction_id: _, .. } => {
-                // Verify it's a Delete
-                // The 5th operation (index 4) should be the DELETE
-                if idx == 4 {
-                    // expected position for DELETE
-                }
-                physical_data_ops += 1;
-            }
-            // TransactionCommit/Rollback should not be in the physical store WAL with the new design
-            WalEntry::TransactionCommit { lsn, transaction_id, .. } => {
-                assert!(false, "Unexpected TransactionCommit (lsn:{}, tx:{}) in physical store WAL at index {}", lsn, transaction_id, idx);
-            }
-            WalEntry::TransactionRollback { lsn, transaction_id, .. } => {
-                assert!(false, "Unexpected TransactionRollback (lsn:{}, tx:{}) in physical store WAL at index {}", lsn, transaction_id, idx);
-            }
-        }
+    for sql in [
+        "CREATE TABLE test_lsn (id INTEGER PRIMARY KEY, name TEXT)",
+        "INSERT INTO test_lsn (id, name) VALUES (1, 'Alice')",
+        "INSERT INTO test_lsn (id, name) VALUES (2, 'Bob')",
+        "UPDATE test_lsn SET name = 'Alicia' WHERE id = 1",
+        "DELETE FROM test_lsn WHERE id = 2",
+        "BEGIN",
+        "INSERT INTO test_lsn (id, name) VALUES (3, 'Charlie')",
+        "UPDATE test_lsn SET name = 'AliceNewName' WHERE id = 1",
+        "COMMIT",
+    ] {
+        conn.execute(sql).unwrap();
     }
 
-    // Expected physical data operations:
-    // 1. Put Schema (_schema_test_lsn) - Tx0 (LSN 0)
-    // 2. Put (1, "Alice") - Tx0 (LSN 2)
-    // 3. Put (2, "Bob") - Tx0 (LSN 4)
-    // 4. Put (1, "Alicia") for UPDATE WHERE id=1 - Tx0 (LSN 6)
-    // 5. Delete (2) for DELETE WHERE id=2 - Tx0 (LSN 8)
-    // 6. Put (3, "Charlie") - Tx1 (LSN 11)
-    // 7. Put (1, "AliceNewName") for UPDATE WHERE id=1 in TX1 - Tx1 (LSN 12)
-    assert_eq!(physical_data_ops, 7, "Expected 7 data operations in physical WAL");
-    assert_eq!(wal_entries.len(), 7, "Total physical WAL entries should be 7");
-
-    temp_dir.close().expect("Failed to remove temp dir");
+    let physical_wal_path = derive_wal_path(&db_path);
+    let entries = read_all_wal_entries(&physical_wal_path).unwrap();
+    // Seven original data operations, followed by their new durable decision.
+    assert_eq!(entries.len(), 8);
+    let keys: [&[u8]; 7] = [
+        b"schema:test_lsn",
+        b"test_lsn_pk_id_1",
+        b"test_lsn_pk_id_2",
+        b"test_lsn_pk_id_1",
+        b"test_lsn_pk_id_2",
+        b"test_lsn_pk_id_3",
+        b"test_lsn_pk_id_1",
+    ];
+    let mut explicit = None;
+    let mut previous_lsn = 0;
+    for (i, entry) in entries[..7].iter().enumerate() {
+        let (key, id, lsn) = match entry {
+            WalEntry::Put { key, transaction_id, lsn, .. } if i != 4 => {
+                (key, *transaction_id, *lsn)
+            }
+            WalEntry::Delete { key, transaction_id, lsn, .. } if i == 4 => {
+                (key, *transaction_id, *lsn)
+            }
+            _ => panic!("unexpected data operation at {i}: {entry:?}"),
+        };
+        assert_eq!(key.as_slice(), keys[i]);
+        if i < 5 {
+            assert_eq!(id, 0);
+        } else {
+            assert_ne!(id, 0);
+            assert_eq!(*explicit.get_or_insert(id), id);
+            assert!(lsn > previous_lsn);
+        }
+        previous_lsn = lsn;
+    }
+    match entries.last().unwrap() {
+        WalEntry::TransactionCommit { transaction_id, lsn } => {
+            assert_eq!(Some(*transaction_id), explicit);
+            assert!(*lsn > previous_lsn);
+        }
+        other => panic!("missing physical durability decision: {other:?}"),
+    }
+    use crate::api::QueryResult;
+    use crate::api::Value;
+    let QueryResult::Data(ds) = conn.query("SELECT id, name FROM test_lsn").unwrap() else {
+        panic!("expected data");
+    };
+    assert_eq!(ds.rows.len(), 2);
+    assert!(ds
+        .rows
+        .iter()
+        .any(|r| r.values == [Value::Integer(1), Value::Text("AliceNewName".into())]));
+    assert!(ds.rows.iter().any(|r| r.values == [Value::Integer(3), Value::Text("Charlie".into())]));
 }
-
 #[test]
 fn deletes_do_not_resurrect_superseded_transaction_versions() {
     let dir = tempdir().unwrap();

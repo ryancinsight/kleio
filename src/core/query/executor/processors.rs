@@ -147,6 +147,18 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> CommandProcesso
                         format!("{}_{}", table_name, uuid::Uuid::new_v4()).into_bytes()
                     };
 
+                    // A legacy explicit transaction may not overwrite an
+                    // already visible canonical row. Profile batches perform
+                    // the same check during preflight before any mutation.
+                    if current_op_tx_id.0 != 0
+                        && !executor.physical_authority
+                        && pk_value_opt.is_some()
+                        && executor.get(&kv_key)?.is_some()
+                    {
+                        return Err(OxidbError::ConstraintViolation(
+                            "Duplicate or ambiguous canonical primary key".into(),
+                        ));
+                    }
                     // Use the owned row for indexing before moving it to storage.
                     for col_def in &schema.columns {
                         if col_def.is_primary_key || col_def.is_unique {
