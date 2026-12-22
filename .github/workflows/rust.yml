@@ -11,8 +11,18 @@ env:
 
 jobs:
   build_and_test:
-    name: Build and Test
-    runs-on: ubuntu-latest
+    name: ${{ matrix.check_name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            check_name: Build and Test
+          - os: macos-15
+            check_name: Build and Test (macOS)
+          - os: windows-2022
+            check_name: Build and Test (Windows)
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
