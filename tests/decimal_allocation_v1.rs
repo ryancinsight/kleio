@@ -1,3 +1,5 @@
+#![cfg(not(target_arch = "wasm32"))]
+
 use kleio::core::common::types::{Decimal, DecimalType};
 use std::hint::black_box;
 #[path = "support/thread_alloc.rs"]

@@ -1,70 +1,43 @@
-//! Strict allocation witness for synchronous, calling-thread-only kernels.
-//! Do not use for operations that intentionally allocate via worker threads.
+//! Calling-thread budgets for synchronous kernels. Worker traffic is excluded.
+//! Measure attempted requests and full resize targets, including failures.
 
-use std::alloc::{GlobalAlloc, Layout, System};
-use std::cell::Cell;
-
-struct Counting;
-
-thread_local! {
-    // Const initialization and a trivially droppable state avoid heap/TLS
-    // destructor initialization in the allocator itself.
-    static ACTIVE: Cell<Option<(usize, usize)>> = const { Cell::new(None) };
-}
+use mnemosyne::counting::{measure_attempts, AttemptAllocator};
+use std::alloc::System;
 
 #[global_allocator]
-static ALLOCATOR: Counting = Counting;
+static ALLOCATOR: AttemptAllocator<System> = AttemptAllocator::new(System);
 
-fn record(bytes: usize) {
-    // Allocations during unrelated thread startup/teardown cannot belong to
-    // this measured scope. An unavailable TLS slot must never panic here.
-    let _ = ACTIVE.try_with(|slot| {
-        if let Some((calls, requested)) = slot.get() {
-            // GlobalAlloc must not unwind, even on theoretical counter overflow.
-            slot.set(Some((calls.saturating_add(1), requested.saturating_add(bytes))));
+/// Includes nested scopes. An unrepresentable total must fail the budget.
+pub fn measure<T>(work: impl FnOnce() -> T) -> (T, (usize, usize)) {
+    let (value, attempts) = measure_attempts(work);
+    let counts = attempts.expect("allocation request total overflowed usize");
+    (value, (counts.operations(), counts.requested_bytes))
+}
+
+#[test]
+fn nested_shrink_charges_the_full_target_once() {
+    use std::alloc::{alloc, dealloc, realloc, Layout};
+    use std::hint::black_box;
+
+    let large = Layout::from_size_align(64, 8).unwrap();
+    let small = Layout::from_size_align(16, 8).unwrap();
+    let (inner, outer) = measure(|| {
+        // SAFETY: both layouts are nonempty and have the same alignment.
+        // A failed resize leaves the original block live.
+        unsafe {
+            let ptr = black_box(alloc(large));
+            assert!(!ptr.is_null());
+            ptr.write_volatile(37);
+            let (resized, counts) = measure(|| black_box(realloc(ptr, large, small.size())));
+            if resized.is_null() {
+                dealloc(ptr, large);
+                panic!("small test resize failed");
+            }
+            assert_eq!(resized.read_volatile(), 37);
+            dealloc(resized, small);
+            counts
         }
     });
-}
-
-unsafe impl GlobalAlloc for Counting {
-    unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        record(layout.size());
-        unsafe { System.alloc(layout) }
-    }
-
-    unsafe fn alloc_zeroed(&self, layout: Layout) -> *mut u8 {
-        record(layout.size());
-        unsafe { System.alloc_zeroed(layout) }
-    }
-
-    unsafe fn realloc(&self, ptr: *mut u8, layout: Layout, size: usize) -> *mut u8 {
-        record(size);
-        unsafe { System.realloc(ptr, layout, size) }
-    }
-
-    unsafe fn dealloc(&self, ptr: *mut u8, layout: Layout) {
-        unsafe { System.dealloc(ptr, layout) }
-    }
-}
-
-struct Scope;
-
-impl Drop for Scope {
-    fn drop(&mut self) {
-        let _ = ACTIVE.try_with(|slot| slot.set(None));
-    }
-}
-
-/// Count all alloc, alloc_zeroed and realloc requests on this thread during
-/// a synchronous closure; bytes are cumulative requested bytes, not peak.
-pub fn measure<T>(work: impl FnOnce() -> T) -> (T, (usize, usize)) {
-    let scope = ACTIVE.with(|slot| {
-        assert!(slot.get().is_none(), "nested allocation measurement");
-        slot.set(Some((0, 0)));
-        Scope
-    });
-    let value = work();
-    let counts = ACTIVE.with(|slot| slot.get().expect("active allocation measurement"));
-    drop(scope);
-    (value, counts)
+    assert_eq!(inner, (1, 16));
+    assert_eq!(outer, (2, 80));
 }
