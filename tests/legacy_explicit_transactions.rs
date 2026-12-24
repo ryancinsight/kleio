@@ -1,6 +1,6 @@
 use kleio::{Connection, Value};
 use std::collections::BTreeMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 fn rows(conn: &mut Connection, sql: &str) -> BTreeMap<i64, String> {
     conn.query_all(sql)
@@ -13,6 +13,84 @@ fn rows(conn: &mut Connection, sql: &str) -> BTreeMap<i64, String> {
             (*id, name.clone())
         })
         .collect()
+}
+
+fn synthetic_worker_path(variable: &str) -> Option<PathBuf> {
+    let path = PathBuf::from(std::env::var_os(variable)?);
+    let root = PathBuf::from(
+        std::env::var_os("KLEIO_SYNTHETIC_ROOT").expect("missing synthetic worker root"),
+    );
+    let nonce = std::env::var("KLEIO_SYNTHETIC_NONCE").expect("missing synthetic worker nonce");
+    assert_eq!(
+        root.file_name().and_then(|name| name.to_str()),
+        Some(nonce.as_str()),
+        "worker root nonce mismatch"
+    );
+    let canonical_root = root.canonicalize().unwrap();
+    let canonical_parent = path.parent().unwrap().canonicalize().unwrap();
+    assert_eq!(
+        canonical_parent, canonical_root,
+        "worker path escaped its disposable root"
+    );
+    Some(path)
+}
+
+fn directory_bytes(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+    fn visit(root: &Path, directory: &Path, files: &mut BTreeMap<PathBuf, Vec<u8>>) {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let entry = entry.unwrap();
+            let kind = entry.file_type().unwrap();
+            if kind.is_dir() {
+                visit(root, &entry.path(), files);
+            } else if kind.is_file() {
+                files.insert(
+                    entry.path().strip_prefix(root).unwrap().to_path_buf(),
+                    std::fs::read(entry.path()).unwrap(),
+                );
+            }
+        }
+    }
+    let mut files = BTreeMap::new();
+    visit(root, root, &mut files);
+    files
+}
+
+#[cfg(unix)]
+fn legacy_directory_alias(target: &Path, alias: &Path) {
+    std::os::unix::fs::symlink(target, alias).unwrap();
+}
+
+#[cfg(windows)]
+fn legacy_directory_alias(target: &Path, alias: &Path) {
+    if std::os::windows::fs::symlink_dir(target, alias).is_ok() {
+        return;
+    }
+    let output = std::process::Command::new("powershell.exe")
+        .args([
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            "$ErrorActionPreference='Stop'; New-Item -ItemType Junction -Path $env:KLEIO_TEST_LINK -Target $env:KLEIO_TEST_TARGET | Out-Null",
+        ])
+        .env("KLEIO_TEST_LINK", alias)
+        .env("KLEIO_TEST_TARGET", target)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{:?}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[cfg(unix)]
+fn remove_legacy_directory_alias(alias: &Path) {
+    std::fs::remove_file(alias).unwrap();
+}
+
+#[cfg(windows)]
+fn remove_legacy_directory_alias(alias: &Path) {
+    std::fs::remove_dir(alias).unwrap();
 }
 
 fn seed(path: &Path) -> Connection {
@@ -114,11 +192,12 @@ fn explicit_commit_and_abandon_reopen_preserve_last_acknowledged_rows() {
 }
 
 #[test]
+#[ignore = "orchestrated synthetic subprocess fixture"]
 fn legacy_worker() {
-    let Some(path) = std::env::var_os("KLEIO_LEGACY_PHASE_PATH") else {
+    let Some(path) = synthetic_worker_path("KLEIO_LEGACY_PHASE_PATH") else {
         return;
     };
-    let mut conn = seed_with_constraint(Path::new(&path), " UNIQUE");
+    let mut conn = seed_with_constraint(&path, " UNIQUE");
     if std::env::var_os("KLEIO_LEGACY_WAL_ONLY").is_none() {
         conn.persist().unwrap();
     }
@@ -163,7 +242,12 @@ fn legacy_physical_decisions_survive_abrupt_process_exit() {
                     worker.env_remove("KLEIO_CLEAN_CLOSE");
                 }
                 let result = worker
-                    .args(["--exact", "legacy_worker"])
+                    .args(["--ignored", "--exact", "legacy_worker"])
+                    .env("KLEIO_SYNTHETIC_ROOT", dir.path())
+                    .env(
+                        "KLEIO_SYNTHETIC_NONCE",
+                        dir.path().file_name().unwrap(),
+                    )
                     .env("KLEIO_LEGACY_PHASE_PATH", &path)
                     .env("KLEIO_LEGACY_PHASE_MODE", phase)
                     .output()
@@ -232,9 +316,15 @@ fn secondary_unique_update_rollback_restores_index_entries() {
 }
 
 #[test]
+#[ignore = "orchestrated synthetic subprocess fixture"]
 fn competing_legacy_worker() {
-    let Some(path) = std::env::var_os("KLEIO_CONTENDED_LEGACY") else { return };
-    assert!(matches!(Connection::open(path), Err(kleio::OxidbError::LockConflict { .. })));
+    let Some(path) = synthetic_worker_path("KLEIO_CONTENDED_LEGACY") else {
+        return;
+    };
+    assert!(matches!(
+        Connection::open(path),
+        Err(kleio::OxidbError::LockConflict { .. })
+    ));
     std::process::exit(47);
 }
 
@@ -249,6 +339,7 @@ fn directory_lease_excludes_competing_connections_until_close() {
     writer.execute("INSERT INTO records VALUES (3,'private')").unwrap();
     let before = std::fs::read(&path).unwrap();
     let wal = std::fs::read(path.with_extension("db.wal")).unwrap();
+    let stable_files = directory_bytes(dir.path());
     let sibling = dir.path().join("other.db");
     for candidate in [path.clone(), dir.path().join("./legacy.db"), sibling.clone()] {
         assert!(matches!(
@@ -256,20 +347,44 @@ fn directory_lease_excludes_competing_connections_until_close() {
             Err(kleio::OxidbError::LockConflict { .. })
         ));
         let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--exact", "competing_legacy_worker"])
+            .args(["--ignored", "--exact", "competing_legacy_worker"])
+            .env("KLEIO_SYNTHETIC_ROOT", dir.path())
+            .env(
+                "KLEIO_SYNTHETIC_NONCE",
+                dir.path().file_name().unwrap(),
+            )
             .env("KLEIO_CONTENDED_LEGACY", candidate)
             .output()
             .unwrap();
         assert_eq!(child.status.code(), Some(47), "{child:?}");
+        assert_eq!(directory_bytes(dir.path()), stable_files);
     }
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
-        let alias = dir.path().join("alias");
-        std::os::unix::fs::symlink(dir.path(), &alias).unwrap();
+        let alias = dir
+            .path()
+            .parent()
+            .unwrap()
+            .join(format!("{}-alias", dir.path().file_name().unwrap().to_string_lossy()));
+        legacy_directory_alias(dir.path(), &alias);
+        let candidate = alias.join("legacy.db");
         assert!(matches!(
-            Connection::open(alias.join("legacy.db")),
+            Connection::open(&candidate),
             Err(kleio::OxidbError::LockConflict { .. })
         ));
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--ignored", "--exact", "competing_legacy_worker"])
+            .env("KLEIO_SYNTHETIC_ROOT", dir.path())
+            .env(
+                "KLEIO_SYNTHETIC_NONCE",
+                dir.path().file_name().unwrap(),
+            )
+            .env("KLEIO_CONTENDED_LEGACY", candidate)
+            .output()
+            .unwrap();
+        assert_eq!(child.status.code(), Some(47), "{child:?}");
+        remove_legacy_directory_alias(&alias);
+        assert_eq!(directory_bytes(dir.path()), stable_files);
     }
     assert!(!sibling.exists());
     assert_eq!(std::fs::read(&path).unwrap(), before);
@@ -294,6 +409,49 @@ fn reserved_lock_path_is_never_a_database_or_truncated() {
     std::fs::write(&marker, b"unrelated").unwrap();
     assert!(Connection::open(dir.path().join("legacy.db")).is_err());
     assert_eq!(std::fs::read(&marker).unwrap(), b"unrelated");
+}
+
+
+#[test]
+fn nonregular_reserved_lock_path_is_rejected_without_mutation() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = dir.path().join(".kleio-legacy.lock");
+    std::fs::create_dir(&marker).unwrap();
+    let before = directory_bytes(dir.path());
+    assert!(Connection::open(dir.path().join("legacy.db")).is_err());
+    assert_eq!(directory_bytes(dir.path()), before);
+
+    let dir = tempfile::tempdir().unwrap();
+    let target = dir.path().join("target");
+    std::fs::write(&target, b"do not follow").unwrap();
+    let marker = dir.path().join(".kleio-legacy.lock");
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&target, &marker).unwrap();
+    #[cfg(windows)]
+    if std::os::windows::fs::symlink_file(&target, &marker).is_err() {
+        return;
+    }
+    let before = directory_bytes(dir.path());
+    assert!(Connection::open(dir.path().join("legacy.db")).is_err());
+    assert_eq!(directory_bytes(dir.path()), before);
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_reserved_legacy_names_reject_trailing_dot_and_space_aliases() {
+    for name in [
+        ".kleio-legacy.lock.",
+        ".kleio-legacy.lock ",
+        "oxidb.",
+        "oxidb ",
+        "oxidb.wal.",
+        "oxidb_indexes ",
+        "checkpoint.tmp.",
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(Connection::open(dir.path().join(name)).is_err(), "admitted {name}");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+    }
 }
 
 #[test]
