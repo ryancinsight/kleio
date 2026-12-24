@@ -208,9 +208,7 @@ pub(super) fn lock_legacy_directory(
     name: &std::ffi::OsStr,
 ) -> Result<WriterLease, OxidbError> {
     const MARKER: &str = ".kleio-legacy.lock";
-    let reserved = Path::new(name)
-        .extension()
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("tmp"))
+    let reserved = Path::new(name).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("tmp"))
         || name.eq_ignore_ascii_case("oxidb")
         || name.eq_ignore_ascii_case(MARKER)
         || name.eq_ignore_ascii_case("oxidb.wal")
@@ -220,11 +218,8 @@ pub(super) fn lock_legacy_directory(
         // Win32 aliases names with trailing spaces or dots to the same entry.
         // Reject the raw caller spelling before it can address a sidecar.
         let normalized = name.to_string_lossy();
-        let normalized = normalized
-            .trim_end_matches(|character| character == ' ' || character == '.');
-        Path::new(normalized)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("tmp"))
+        let normalized = normalized.trim_end_matches([' ', '.']);
+        Path::new(normalized).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("tmp"))
             || normalized.eq_ignore_ascii_case("oxidb")
             || normalized.eq_ignore_ascii_case(MARKER)
             || normalized.eq_ignore_ascii_case("oxidb.wal")

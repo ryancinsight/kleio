@@ -15,6 +15,19 @@ fn rows(conn: &mut Connection, sql: &str) -> BTreeMap<i64, String> {
         .collect()
 }
 
+fn worker_root() -> tempfile::TempDir {
+    tempfile::Builder::new().prefix("kleio-worker-").rand_bytes(16).tempdir().unwrap()
+}
+
+fn worker_command(root: &Path, test: &str) -> std::process::Command {
+    let mut command = std::process::Command::new(std::env::current_exe().unwrap());
+    command
+        .args(["--ignored", "--exact", test])
+        .env("KLEIO_SYNTHETIC_ROOT", root)
+        .env("KLEIO_SYNTHETIC_NONCE", root.file_name().unwrap());
+    command
+}
+
 fn synthetic_worker_path(variable: &str) -> Option<PathBuf> {
     let path = PathBuf::from(std::env::var_os(variable)?);
     let root = PathBuf::from(
@@ -27,11 +40,14 @@ fn synthetic_worker_path(variable: &str) -> Option<PathBuf> {
         "worker root nonce mismatch"
     );
     let canonical_root = root.canonicalize().unwrap();
+    assert_eq!(canonical_root.parent().unwrap(), std::env::temp_dir().canonicalize().unwrap());
+    assert!(nonce.starts_with("kleio-worker-") && nonce.len() == "kleio-worker-".len() + 16);
+    assert_eq!(canonical_root.file_name().unwrap(), root.file_name().unwrap());
+    if let Ok(meta) = path.symlink_metadata() {
+        assert!(meta.is_file());
+    }
     let canonical_parent = path.parent().unwrap().canonicalize().unwrap();
-    assert_eq!(
-        canonical_parent, canonical_root,
-        "worker path escaped its disposable root"
-    );
+    assert_eq!(canonical_parent, canonical_root, "worker path escaped its disposable root");
     Some(path)
 }
 
@@ -76,11 +92,7 @@ fn legacy_directory_alias(target: &Path, alias: &Path) {
         .env("KLEIO_TEST_TARGET", target)
         .output()
         .unwrap();
-    assert!(
-        output.status.success(),
-        "{:?}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert!(output.status.success(), "{:?}", String::from_utf8_lossy(&output.stderr));
 }
 
 #[cfg(unix)]
@@ -228,9 +240,9 @@ fn legacy_physical_decisions_survive_abrupt_process_exit() {
     for checkpoint in [true, false] {
         for clean in [true, false] {
             for phase in ["commit", "abort", "pending"] {
-                let dir = tempfile::tempdir().unwrap();
+                let dir = worker_root();
                 let path = dir.path().join("legacy.db");
-                let mut worker = std::process::Command::new(std::env::current_exe().unwrap());
+                let mut worker = worker_command(dir.path(), "legacy_worker");
                 if checkpoint {
                     worker.env_remove("KLEIO_LEGACY_WAL_ONLY");
                 } else {
@@ -242,12 +254,6 @@ fn legacy_physical_decisions_survive_abrupt_process_exit() {
                     worker.env_remove("KLEIO_CLEAN_CLOSE");
                 }
                 let result = worker
-                    .args(["--ignored", "--exact", "legacy_worker"])
-                    .env("KLEIO_SYNTHETIC_ROOT", dir.path())
-                    .env(
-                        "KLEIO_SYNTHETIC_NONCE",
-                        dir.path().file_name().unwrap(),
-                    )
                     .env("KLEIO_LEGACY_PHASE_PATH", &path)
                     .env("KLEIO_LEGACY_PHASE_MODE", phase)
                     .output()
@@ -321,16 +327,13 @@ fn competing_legacy_worker() {
     let Some(path) = synthetic_worker_path("KLEIO_CONTENDED_LEGACY") else {
         return;
     };
-    assert!(matches!(
-        Connection::open(path),
-        Err(kleio::OxidbError::LockConflict { .. })
-    ));
+    assert!(matches!(Connection::open(path), Err(kleio::OxidbError::LockConflict { .. })));
     std::process::exit(47);
 }
 
 #[test]
 fn directory_lease_excludes_competing_connections_until_close() {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = worker_root();
     let path = dir.path().join("legacy.db");
     drop(seed(&path));
     let mut writer = Connection::open(&path).unwrap();
@@ -346,13 +349,7 @@ fn directory_lease_excludes_competing_connections_until_close() {
             Connection::open(&candidate),
             Err(kleio::OxidbError::LockConflict { .. })
         ));
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--ignored", "--exact", "competing_legacy_worker"])
-            .env("KLEIO_SYNTHETIC_ROOT", dir.path())
-            .env(
-                "KLEIO_SYNTHETIC_NONCE",
-                dir.path().file_name().unwrap(),
-            )
+        let child = worker_command(dir.path(), "competing_legacy_worker")
             .env("KLEIO_CONTENDED_LEGACY", candidate)
             .output()
             .unwrap();
@@ -372,13 +369,7 @@ fn directory_lease_excludes_competing_connections_until_close() {
             Connection::open(&candidate),
             Err(kleio::OxidbError::LockConflict { .. })
         ));
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--ignored", "--exact", "competing_legacy_worker"])
-            .env("KLEIO_SYNTHETIC_ROOT", dir.path())
-            .env(
-                "KLEIO_SYNTHETIC_NONCE",
-                dir.path().file_name().unwrap(),
-            )
+        let child = worker_command(dir.path(), "competing_legacy_worker")
             .env("KLEIO_CONTENDED_LEGACY", candidate)
             .output()
             .unwrap();
@@ -410,7 +401,6 @@ fn reserved_lock_path_is_never_a_database_or_truncated() {
     assert!(Connection::open(dir.path().join("legacy.db")).is_err());
     assert_eq!(std::fs::read(&marker).unwrap(), b"unrelated");
 }
-
 
 #[test]
 fn nonregular_reserved_lock_path_is_rejected_without_mutation() {
@@ -522,10 +512,10 @@ fn explicit_checkpoint_publishes_before_close_and_resumes_wal_decisions() {
 #[test]
 fn native_wal_filename_is_consistent_across_process_restart() {
     use std::os::unix::ffi::OsStrExt;
-    let root = tempfile::tempdir().unwrap();
+    let root = worker_root();
     let path = root.path().join(std::ffi::OsStr::from_bytes(b"legacy.\xff"));
-    let output = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--exact", "legacy_worker"])
+    let output = worker_command(root.path(), "legacy_worker")
+        .env_remove("KLEIO_LEGACY_WAL_ONLY")
         .env("KLEIO_LEGACY_PHASE_PATH", &path)
         .env("KLEIO_LEGACY_PHASE_MODE", "commit")
         .env_remove("KLEIO_CLEAN_CLOSE")
