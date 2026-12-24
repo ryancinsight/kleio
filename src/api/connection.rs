@@ -791,7 +791,7 @@ mod tests {
         assert!(matches!(db.executor.handle_vacuum().unwrap(), ExecutionResult::Success));
         assert_eq!(count(&db), 17);
         drop(handle);
-        assert!(matches!(db.executor.handle_vacuum().unwrap(), ExecutionResult::Success));
+        assert!(matches!(db.execute("VACUUM").unwrap(), QueryResult::Success));
         assert_eq!(count(&db), 1);
         assert_eq!(std::fs::read(&wal).unwrap(), wal_before);
         assert_eq!(
