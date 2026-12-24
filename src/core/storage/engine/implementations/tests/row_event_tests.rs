@@ -459,8 +459,9 @@ fn active_gc_sparse_inline_cutoff_and_spill_keep_exact_authority() {
     let mut memory = InMemoryKvStore::new();
 
     // These IDs have identical low bits, but alternate between distant
-    // regions including the upper u64 boundary. Two rows sit on either
-    // side of the 32-creator inline cutoff (including transaction zero).
+    // regions including the upper u64 boundary. Rows cover the exact
+    // inline cutoff, first spill and later spilled duplicates (including
+    // pending and omitted creators). Two spilling rows reuse scratch.
     let ids: Vec<_> =
         (0_u64..32).map(|i| if i % 2 == 0 { u64::MAX - i * 128 } else { 127 + i * 128 }).collect();
     let pending = ids[0];
@@ -472,11 +473,16 @@ fn active_gc_sparse_inline_cutoff_and_spill_keep_exact_authority() {
         pending: u64,
         omitted: u64,
     ) -> Oracle {
-        let keys = [b"inline".as_slice(), b"spill".as_slice(), b"inline-after".as_slice()];
+        let keys = [
+            (b"inline".as_slice(), 31),
+            (b"edge".as_slice(), 32),
+            (b"spill".as_slice(), 33),
+            (b"spill-again".as_slice(), 33),
+            (b"inline-after".as_slice(), 31),
+        ];
         let mut model = Oracle::default();
-        for (i, key) in keys.into_iter().enumerate() {
+        for (key, count) in keys {
             put(store, &mut model, key, 0, 0, b"seed");
-            let count = if i == 1 { 32 } else { 31 };
             for round in 0_u8..3 {
                 for (j, &id) in ids[..count].iter().enumerate() {
                     put(store, &mut model, key, id, j as u64, &[round, j as u8]);
@@ -496,7 +502,7 @@ fn active_gc_sparse_inline_cutoff_and_spill_keep_exact_authority() {
         supplied.insert(pending);
         store.gc(GcHorizon::ReadersMayBeActive, &supplied).unwrap();
         store.gc(GcHorizon::ReadersMayBeActive, &supplied).unwrap();
-        for key in keys {
+        for (key, _) in keys {
             for own in [0, pending] {
                 let mut views = vec![HashSet::new(), model.committed.clone(), supplied.clone()];
                 views.extend(ids.iter().map(|&id| HashSet::from([id])));
@@ -514,9 +520,13 @@ fn active_gc_sparse_inline_cutoff_and_spill_keep_exact_authority() {
 
     let model = drive(&mut file, &ids, pending, omitted);
     drive(&mut memory, &ids, pending, omitted);
-    for (key, n) in
-        [(b"inline".as_slice(), 32), (b"spill".as_slice(), 33), (b"inline-after".as_slice(), 32)]
-    {
+    for (key, n) in [
+        (b"inline".as_slice(), 32),
+        (b"edge".as_slice(), 33),
+        (b"spill".as_slice(), 34),
+        (b"spill-again".as_slice(), 34),
+        (b"inline-after".as_slice(), 32),
+    ] {
         let expected: Vec<_> = model.events[key]
             .iter()
             .enumerate()
