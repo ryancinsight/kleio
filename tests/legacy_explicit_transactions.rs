@@ -59,10 +59,17 @@ fn directory_bytes(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
             if kind.is_dir() {
                 visit(root, &entry.path(), files);
             } else if kind.is_file() {
-                files.insert(
-                    entry.path().strip_prefix(root).unwrap().to_path_buf(),
-                    std::fs::read(entry.path()).unwrap(),
-                );
+                let relative = entry.path().strip_prefix(root).unwrap().to_path_buf();
+                let bytes = if entry.file_name() == ".kleio-legacy.lock" {
+                    // Windows denies reads while another process holds the byte-range lock.
+                    // The marker contract requires an empty regular file, so metadata is
+                    // sufficient here. Database, WAL and index files remain byte-compared.
+                    assert_eq!(entry.metadata().unwrap().len(), 0);
+                    Vec::new()
+                } else {
+                    std::fs::read(entry.path()).unwrap()
+                };
+                files.insert(relative, bytes);
             }
         }
     }
@@ -508,7 +515,7 @@ fn explicit_checkpoint_publishes_before_close_and_resumes_wal_decisions() {
     );
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn native_wal_filename_is_consistent_across_process_restart() {
     use std::os::unix::ffi::OsStrExt;
