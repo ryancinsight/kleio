@@ -55,13 +55,11 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for InMemoryKvStore {
     ) -> Result<(), OxidbError> {
         let id = transaction.id.0;
         self.check_transaction(id)?;
-        if id == 0 {
-            if let Some(versions) = self.data.get(&key) {
-                check_autocommit_barrier(versions, &self.committed)?;
-            }
-        }
         let versions = self.data.entry(key).or_default();
         if id == 0 {
+            // Vacant rows cannot conflict; occupied rows remain unmodified
+            // until their physical decisions have all been verified.
+            check_autocommit_barrier(versions, &self.committed)?;
             versions.clear();
         } else {
             for version in versions.iter_mut().rev() {
