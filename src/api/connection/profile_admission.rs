@@ -22,6 +22,19 @@ fn ambiguous_manifest(metadata: &fs::Metadata) -> bool {
 }
 
 fn reject_manifest(directory: &Path) -> Result<(), OxidbError> {
+    // These two entries survive a lost or replaced manifest. Never let a
+    // legacy opener checkpoint (and retire) the authoritative physical WAL.
+    let present = |name: &str| -> std::io::Result<bool> {
+        match fs::symlink_metadata(directory.join(name)) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(e),
+        }
+    };
+    let writer = present("writer.lock")?;
+    if writer && present("rows.db.wal")? {
+        return Err(OxidbError::Storage("Reserved transactional profile markers".into()));
+    }
     let manifest = directory.join("manifest");
     let metadata = match fs::symlink_metadata(&manifest) {
         Ok(metadata) => metadata,
@@ -45,15 +58,7 @@ fn reject_manifest(directory: &Path) -> Result<(), OxidbError> {
     // The namespace identifies every known or future profile version. A short
     // prefix plus a writer marker suggests interrupted profile creation.
     let partial_with_writer =
-        if filled < PROFILE_MAGIC.len() && PROFILE_MAGIC.starts_with(&magic[..filled]) {
-            match fs::symlink_metadata(directory.join("writer.lock")) {
-                Ok(_) => true,
-                Err(error) if error.kind() == ErrorKind::NotFound => false,
-                Err(error) => return Err(error.into()),
-            }
-        } else {
-            false
-        };
+        writer && filled < PROFILE_MAGIC.len() && PROFILE_MAGIC.starts_with(&magic[..filled]);
     if partial_with_writer
         || (filled >= PROFILE_MAGIC.len() - 1 && PROFILE_MAGIC.starts_with(&magic[..filled]))
     {
@@ -131,10 +136,12 @@ pub(super) fn validate_profile_entries(
     expected_manifest: &[u8],
 ) -> Result<bool, OxidbError> {
     let existing = path.join("manifest").exists();
+    let mut has_wal = false;
     for entry in std::fs::read_dir(path)? {
         let entry = entry?;
         let name = entry.file_name();
         let kind = entry.file_type()?;
+        has_wal |= name == "rows.db.wal";
         let allowed = (name == "writer.lock" && kind.is_file())
             || (existing
                 && ((name == "manifest" || name == "rows.db.wal") && kind.is_file()
@@ -154,6 +161,11 @@ pub(super) fn validate_profile_entries(
         if name == "indexes" && kind.is_dir() && std::fs::read_dir(entry.path())?.next().is_some() {
             return Err(OxidbError::Storage("Transactional index directory must be empty".into()));
         }
+    }
+    if existing && !has_wal {
+        return Err(OxidbError::Storage(
+            "Missing authoritative profile WAL. Restore the original before reopening".into(),
+        ));
     }
     if existing {
         let manifest = path.join("manifest");

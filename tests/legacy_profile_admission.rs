@@ -448,3 +448,56 @@ fn future_and_interrupted_enclosing_profiles_fail_before_child_creation() {
         assert_eq!(snapshot(&path), before);
     }
 }
+
+#[test]
+fn damaged_profiles_cannot_turn_into_empty_or_legacy_databases() {
+    for version in 1..=3 {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("leased");
+        drop(seed_profile(version, &path));
+        for missing in ["rows.db.wal", "manifest"] {
+            let target = path.join(missing);
+            let saved = dir.path().join("saved");
+            std::fs::rename(&target, &saved).unwrap();
+            let before = snapshot(&path);
+            assert!(open_profile(version, &path).is_err(), "accepted missing {missing} v{version}");
+            assert!(Connection::open(path.join("rows.db")).is_err());
+            assert!(Connection::open(path.join("nested/other.db")).is_err());
+            assert_eq!(snapshot(&path), before);
+            if missing == "manifest" {
+                std::fs::write(&target, b"foreign").unwrap();
+                let corrupt = snapshot(&path);
+                assert!(Connection::open(path.join("rows.db")).is_err());
+                assert_eq!(snapshot(&path), corrupt);
+                std::fs::remove_file(&target).unwrap();
+            }
+            std::fs::rename(saved, target).unwrap();
+            assert_row(&mut open_profile(version, &path).unwrap());
+        }
+        let mut db = open_profile(version, &path).unwrap();
+        db.execute("INSERT INTO records VALUES (2,'continued')").unwrap();
+        drop(db);
+        let mut db = open_profile(version, &path).unwrap();
+        assert_eq!(db.query_all("SELECT * FROM records").unwrap().len(), 2);
+        assert_eq!(
+            db.query_all("SELECT * FROM records WHERE id=2").unwrap()[0].values,
+            [Value::Integer(2), Value::Text("continued".into())]
+        );
+    }
+}
+
+#[test]
+fn fresh_empty_profiles_establish_their_wal_before_reopen() {
+    for version in 1..=3 {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("leased");
+        drop(open_profile(version, &path).unwrap());
+        let wal = path.join("rows.db.wal");
+        assert_eq!(std::fs::metadata(&wal).unwrap().len(), 0);
+        drop(open_profile(version, &path).unwrap());
+        std::fs::remove_file(&wal).unwrap();
+        let before = snapshot(&path);
+        assert!(open_profile(version, &path).is_err());
+        assert_eq!(snapshot(&path), before);
+    }
+}

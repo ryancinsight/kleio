@@ -192,9 +192,12 @@ acknowledgement of the old failed call; successful resync and
 validation can issue a new receipt from the recovered current state.
 A receipt issued earlier continues to represent that historical
 boundary after later appends, rollback, abandonment, or uncertainty.
-An empty v1/v2 directory without an existing WAL cannot issue a
-receipt until the writer makes a physical record; v3 establishes its
-empty WAL during profile creation. An offline observer also requires
+New profiles sync the empty WAL before writing the manifest.
+Established profiles require that WAL, including historical v1/v2 directories
+that might have been empty. Restore a known original WAL or use a separate,
+reviewed export. Never substitute an empty log. A directory containing both
+`writer.lock` and `rows.db.wal` is reserved even if the manifest is damaged
+or missing. These checks cannot detect replacement by a valid shorter WAL. An offline observer also requires
 a previously issued receipt; it cannot certify arbitrary disk bytes.
 
 The observer captures exactly the authenticated same-file prefix once

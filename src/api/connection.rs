@@ -174,18 +174,16 @@ impl Connection {
                 return Err(OxidbError::Storage("Unknown transactional profile version".into()));
             }
         } else {
+            // Publish the marker last. An interrupted initialization with
+            // a WAL but no manifest must require explicit recovery.
+            OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(path.join("rows.db.wal"))?
+                .sync_all()?;
             let mut file = OpenOptions::new().create_new(true).write(true).open(&manifest)?;
             file.write_all(manifest_bytes)?;
             file.sync_all()?;
-            if decimal_catalog_mode {
-                // Give even an empty v3 profile an authoritative WAL path.
-                // A later missing WAL is not equivalent to an empty profile.
-                OpenOptions::new()
-                    .create_new(true)
-                    .write(true)
-                    .open(path.join("rows.db.wal"))?
-                    .sync_all()?;
-            }
         }
         let store = SimpleFileKvStore::open_wal_only(&path.join("rows.db"), lease)?;
         let log_manager = Arc::new(LogManager::with_next_lsn(store.recovered_lsn()));

@@ -24,7 +24,7 @@ pub(super) fn replay_wal_into_cache(
 ) -> Result<RecoveredDecisions, OxidbError> {
     let wal_file = match File::open(wal_file_path) {
         Ok(file) => file,
-        Err(error) if error.kind() == ErrorKind::NotFound => {
+        Err(error) if !strict && error.kind() == ErrorKind::NotFound => {
             return Ok(RecoveredDecisions::default())
         }
         Err(error) => return Err(OxidbError::Io(error)),
