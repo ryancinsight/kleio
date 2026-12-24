@@ -2,7 +2,7 @@ name: Rust CI
 
 on:
   push:
-    branches: [ "*" ] # Triggers on pushes to all branches
+    branches: [ "**" ] # Include branch names containing a slash.
   pull_request:
     branches: [ "main" ] # Triggers on pull requests to the main branch
 
@@ -11,8 +11,18 @@ env:
 
 jobs:
   build_and_test:
-    name: Build and Test
-    runs-on: ubuntu-latest
+    name: ${{ matrix.check_name }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            check_name: Build and Test
+          - os: macos-15
+            check_name: Build and Test (macOS)
+          - os: windows-2022
+            check_name: Build and Test (Windows)
+    runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout code
         uses: actions/checkout@v4
@@ -44,10 +54,19 @@ jobs:
         run: cargo fmt -- --check
 
       - name: Lint with Clippy
-        run: cargo clippy --all-targets --all-features -- -D warnings
+        run: cargo clippy --locked --all-targets --all-features -- -D warnings
 
       - name: Build
-        run: cargo build --verbose
+        run: cargo build --locked --verbose
 
       - name: Run tests
-        run: cargo nextest run --profile ci
+        run: cargo nextest run --locked --profile ci
+
+      - name: Check workspace examples and optional adapters
+        run: cargo check --locked --workspace --all-features --all-targets
+
+      - name: Test workspace with optional adapters
+        run: cargo nextest run --locked --workspace --all-features --profile ci
+
+      - name: Test documentation examples
+        run: cargo test --locked --doc -p kleio-db

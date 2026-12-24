@@ -1,16 +1,17 @@
-//! Performance Monitoring Demonstration for Oxidb
+//! Performance Monitoring Demonstration for Kleio
 //!
-//! This example demonstrates the comprehensive performance monitoring capabilities
-//! of Oxidb, showing how to track query performance, analyze bottlenecks, and
-//! get optimization recommendations.
+//! Measures supported SQL operations on disposable synthetic data. Unsupported
+//! SQL is reported separately; client-side reference calculations are not SQL
+//! benchmarks.
 
-use oxidb::{Connection, Value};
+use kleio::core::performance::PerformanceContext;
+use kleio::{Connection, OxidbError, Row, Value};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
-    println!("🚀 Oxidb Performance Monitoring Demonstration");
+    println!("🚀 Kleio Performance Monitoring Demonstration");
     println!("============================================");
 
-    // Create an in-memory database connection
+    // Open an isolated ephemeral file-backed database.
     let mut conn = Connection::open_in_memory()?;
 
     // Create a sample table
@@ -49,7 +50,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         conn.execute("SELECT * FROM users WHERE age > 30")?;
     }
 
-    // More complex queries with JOINs (simulated)
+    // Populate a second table for independent read workloads (not a JOIN).
     for i in 1..=50 {
         let params = [
             Value::Integer(i),
@@ -72,95 +73,154 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Simulate some DELETE operations
     conn.execute("DELETE FROM users WHERE age > 65")?;
 
-    // Generate and display performance report
-    println!("\n�� Generating Performance Report...");
-    println!("===================================");
+    // Independent expected state derived from fixture generation and mutations.
+    let expected = (1_i64..=100)
+        .map(|id| (id, if id <= 10 { id + 30 } else { 20 + id % 50 }))
+        .filter(|(_, age)| *age <= 65)
+        .collect::<Vec<_>>();
+    assert_eq!(expected.len(), 92);
 
-    let report = conn.get_performance_report()?;
+    let metrics = PerformanceContext::new();
+    println!("\nSupported SQL read timings (explicitly measured):");
+    let rows = measure(&mut conn, &metrics, "SELECT id, age FROM users")?;
+    let actual = integer_pairs(rows)?;
+    assert_eq!(actual, expected);
 
-    // Display query performance metrics
-    println!("\n🔍 Query Performance Analysis:");
-    println!("  • Total Queries Executed: {}", report.query_analysis.total_queries);
-    println!("  • Average Execution Time: {:?}", report.query_analysis.average_execution_time);
-    println!("  • Fastest Query: {:?}", report.query_analysis.fastest_query_time);
-    println!("  • Slowest Query: {:?}", report.query_analysis.slowest_query_time);
-    println!("  • Queries Per Second: {:.2}", report.query_analysis.queries_per_second);
-    println!(
-        "  • Slow Queries Detected: {}",
-        if report.query_analysis.slow_queries_detected { "Yes" } else { "No" }
-    );
+    let rows = measure(&mut conn, &metrics, "SELECT id, age FROM users WHERE age >= 25")?;
+    let lower_bound = integer_pairs(rows)?;
+    let expected_lower = expected.iter().copied().filter(|(_, age)| *age >= 25).collect::<Vec<_>>();
+    assert_eq!(lower_bound, expected_lower);
 
-    // Display transaction performance metrics
-    println!("\n💼 Transaction Performance Analysis:");
-    println!("  • Total Transactions: {}", report.transaction_analysis.total_transactions);
-    println!("  • Average Duration: {:?}", report.transaction_analysis.average_duration);
-    println!("  • Commit Rate: {:.1}%", report.transaction_analysis.commit_rate * 100.0);
-    println!("  • Abort Rate: {:.1}%", report.transaction_analysis.abort_rate * 100.0);
+    let rows = measure(&mut conn, &metrics, "SELECT name, email FROM users")?;
+    let mut names = rows
+        .into_iter()
+        .map(|row| match row.values.as_slice() {
+            [Value::Text(name), Value::Text(email)] => Ok((name.clone(), email.clone())),
+            _ => Err("Unexpected name/email row"),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    names.sort_unstable();
+    let mut expected_names = expected
+        .iter()
+        .map(|(id, _)| (format!("User{id}"), format!("user{id}@example.com")))
+        .collect::<Vec<_>>();
+    expected_names.sort_unstable();
+    assert_eq!(names, expected_names);
 
-    // Display storage performance metrics
-    println!("\n💾 Storage Performance Analysis:");
-    println!("  • Total Bytes Read: {} bytes", report.storage_analysis.total_bytes_read);
-    println!("  • Total Bytes Written: {} bytes", report.storage_analysis.total_bytes_written);
-    println!("  • Total I/O Operations: {}", report.storage_analysis.total_io_operations);
-    println!("  • Average I/O Duration: {:?}", report.storage_analysis.average_io_duration);
-    println!("  • Read/Write Ratio: {:.2}", report.storage_analysis.read_write_ratio);
+    let rows = measure(&mut conn, &metrics, "SELECT id, amount FROM orders WHERE amount > 50.0")?;
+    assert!(rows.is_empty());
+    let rows = measure(&mut conn, &metrics, "SELECT id, amount FROM orders WHERE amount > 30.0")?;
+    validate_positive_orders(rows)?;
 
-    // Display bottleneck analysis
-    println!("\n⚠️  Bottleneck Analysis:");
-    println!("  • Severity Level: {:?}", report.bottlenecks.severity);
-    if report.bottlenecks.bottlenecks.is_empty() {
-        println!("  • No significant bottlenecks detected! 🎉");
-    } else {
-        for bottleneck in &report.bottlenecks.bottlenecks {
-            println!("  • {}", bottleneck);
-        }
-    }
+    // Demonstrate the intended calculations without calling them SQL execution.
+    let range_count = lower_bound.iter().filter(|(_, age)| *age <= 35).count();
+    let expected_range = expected.iter().filter(|(_, age)| (25..=35).contains(age)).count();
+    assert_eq!(range_count, expected_range);
+    let average = actual.iter().map(|(_, age)| age).sum::<i64>() as f64 / actual.len() as f64;
+    println!("Client-side reference: count={}, age range 25–35={}, average={average:.3}, names sorted={}", actual.len(), range_count, names.len());
 
-    // Display optimization recommendations
-    println!("\n💡 Optimization Recommendations:");
-    for (i, recommendation) in report.recommendations.iter().enumerate() {
-        println!("  {}. {}", i + 1, recommendation);
-    }
-
-    // Demonstrate performance tracking over time
-    println!("\n⏱️  Performance Tracking Example:");
-    println!("  Executing a series of queries to show performance variation...");
-
-    let queries = [
+    println!("\nSQL features not implemented end to end:");
+    for sql in [
         "SELECT COUNT(*) FROM users",
         "SELECT * FROM users WHERE age BETWEEN 25 AND 35",
         "SELECT name, email FROM users ORDER BY name",
         "SELECT AVG(age) FROM users",
-        "SELECT * FROM orders WHERE amount > 50.0",
-    ];
-
-    for (i, query) in queries.iter().enumerate() {
-        let start = std::time::Instant::now();
-        let result = conn.execute(query)?;
-        let duration = start.elapsed();
-
-        match result {
-            oxidb::QueryResult::Data(data) => {
-                println!("  Query {}: {:?} - {} rows returned", i + 1, duration, data.row_count());
+    ] {
+        match conn.query(sql) {
+            Err(error @ (OxidbError::NotImplemented { .. } | OxidbError::SqlParsing(_))) => {
+                println!("  Unsupported: {sql}: {error}")
             }
-            oxidb::QueryResult::RowsAffected(count) => {
-                println!("  Query {}: {:?} - {} rows affected", i + 1, duration, count);
-            }
-            _ => {
-                println!("  Query {}: {:?} - operation completed", i + 1, duration);
-            }
+            Err(error) => return Err(error.into()),
+            Ok(_) => return Err(format!("Unsupported SQL unexpectedly succeeded: {sql}").into()),
         }
     }
 
-    // Final performance report
-    println!("\n📊 Final Performance Summary:");
-    let final_report = conn.get_performance_report()?;
-    println!("  • Total Queries: {}", final_report.query_analysis.total_queries);
-    println!("  • Average Performance: {:?}", final_report.query_analysis.average_execution_time);
-
-    println!("\n✅ Performance monitoring demonstration completed!");
-    println!("   This shows how Oxidb provides comprehensive performance insights");
-    println!("   for production database monitoring and optimization.");
-
+    // Use the shared measured query analysis, not its default unmeasured
+    // transaction/storage/throughput fields or overall recommendations.
+    let measured = metrics.generate_report()?.query_analysis;
+    assert_eq!(measured.total_queries, 5);
+    assert!(measured.fastest_query_time <= measured.average_execution_time);
+    assert!(measured.average_execution_time <= measured.slowest_query_time);
+    println!(
+        "\nExplicit read timing summary (synthetic rows, not automatic connection profiling):"
+    );
+    println!("  Measured queries: {}", measured.total_queries);
+    println!("  Minimum: {:?}", measured.fastest_query_time);
+    println!("  Maximum: {:?}", measured.slowest_query_time);
+    println!("  Average: {:?}", measured.average_execution_time);
+    println!("Storage, transactions and throughput are not measured by this example.");
     Ok(())
+}
+
+fn measure(
+    conn: &mut Connection,
+    metrics: &PerformanceContext,
+    sql: &str,
+) -> Result<Vec<Row>, Box<dyn std::error::Error>> {
+    let start = std::time::Instant::now();
+    let rows = conn.query_all(sql)?;
+    let elapsed = start.elapsed();
+    metrics.record_query(sql, elapsed, rows.len() as u64)?;
+    println!("  {sql}: {} rows in {elapsed:?}", rows.len());
+    Ok(rows)
+}
+
+fn validate_positive_orders(rows: Vec<Row>) -> Result<(), Box<dyn std::error::Error>> {
+    let mut orders = rows
+        .into_iter()
+        .map(|row| match row.values.as_slice() {
+            [Value::Integer(id), Value::Float(amount)] if amount.is_finite() => Ok((*id, *amount)),
+            _ => Err("Unexpected order row"),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    orders.sort_unstable_by_key(|(id, _)| *id);
+    let expected_ids = (21..=50).collect::<Vec<_>>();
+    if orders.iter().map(|(id, _)| *id).ne(expected_ids) {
+        return Err("Unexpected order IDs in positive amount query".into());
+    }
+    for (id, actual) in orders {
+        let expected = 19.99 + id as f64 * 0.5;
+        // Permit only a few binary64 rounding units for JSON numeric round trips,
+        // far below one cent in this fixture.
+        let tolerance = 8.0 * f64::EPSILON * expected.abs();
+        if (actual - expected).abs() > tolerance {
+            return Err(format!("Order {id}: expected {expected}, got {actual}").into());
+        }
+    }
+    Ok(())
+}
+
+fn integer_pairs(rows: Vec<Row>) -> Result<Vec<(i64, i64)>, Box<dyn std::error::Error>> {
+    let mut result = rows
+        .into_iter()
+        .map(|row| match row.values.as_slice() {
+            [Value::Integer(id), Value::Integer(age)] => Ok((*id, *age)),
+            _ => Err("Unexpected id/age row"),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    result.sort_unstable();
+    Ok(result)
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn order_oracle_rejects_wrong_amount_with_correct_id_and_threshold() {
+        use super::{validate_positive_orders, Row, Value};
+        let rows = (21_i64..=50)
+            .map(|id| Row {
+                values: vec![Value::Integer(id), Value::Float(19.99 + id as f64 * 0.5)],
+            })
+            .collect::<Vec<_>>();
+        assert!(validate_positive_orders(rows.clone()).is_ok());
+        let mut wrong = rows;
+        // Still above 30 and ID unchanged; the old oracle accepted this mutation.
+        wrong[0].values[1] = Value::Float(42.0);
+        assert!(validate_positive_orders(wrong).is_err());
+    }
+
+    #[test]
+    fn synthetic_demo_checks_supported_workloads_and_rejects_unimplemented_sql() {
+        super::main().unwrap();
+    }
 }

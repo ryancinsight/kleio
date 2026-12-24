@@ -28,8 +28,8 @@ impl<'a> TableView<'a> {
     ///
     /// # Examples
     /// ```
-    /// use oxidb::core::zero_cost::views::TableView;
-    /// use oxidb::core::common::types::Row;
+    /// use kleio::core::zero_cost::views::TableView;
+    /// use kleio::core::common::types::Row;
     /// use std::borrow::Cow;
     ///
     /// let rows = vec![Row::new(vec![])];
@@ -106,8 +106,8 @@ impl<'a> TableView<'a> {
     ///
     /// # Examples
     /// ```
-    /// use oxidb::core::zero_cost::views::TableView;
-    /// use oxidb::core::common::types::{Row, Value};
+    /// use kleio::core::zero_cost::views::TableView;
+    /// use kleio::core::common::types::{Row, Value};
     /// use std::borrow::Cow;
     ///
     /// let rows = vec![

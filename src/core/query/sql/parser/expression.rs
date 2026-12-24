@@ -75,7 +75,8 @@ impl SqlParser {
                                 is_qualified_asterisk = true;
                                 break;
                             } else {
-                                parts.push(self.expect_identifier("Expected identifier after dot")?);
+                                parts
+                                    .push(self.expect_identifier("Expected identifier after dot")?);
                             }
                         }
 

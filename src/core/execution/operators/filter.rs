@@ -43,7 +43,7 @@ impl FilterOperator {
     /// * `Ok(true)` if the predicate evaluates to true for the tuple.
     /// * `Ok(false)` if the predicate evaluates to false for the tuple.
     /// * `Err(OxidbError)` if an error occurs during evaluation (e.g., type mismatch, unimplemented operator).
-    fn static_evaluate_predicate(
+    pub(crate) fn static_evaluate_predicate(
         tuple: &Tuple,
         predicate: &Expression,
         schema: Option<&Arc<Schema>>,
@@ -51,17 +51,36 @@ impl FilterOperator {
         match predicate {
             Expression::CompareOp { left, op, right } => {
                 let left_val_cow = Self::evaluate_expression_to_datatype(tuple, left, schema)?;
+                if matches!(op.as_str(), "IS NULL" | "IS NOT NULL") {
+                    if !matches!(right.as_ref(), Expression::Literal(DataType::Null)) {
+                        return Err(OxidbError::InvalidInput {
+                            message: format!("{op} predicate requires a literal NULL operand"),
+                        });
+                    }
+                    let is_null = matches!(&*left_val_cow, DataType::Null);
+                    return Ok(if op == "IS NULL" { is_null } else { !is_null });
+                }
                 let right_val_cow = Self::evaluate_expression_to_datatype(tuple, right, schema)?;
 
                 // Dereference Cow to get &DataType for comparison
                 let left_val = &*left_val_cow;
                 let right_val = &*right_val_cow;
 
+                // A WHERE filter keeps only TRUE. Ordinary SQL comparisons with
+                // NULL are UNKNOWN, so discard the row without changing DataType
+                // equality/order or treating an unsupported operator as valid.
+                if matches!(op.as_str(), "=" | "!=" | "<" | ">" | "<=" | ">=")
+                    && (matches!(left_val, DataType::Null) || matches!(right_val, DataType::Null))
+                {
+                    return Ok(false);
+                }
+
                 match op.as_str() {
                     "=" => Ok(left_val == right_val),
                     "!=" => Ok(left_val != right_val),
                     ">" => match (left_val, right_val) {
                         (DataType::Integer(a), DataType::Integer(b)) => Ok(a > b),
+                        (DataType::Decimal(a), DataType::Decimal(b)) => Ok(a > b),
                         (DataType::Float(a), DataType::Float(b)) => Ok(a > b),
                         (DataType::String(a), DataType::String(b)) => Ok(a > b),
                         // Handle mixed numeric types
@@ -71,6 +90,7 @@ impl FilterOperator {
                     },
                     "<" => match (left_val, right_val) {
                         (DataType::Integer(a), DataType::Integer(b)) => Ok(a < b),
+                        (DataType::Decimal(a), DataType::Decimal(b)) => Ok(a < b),
                         (DataType::Float(a), DataType::Float(b)) => Ok(a < b),
                         (DataType::String(a), DataType::String(b)) => Ok(a < b),
                         // Handle mixed numeric types
@@ -80,6 +100,7 @@ impl FilterOperator {
                     },
                     ">=" => match (left_val, right_val) {
                         (DataType::Integer(a), DataType::Integer(b)) => Ok(a >= b),
+                        (DataType::Decimal(a), DataType::Decimal(b)) => Ok(a >= b),
                         (DataType::Float(a), DataType::Float(b)) => Ok(a >= b),
                         (DataType::String(a), DataType::String(b)) => Ok(a >= b),
                         // Handle mixed numeric types
@@ -89,6 +110,7 @@ impl FilterOperator {
                     },
                     "<=" => match (left_val, right_val) {
                         (DataType::Integer(a), DataType::Integer(b)) => Ok(a <= b),
+                        (DataType::Decimal(a), DataType::Decimal(b)) => Ok(a <= b),
                         (DataType::Float(a), DataType::Float(b)) => Ok(a <= b),
                         (DataType::String(a), DataType::String(b)) => Ok(a <= b),
                         // Handle mixed numeric types

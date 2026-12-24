@@ -1,25 +1,24 @@
-use crate::core::common::serialization::deserialize_data_type;
+use super::sql_row;
 use crate::core::common::OxidbError;
 use crate::core::execution::{ExecutionOperator, Tuple};
 use crate::core::query::commands::Key;
 use crate::core::storage::engine::traits::KeyValueStore;
-use crate::core::types::{schema::Schema, DataType}; // Import JsonSafeMap and Schema
+use crate::core::types::schema::Schema;
 use std::collections::HashSet;
 use std::sync::{Arc, RwLock}; // Added RwLock
 
 pub struct TableScanOperator<S: KeyValueStore<Key, Vec<u8>>> {
     /// The underlying key-value store instance, wrapped for thread-safe access.
     store: Arc<RwLock<S>>,
+    snapshot_visibility: bool,
     /// The name of the table to scan. Currently unused in execute but kept for context.
     #[allow(dead_code)]
     table_name: String,
     /// The table schema to extract columns in the correct order
     schema: Schema,
     /// Transaction snapshot ID
-    #[allow(dead_code)]
     snapshot_id: u64,
     /// Set of committed transaction IDs for visibility check
-    #[allow(dead_code)]
     committed_ids: Arc<HashSet<u64>>,
 }
 
@@ -31,7 +30,11 @@ impl<S: KeyValueStore<Key, Vec<u8>>> TableScanOperator<S> {
         snapshot_id: u64,
         committed_ids: Arc<HashSet<u64>>,
     ) -> Self {
-        Self { store, table_name, schema, snapshot_id, committed_ids }
+        Self { store, table_name, schema, snapshot_id, committed_ids, snapshot_visibility: false }
+    }
+    pub(crate) fn with_snapshot_visibility(mut self) -> Self {
+        self.snapshot_visibility = true;
+        self
     }
 }
 
@@ -44,52 +47,58 @@ impl<S: KeyValueStore<Key, Vec<u8>> + 'static> ExecutionOperator for TableScanOp
             OxidbError::LockTimeout(format!("Failed to acquire read lock on store: {e}"))
         })?;
 
-        let all_kvs = store_guard.scan()?; // This can return OxidbError
-                                           // Drop the guard explicitly after scan is done if possible, though iterator might hold it implicitly.
-                                           // For filter_map, the guard might be held longer. This needs careful thought in real async scenarios.
-                                           // For now, this synchronous version should be okay.
+        let all_kvs = if self.snapshot_visibility {
+            store_guard.scan_visible(self.snapshot_id, &self.committed_ids)?
+        } else {
+            store_guard.scan()?
+        };
 
         let table_name = self.table_name.clone();
         let schema = self.schema.clone();
+        let primary =
+            schema.columns.iter().find(|col| col.is_primary_key).map(|col| col.name.clone());
+        if primary.as_deref() == Some("_kv_key") || table_name.contains("_pk_") {
+            return Err(OxidbError::Storage(
+                "Ambiguous legacy table namespace; migrate reviewed snapshot".into(),
+            ));
+        }
+        let prefix = primary
+            .as_ref()
+            .map_or_else(|| format!("{table_name}_"), |col| format!("{table_name}_pk_{col}_"));
         let iterator = all_kvs.into_iter().filter_map(move |(key_bytes, value_bytes)| {
             // Filter out schema keys (and potentially other internal metadata)
             if key_bytes.starts_with(b"_schema_") {
                 return None; // Skip schema entries
             }
 
-            // Filter by table name - keys should start with the table name
-            let key_str = String::from_utf8_lossy(&key_bytes);
-            if !key_str.starts_with(&table_name) {
-                return None; // Skip entries from other tables
+            // Exact schema-owned locator prefix, not a bare table-name prefix.
+            let Some(suffix) = key_bytes.strip_prefix(prefix.as_bytes()) else {
+                return None;
+            };
+            if primary.is_none()
+                && std::str::from_utf8(suffix)
+                    .ok()
+                    .and_then(|s| uuid::Uuid::parse_str(s).ok())
+                    .is_none()
+            {
+                return None;
             }
-
-            match deserialize_data_type(&value_bytes) {
-                Ok(row_data_type) => {
-                    // Extract the Map from the row data
-                    if let DataType::Map(map_data) = row_data_type {
-                        // Create a tuple with column values in schema order
-                        let mut tuple = Vec::with_capacity(schema.columns.len());
-
-                        for col_def in &schema.columns {
-                            let col_name_bytes = col_def.name.as_bytes();
-                            let value =
-                                map_data.0.get(col_name_bytes).cloned().unwrap_or(DataType::Null);
-                            tuple.push(value);
-                        }
-
-                        Some(Ok(tuple))
-                    } else {
-                        Some(Err(OxidbError::Internal(format!(
-                            "Expected DataType::Map for row data, got {row_data_type:?}"
-                        ))))
-                    }
+            Some(sql_row::hydrate(&key_bytes, &value_bytes, &schema).and_then(|row| {
+                if let Some((index, col)) =
+                    schema.columns.iter().enumerate().find(|(_, col)| col.is_primary_key)
+                {
+                    let value = row.get(index).ok_or_else(|| {
+                        OxidbError::Storage("SQL row lacks its primary key".into())
+                    })?;
+                    crate::core::query::executor::utils::validate_primary_locator(
+                        &table_name,
+                        col,
+                        value,
+                        &key_bytes,
+                    )?;
                 }
-                Err(e) => Some(Err(OxidbError::Deserialization(format!(
-                    "Failed to deserialize row data for key {:?}: {}",
-                    String::from_utf8_lossy(&key_bytes),
-                    e
-                )))),
-            }
+                Ok(row)
+            }))
         });
 
         Ok(Box::new(iterator))

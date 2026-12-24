@@ -220,6 +220,7 @@ impl CowUtils {
         match dt {
             DataType::String(s) => Cow::Borrowed(s),
             DataType::Integer(i) => Cow::Owned(i.to_string()),
+            DataType::Decimal(value) => Cow::Owned(value.to_string()),
             DataType::Float(f) => Cow::Owned(f.0.to_string()),
             DataType::Boolean(b) => Cow::Borrowed(if *b { "true" } else { "false" }),
             DataType::Null => Cow::Borrowed("NULL"),

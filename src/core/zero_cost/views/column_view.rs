@@ -25,8 +25,8 @@ impl<'a> ColumnView<'a> {
     ///
     /// # Examples
     /// ```
-    /// use oxidb::core::zero_cost::views::ColumnView;
-    /// use oxidb::core::common::types::{Row, Value};
+    /// use kleio::core::zero_cost::views::ColumnView;
+    /// use kleio::core::common::types::{Row, Value};
     ///
     /// let rows = vec![
     ///     Row::new(vec![Value::Integer(1), Value::Text("Alice".to_string())]),

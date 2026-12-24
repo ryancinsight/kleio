@@ -1,3 +1,14 @@
+mod decimal_snapshot;
+mod index_catalog;
+pub use decimal_snapshot::DecimalIndexSnapshot;
+mod migration;
+mod vendor_import;
+pub use vendor_import::VendorMigrationReceipt;
+mod committed_snapshot;
+mod profile_admission;
+pub use committed_snapshot::CommittedSnapshot;
+pub use migration::LegacyMigrationReceipt;
+
 use crate::api::types::DataSet;
 use crate::api::types::{QueryResult, Row};
 use crate::core::common::types::Value;
@@ -5,15 +16,16 @@ use crate::core::common::OxidbError;
 use crate::core::config::Config;
 use crate::core::performance::{PerformanceAnalyzer, PerformanceContext};
 use crate::core::query::executor::QueryExecutor;
-use crate::core::query::parser::parse_query;
-use crate::core::query::sql::parser::SqlParser;
-use crate::core::query::sql::tokenizer::Tokenizer;
+use crate::core::query::parser::{
+    parse_query, parse_query_transactional, parse_query_with_params,
+    parse_query_with_params_transactional,
+};
+use crate::core::storage::engine::lease::WriterLease;
 
 use crate::core::storage::engine::SimpleFileKvStore;
 use crate::core::wal::log_manager::LogManager;
 use crate::core::wal::writer::WalWriter;
 use std::path::Path;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -31,6 +43,11 @@ pub struct Connection {
     executor: QueryExecutor<SimpleFileKvStore>,
     /// Performance monitoring context
     performance: PerformanceContext,
+    // Separate from the WAL-only store lease, which changes recovery semantics.
+    // The executor must finish checkpointing before the directory is released.
+    _legacy_lease: Option<WriterLease>,
+    // Drop after the executor has closed/checkpointed its private store.
+    _temporary_directory: Option<tempfile::TempDir>,
 }
 
 // Helper function to convert DataType to Value
@@ -39,6 +56,7 @@ fn data_type_to_value(data_type: crate::core::types::DataType) -> Value {
 
     match data_type {
         DataType::Integer(i) => Value::Integer(i),
+        DataType::Decimal(value) => Value::Decimal(value),
         DataType::Float(f) => Value::Float(f.0),
         DataType::String(s) => Value::Text(s),
         DataType::Boolean(b) => Value::Boolean(b),
@@ -53,7 +71,10 @@ fn data_type_to_value(data_type: crate::core::types::DataType) -> Value {
 }
 
 impl Connection {
-    /// Opens a new database connection at the specified path.
+    /// Opens a legacy SQL database. Only one cooperating connection per
+    /// directory is supported, including readers and sibling filenames.
+    /// Contention returns LockConflict without waiting. Use independent
+    /// directories for independent databases.
     ///
     /// # Errors
     /// Returns `OxidbError` if:
@@ -62,44 +83,157 @@ impl Connection {
     /// - The storage engine fails to initialize
     /// - Index directory creation fails
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, OxidbError> {
-        let path_buf = path.as_ref().to_path_buf();
-        let data_dir = path.as_ref().parent().map_or_else(
-            || std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-            std::path::Path::to_path_buf,
-        );
-
+        // The legacy logical WAL and index namespace are shared by all
+        // filenames in one directory. Take a nonblocking exclusive lease
+        // before reading a snapshot or opening either WAL.
+        let path = path.as_ref();
+        let name = path
+            .file_name()
+            .ok_or_else(|| OxidbError::Storage("Expected database filename".into()))?;
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        profile_admission::reject_legacy_profile_directory(parent)?;
+        std::fs::create_dir_all(parent)?;
+        let data_dir = parent.canonicalize()?;
+        let path_buf = data_dir.join(name);
+        let lease = profile_admission::lock_legacy_directory(&data_dir, name)?;
         let index_dir = data_dir.join("oxidb_indexes");
         let config = Config { database_file: path_buf, data_dir, index_dir, ..Config::default() };
 
-        Self::new_with_config(&config)
+        Self::new_with_config(&config, lease)
     }
 
-    /// Opens a new in-memory database connection.
+    /// Open a versioned, exclusive single-writer transactional profile.
+    /// This profile does not reinterpret a legacy database or checkpoint.
+    /// It retains its physical WAL and reconstructs indexes on each open.
+    pub fn open_transactional(path: impl AsRef<Path>) -> Result<Self, OxidbError> {
+        Self::open_leased_profile(path.as_ref(), false, false)
+    }
+    /// Open the explicit v2 leased DECIMAL payload profile. No v1 upgrade is implied.
+    pub fn open_decimal_transactional(path: impl AsRef<Path>) -> Result<Self, OxidbError> {
+        Self::open_leased_profile(path.as_ref(), true, false)
+    }
+    /// Open a new or existing v3 profile with one optional named Decimal index.
+    /// This marker is distinct; no automatic upgrade of v1/v2 is performed.
+    pub fn open_indexed_decimal_transactional(path: impl AsRef<Path>) -> Result<Self, OxidbError> {
+        Self::open_leased_profile(path.as_ref(), true, true)
+    }
+
+    fn open_leased_profile(
+        path: &Path,
+        decimal_profile: bool,
+        decimal_catalog_mode: bool,
+    ) -> Result<Self, OxidbError> {
+        use std::fs::{File, OpenOptions};
+        use std::io::Write;
+        let manifest_bytes: &[u8] = if decimal_catalog_mode {
+            b"KLEIO_SQL_TX_V3_DECIMAL_INDEX\n"
+        } else if decimal_profile {
+            b"KLEIO_SQL_TX_V2_DECIMAL\n"
+        } else {
+            b"KLEIO_SQL_TX_V1\n"
+        };
+        profile_admission::reject_leased_profile_ancestor(path)?;
+        if !path.exists() {
+            std::fs::create_dir(path)?;
+        }
+        if !path.is_dir() || std::fs::symlink_metadata(path)?.file_type().is_symlink() {
+            return Err(OxidbError::Storage(
+                "Transactional profile requires a real directory".into(),
+            ));
+        }
+        // Bind the lease and all subsequent physical operations to the
+        // resolved profile rather than a mutable caller working directory.
+        let canonical_path = path.canonicalize()?;
+        let path = canonical_path.as_path();
+        // Reject unknown legacy data before creating even a lock file.
+        let existing_before_lock =
+            profile_admission::validate_profile_entries(path, manifest_bytes)?;
+        // Open an existing v3 profile without repairing missing administrative
+        // entries implicitly. Malformed admission cannot recreate these paths.
+        if decimal_catalog_mode
+            && existing_before_lock
+            && (!path.join("writer.lock").is_file()
+                || !path.join("indexes").is_dir()
+                || !path.join("rows.db.wal").is_file())
+        {
+            return Err(OxidbError::Storage(
+                "Incomplete v3 profile directory; reviewed recovery required".into(),
+            ));
+        }
+        let manifest = path.join("manifest");
+        let lock_path = path.join("writer.lock");
+        let lease: File = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(&lock_path)?;
+        let lease = WriterLease::acquire(lease)?;
+        let existing = profile_admission::validate_profile_entries(path, manifest_bytes)?;
+        if existing {
+            if std::fs::read(&manifest)? != manifest_bytes {
+                return Err(OxidbError::Storage("Unknown transactional profile version".into()));
+            }
+        } else {
+            // Publish the marker last. An interrupted initialization with
+            // a WAL but no manifest must require explicit recovery.
+            OpenOptions::new()
+                .create_new(true)
+                .write(true)
+                .open(path.join("rows.db.wal"))?
+                .sync_all()?;
+            let mut file = OpenOptions::new().create_new(true).write(true).open(&manifest)?;
+            file.write_all(manifest_bytes)?;
+            file.sync_all()?;
+        }
+        let store = SimpleFileKvStore::open_wal_only(&path.join("rows.db"), lease)?;
+        let log_manager = Arc::new(LogManager::with_next_lsn(store.recovered_lsn()));
+        let executor = QueryExecutor::new_external(
+            store,
+            path.join("indexes"),
+            log_manager,
+            decimal_profile,
+            decimal_catalog_mode,
+        )?;
+        Ok(Self {
+            executor,
+            performance: PerformanceContext::new(),
+            _legacy_lease: None,
+            _temporary_directory: None,
+        })
+    }
+    /// Opens a new ephemeral database backed by an owned temporary directory.
+    ///
+    /// Each connection has independent row, index and WAL paths. Despite the
+    /// historical name, this is file-backed storage, not a memory-only engine.
+    /// The directory is removed on normal drop (best effort; a process crash
+    /// may leave temporary files but later connections never reuse them).
     ///
     /// # Errors
-    /// Returns `OxidbError` if:
-    /// - Temporary file creation fails
-    /// - Storage engine initialization fails
-    /// - Memory allocation for database structures fails
+    /// Returns `OxidbError` if the temporary directory or storage engine
+    /// cannot be initialized.
     pub fn open_in_memory() -> Result<Self, OxidbError> {
-        let mut config = Config::default();
-
-        // Use a unique temporary file path to avoid conflicts between concurrent tests
-        use std::sync::atomic::{AtomicU64, Ordering};
-        /// Counter for generating unique database file names in tests
-        static COUNTER: AtomicU64 = AtomicU64::new(0);
-        let unique_id = COUNTER.fetch_add(1, Ordering::SeqCst);
-
-        let temp_db_name = format!("temp_oxidb_{}_{}.db", std::process::id(), unique_id);
-        config.database_file = std::path::PathBuf::from(temp_db_name);
-
-        Self::new_with_config(&config)
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("kleio-ephemeral-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            // Use owner-only access at creation, not a later chmod.
+            builder.permissions(std::fs::Permissions::from_mode(0o700));
+        }
+        let directory = builder.tempdir()?;
+        let mut connection = Self::open(directory.path().join("rows.db"))?;
+        connection._temporary_directory = Some(directory);
+        Ok(connection)
     }
 
     /// Creates a connection with a specific config (internal helper)
-    fn new_with_config(config: &Config) -> Result<Self, OxidbError> {
+    fn new_with_config(config: &Config, lease: WriterLease) -> Result<Self, OxidbError> {
+        // `open` already canonicalized this directory. Preserve the post-lock
+        // safety recheck without repeating the lexical alias traversal.
+        profile_admission::reject_canonical_legacy_profile_directory(&config.data_dir)?;
         let store_path = config.database_path();
-        let store = SimpleFileKvStore::new(store_path)?;
+        let store = SimpleFileKvStore::open_legacy_sql(&store_path)?;
 
         let wal_writer_config = crate::core::wal::writer::WalWriterConfig::default();
         let tm_wal_path = config.wal_path();
@@ -109,7 +243,7 @@ impl Connection {
         let executor = QueryExecutor::new(store, config.index_path(), tm_wal_writer, log_manager)?;
         let performance = PerformanceContext::new();
 
-        Ok(Self { executor, performance })
+        Ok(Self { executor, performance, _legacy_lease: Some(lease), _temporary_directory: None })
     }
 
     /// Enables performance monitoring for this connection.
@@ -124,25 +258,45 @@ impl Connection {
             Duration::from_millis(DEFAULT_SLOW_QUERY_THRESHOLD_MS);
     }
 
+    fn parse_command(
+        &self,
+        sql: &str,
+    ) -> Result<crate::core::query::commands::Command, OxidbError> {
+        if self.executor.decimal_profile {
+            crate::core::query::parser::parse_query_decimal_deferred(sql, &[])
+        } else if self.executor.physical_authority {
+            parse_query_transactional(sql)
+        } else {
+            parse_query(sql)
+        }
+    }
     /// Execute a SQL query and return the results.
     ///
     /// # Examples
     ///
-    /// ```no_run
-    /// # use oxidb::Connection;
-    /// # use oxidb::Config;
+    /// ```rust
+    /// use kleio::{Connection, QueryResult, Value};
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// let mut conn = Connection::new(Config::default())?;
-    /// let result = conn.query("SELECT * FROM users WHERE age > 18")?;
-    /// for row in result.rows {
-    ///     println!("{:?}", row);
-    /// }
+    /// let directory = tempfile::tempdir()?;
+    /// let mut conn = Connection::open(directory.path().join("query.db"))?;
+    /// conn.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, age INTEGER)")?;
+    /// conn.execute("INSERT INTO users VALUES (1, 25), (2, 16)")?;
+    /// let QueryResult::Data(result) = conn.query("SELECT id FROM users WHERE age > 18")? else {
+    ///     return Err("expected query rows".into());
+    /// };
+    /// assert_eq!(result.rows.len(), 1);
+    /// assert_eq!(result.rows[0].values, vec![Value::Integer(1)]);
     /// # Ok(())
     /// # }
     /// ```
     pub fn query(&mut self, sql: &str) -> Result<QueryResult, OxidbError> {
-        // Parse SQL to Command
-        let command = parse_query(sql)?;
+        self.query_command(self.parse_command(sql)?)
+    }
+
+    fn query_command(
+        &mut self,
+        command: crate::core::query::commands::Command,
+    ) -> Result<QueryResult, OxidbError> {
         let result = self.executor.execute_command(command)?;
 
         // Convert ExecutionResult to QueryResult
@@ -203,23 +357,24 @@ impl Connection {
 
     /// Execute a SQL statement that modifies the database.
     ///
-    /// Returns the number of rows affected by the operation.
+    /// Returns a query result; use its `row_count` method for affected rows.
     ///
     /// # Examples
     ///
-    /// ```no_run
-    /// # use oxidb::Connection;
-    /// # use oxidb::Config;
+    /// ```rust
+    /// use kleio::Connection;
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// let mut conn = Connection::new(Config::default())?;
-    /// let affected = conn.execute("INSERT INTO users (name, age) VALUES ('Alice', 25)")?;
-    /// println!("Inserted {} rows", affected);
+    /// let directory = tempfile::tempdir()?;
+    /// let mut conn = Connection::open(directory.path().join("execute.db"))?;
+    /// conn.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")?;
+    /// let result = conn.execute("INSERT INTO users VALUES (1, 'Alice')")?;
+    /// assert_eq!(result.row_count(), 1);
     /// # Ok(())
     /// # }
     /// ```
     pub fn execute(&mut self, sql: &str) -> Result<QueryResult, OxidbError> {
         // Parse SQL to Command
-        let command = parse_query(sql)?;
+        let command = self.parse_command(sql)?;
         let result = self.executor.execute_command(command)?;
 
         // Convert ExecutionResult to rows affected count
@@ -317,6 +472,8 @@ impl Connection {
     }
 
     /// Persists any pending changes to disk.
+    /// Legacy SQL publishes committed rows and starts an empty physical WAL before
+    /// saving derived indexes. Leased profiles keep their authoritative WAL.
     ///
     /// # Errors
     /// Returns `OxidbError` if:
@@ -345,7 +502,7 @@ impl Connection {
     ///
     /// # Example
     /// ```rust
-    /// use oxidb::Connection;
+    /// use kleio::Connection;
     ///
     /// fn main() -> Result<(), Box<dyn std::error::Error>> {
     ///     let mut conn = Connection::open_in_memory()?;
@@ -382,6 +539,11 @@ impl Connection {
     /// attacks. Parameters in the SQL string are represented as `?` placeholders and
     /// are passed separately to the execution engine, never mixed with the SQL string.
     ///
+    /// Bound equality predicates currently accept integers, text, booleans, and NULL
+    /// in the legacy SQL API. Comparing to NULL never selects a row. The leased
+    /// transactional profile retains its narrower predicate contract. Other unsupported
+    /// shapes and predicate types return errors rather than changing the query.
+    ///
     /// # Arguments
     /// * `sql` - The SQL query string with `?` placeholders
     /// * `params` - The parameter values to substitute
@@ -393,11 +555,11 @@ impl Connection {
     /// This method is designed to prevent SQL injection attacks by:
     /// - Never interpolating parameter values into the SQL string
     /// - Passing parameters separately to the execution engine
-    /// - Resolving parameters only during expression evaluation
+    /// - Binding values to typed expressions without reparsing them
     ///
     /// # Example
     /// ```rust
-    /// use oxidb::{Connection, Value, QueryResult};
+    /// use kleio::{Connection, Value, QueryResult};
     ///
     /// fn main() -> Result<(), Box<dyn std::error::Error>> {
     ///     let mut conn = Connection::open_in_memory()?;
@@ -412,13 +574,10 @@ impl Connection {
     ///         &format!("SELECT * FROM {} WHERE id = ?", table_name),
     ///         &[Value::Integer(1)]
     ///     )?;
-    ///     if let Some(rows) = result.rows {
-    ///         assert_eq!(rows.rows.len(), 1);
-    ///         // Check the row data
-    ///         let row = &rows.rows[0];
-    ///         // The actual data structure may vary based on internal storage
-    ///         assert!(row.len() >= 2); // At least 2 columns
-    ///     }
+    ///     let QueryResult::Data(rows) = result else {
+    ///         return Err("expected query rows".into());
+    ///     };
+    ///     assert_eq!(rows.rows[0].values, vec![Value::Integer(1), Value::Text("Alice".into())]);
     ///     Ok(())
     /// }
     /// ```
@@ -433,59 +592,31 @@ impl Connection {
         sql: &str,
         params: &[Value],
     ) -> Result<QueryResult, OxidbError> {
-        // Parse SQL directly to AST for parameterized queries
-        let mut tokenizer = Tokenizer::new(sql);
-        let tokens = tokenizer
-            .tokenize()
-            .map_err(|e| OxidbError::SqlParsing(format!("SQL tokenizer error: {e}")))?;
-
-        let mut parser = SqlParser::new(tokens);
-        let statement =
-            parser.parse().map_err(|e| OxidbError::SqlParsing(format!("SQL parse error: {e}")))?;
-
-        // Create a parameterized command
-        let parameterized_command = crate::core::query::commands::Command::ParameterizedSql {
-            statement,
-            parameters: params.to_vec(),
+        let command = if self.executor.decimal_profile {
+            crate::core::query::parser::parse_query_decimal_deferred(sql, params)?
+        } else if self.executor.physical_authority {
+            parse_query_with_params_transactional(sql, params)?
+        } else {
+            parse_query_with_params(sql, params)?
         };
-
-        // Execute the parameterized command
-        let result = self.executor.execute_command(parameterized_command)?;
-
-        // Convert ExecutionResult to QueryResult
-        use crate::core::query::executor::ExecutionResult;
-
-        let query_result = match result {
-            ExecutionResult::Query { columns, rows } => {
-                // Convert Vec<Vec<DataType>> rows to Value rows
-                let converted_rows = rows
-                    .into_iter()
-                    .map(|row_values| Row {
-                        values: row_values.into_iter().map(data_type_to_value).collect(),
-                    })
-                    .collect();
-
-                QueryResult::Data(DataSet::new(columns, converted_rows))
-            }
-            ExecutionResult::Updated { count } => QueryResult::RowsAffected(count as u64),
-            _ => QueryResult::Success,
-        };
-
-        Ok(query_result)
+        self.query_command(command)
     }
 
     /// Execute a query and return only the first row, if any.
     ///
     /// # Examples
     ///
-    /// ```no_run
-    /// # use oxidb::Connection;
-    /// # use oxidb::Config;
+    /// ```rust
+    /// use kleio::{Connection, Value};
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// let mut conn = Connection::new(Config::default())?;
-    /// if let Some(row) = conn.query_first("SELECT * FROM users WHERE id = 1")? {
-    ///     println!("Found user: {:?}", row);
-    /// }
+    /// let directory = tempfile::tempdir()?;
+    /// let mut conn = Connection::open(directory.path().join("first.db"))?;
+    /// conn.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")?;
+    /// conn.execute("INSERT INTO users VALUES (1, 'Alice')")?;
+    /// let row = conn.query_first("SELECT name FROM users WHERE id = 1")?
+    ///     .ok_or("expected one row")?;
+    /// assert_eq!(row.values, vec![Value::Text("Alice".into())]);
+    /// assert!(conn.query_first("SELECT name FROM users WHERE id = 2")?.is_none());
     /// # Ok(())
     /// # }
     /// ```
@@ -501,15 +632,17 @@ impl Connection {
     ///
     /// # Examples
     ///
-    /// ```no_run
-    /// # use oxidb::Connection;
-    /// # use oxidb::Config;
+    /// ```rust
+    /// use kleio::{Connection, Value};
     /// # fn main() -> Result<(), Box<dyn std::error::Error>> {
-    /// let mut conn = Connection::new(Config::default())?;
-    /// let rows = conn.query_all("SELECT * FROM users")?;
-    /// for row in rows {
-    ///     println!("{:?}", row);
-    /// }
+    /// let directory = tempfile::tempdir()?;
+    /// let mut conn = Connection::open(directory.path().join("all.db"))?;
+    /// conn.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)")?;
+    /// conn.execute("INSERT INTO users VALUES (1, 'Alice'), (2, 'Bob')")?;
+    /// let rows = conn.query_all("SELECT id FROM users")?;
+    /// assert_eq!(rows.len(), 2);
+    /// assert!(rows.iter().any(|row| row.values == vec![Value::Integer(1)]));
+    /// assert!(rows.iter().any(|row| row.values == vec![Value::Integer(2)]));
     /// # Ok(())
     /// # }
     /// ```
@@ -599,18 +732,268 @@ mod tests {
         let insert_sql = format!("INSERT INTO {} (id, name, age) VALUES (?, ?, ?)", table_name);
         let result = conn.execute_with_params(
             &insert_sql,
-            &[Value::Integer(1), Value::Text("Bob".to_string()), Value::Integer(25)],
+            &[
+                Value::Integer(9_007_199_254_740_993),
+                Value::Text("O’Neil ?".into()),
+                Value::Integer(25),
+            ],
         )?;
         assert_eq!(result.row_count(), 1);
 
         // Test parameterized select
-        let select_sql = format!("SELECT * FROM {table_name} WHERE id = ?");
-        let result = conn.execute_with_params(&select_sql, &[Value::Integer(1)])?;
+        let select_sql = format!("SELECT name, id FROM {table_name} WHERE id = ?");
+        let result =
+            conn.execute_with_params(&select_sql, &[Value::Integer(9_007_199_254_740_993)])?;
         match result {
-            QueryResult::Data(ds) => assert_eq!(ds.rows.len(), 1),
+            QueryResult::Data(ds) => {
+                assert_eq!(ds.columns, ["name", "id"]);
+                assert_eq!(ds.rows.len(), 1);
+                assert_eq!(
+                    ds.rows[0].values,
+                    [Value::Text("O’Neil ?".into()), Value::Integer(9_007_199_254_740_993)]
+                );
+            }
             other => return Err(OxidbError::Execution(format!("Unexpected result: {:?}", other))),
         }
 
+        Ok(())
+    }
+
+    #[test]
+    fn test_parameterized_unsupported_select_fails_closed() -> Result<(), OxidbError> {
+        let mut conn = Connection::open_in_memory()?;
+        conn.execute("CREATE TABLE bound_limits (id INTEGER)")?;
+        conn.execute("INSERT INTO bound_limits VALUES (NULL)")?;
+        let result = conn.execute_with_params(
+            "SELECT id FROM bound_limits WHERE id = ? LIMIT 0",
+            &[Value::Integer(1)],
+        );
+        assert!(matches!(result, Err(OxidbError::NotImplemented { .. })));
+        let result = conn
+            .execute_with_params("SELECT id FROM bound_limits WHERE id = ?", &[Value::Float(1.0)]);
+        assert!(matches!(result, Err(OxidbError::NotImplemented { .. })));
+        let result = conn
+            .execute_with_params("SELECT id FROM bound_limits WHERE id != ?", &[Value::Integer(1)]);
+        assert!(matches!(result, Err(OxidbError::NotImplemented { .. })));
+        assert_eq!(
+            conn.execute_with_params(
+                "SELECT id FROM bound_limits WHERE id = ?",
+                &[Value::Integer(1)],
+            )?
+            .row_count(),
+            0
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ephemeral_connections_own_distinct_paths_and_clean_up_after_close() -> Result<(), OxidbError>
+    {
+        let mut first = Connection::open_in_memory()?;
+        let mut second = Connection::open_in_memory()?;
+        let first_dir = first._temporary_directory.as_ref().unwrap().path().to_owned();
+        let second_dir = second._temporary_directory.as_ref().unwrap().path().to_owned();
+        assert_ne!(first_dir, second_dir);
+        assert_ne!(first_dir.canonicalize()?, second_dir.canonicalize()?);
+        for (conn, label) in [(&mut first, "first"), (&mut second, "second")] {
+            conn.execute("CREATE TABLE same_table (id INTEGER PRIMARY KEY,name TEXT)")?;
+            conn.execute_with_params(
+                "INSERT INTO same_table VALUES (?,?)",
+                &[Value::Integer(1), Value::Text(label.into())],
+            )?;
+            conn.persist()?;
+        }
+        for (dir, conn, label) in
+            [(&first_dir, &mut first, "first"), (&second_dir, &mut second, "second")]
+        {
+            // TempDir can retain a short Windows user name or an alias
+            // under /var. Compare the canonical owner and exact file name.
+            let stored = conn.executor.store.read().unwrap().file_path().to_path_buf();
+            assert_eq!(stored, dir.canonicalize()?.join("rows.db"));
+            assert!(stored.is_file());
+            assert_eq!(stored.canonicalize()?, dir.join("rows.db").canonicalize()?);
+            assert!(dir.join("rows.db.wal").is_file());
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                assert_eq!(std::fs::metadata(dir)?.permissions().mode() & 0o077, 0);
+            }
+            assert!(dir.join("oxidb_indexes").is_dir());
+            assert_eq!(
+                conn.query_all("SELECT name FROM same_table WHERE id=1")?[0].values,
+                vec![Value::Text(label.into())]
+            );
+        }
+        drop(first);
+        assert!(!first_dir.exists());
+        assert!(second_dir.exists());
+        assert_eq!(
+            second.query_all("SELECT name FROM same_table WHERE id=1")?[0].values,
+            vec![Value::Text("second".into())]
+        );
+        drop(second);
+        assert!(!second_dir.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn test_parameterized_legacy_executor_uses_typed_values() -> Result<(), OxidbError> {
+        use crate::core::query::executor::ExecutionResult;
+        use crate::core::types::DataType;
+
+        let mut conn = Connection::open_in_memory()?;
+        conn.execute("CREATE TABLE bound_legacy (id INTEGER, name TEXT)")?;
+        let exact = 9_007_199_254_740_993;
+        assert_eq!(
+            conn.executor.execute_parameterized_statement(
+                "INSERT INTO bound_legacy VALUES (?, ?)",
+                &[DataType::Integer(exact), DataType::Null],
+            )?,
+            ExecutionResult::Updated { count: 1 }
+        );
+        assert_eq!(
+            conn.executor.execute_parameterized_statement(
+                "SELECT id, name FROM bound_legacy WHERE id = ?",
+                &[DataType::Integer(exact)],
+            )?,
+            ExecutionResult::Query {
+                columns: vec!["id".into(), "name".into()],
+                rows: vec![vec![DataType::Integer(exact), DataType::Null]],
+            }
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn test_parameterized_negation_rejected_without_writes() -> Result<(), OxidbError> {
+        let mut conn = Connection::open_in_memory()?;
+        conn.execute("CREATE TABLE bound_not (id INTEGER PRIMARY KEY, note TEXT)")?;
+        conn.execute("INSERT INTO bound_not VALUES (1, NULL)")?;
+        for (sql, value) in [
+            ("SELECT id FROM bound_not WHERE NOT (note = ?)", Value::Text("old".into())),
+            ("UPDATE bound_not SET note = ? WHERE NOT (note = 'old')", Value::Text("new".into())),
+            ("DELETE FROM bound_not WHERE id = ? OR NOT (note = 'old')", Value::Integer(2)),
+        ] {
+            let result = conn.execute_with_params(sql, &[value]);
+            assert!(
+                matches!(result, Err(OxidbError::NotImplemented { ref feature }) if feature == "Complex condition trees (AND, OR, NOT) in optimizer"),
+                "{result:?}"
+            );
+        }
+        let row = conn.query_first("SELECT * FROM bound_not")?;
+        assert_eq!(row.map(|row| row.values), Some(vec![Value::Integer(1), Value::Null]));
+        Ok(())
+    }
+
+    #[test]
+    fn test_parameterized_mixed_wildcard_rejected() -> Result<(), OxidbError> {
+        let mut conn = Connection::open_in_memory()?;
+        conn.execute("CREATE TABLE bound_star (id INTEGER, name TEXT)")?;
+        conn.execute("INSERT INTO bound_star VALUES (1, 'one')")?;
+        let mixed = conn
+            .execute_with_params("SELECT id, * FROM bound_star WHERE id = ?", &[Value::Integer(1)]);
+        assert!(matches!(mixed, Err(OxidbError::NotImplemented { .. })), "{mixed:?}");
+        assert!(conn
+            .execute_with_params("SELECT *, * FROM bound_star WHERE id = ?", &[Value::Integer(1)],)
+            .is_err());
+        assert_eq!(
+            conn.execute_with_params(
+                "SELECT * FROM bound_star WHERE id = ?",
+                &[Value::Integer(1)],
+            )?
+            .row_count(),
+            1
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn public_delete_wrapper_preserves_leased_decimal_admission_and_wal() -> Result<(), OxidbError>
+    {
+        use crate::core::common::types::Decimal;
+        use crate::core::query::commands::{ConditionValue, SqlConditionTree, SqlSimpleCondition};
+        use crate::core::query::executor::ExecutionResult;
+        use crate::core::types::DataType;
+        let dir = tempfile::tempdir()?;
+        let path = dir.path().join("profile");
+        let mut conn = Connection::open_decimal_transactional(&path)?;
+        conn.execute("CREATE TABLE samples (id INTEGER PRIMARY KEY,amount DECIMAL(20,4))")?;
+        conn.execute("INSERT INTO samples VALUES (1,1.0000),(2,2.0000)")?;
+        let wal = path.join("rows.db.wal");
+        let before = std::fs::read(&wal)?;
+        let condition = |value| {
+            Some(SqlConditionTree::Comparison(SqlSimpleCondition {
+                column: "amount".into(),
+                operator: ">".into(),
+                value: ConditionValue::Literal(value),
+            }))
+        };
+        assert!(conn
+            .executor
+            .handle_sql_delete("samples".into(), condition(DataType::Integer(1)))
+            .is_err());
+        assert_eq!(std::fs::read(&wal)?, before);
+        let threshold = DataType::Decimal(Decimal::parse_literal("1.00001").unwrap());
+        conn.begin_transaction()?;
+        let tx = conn.executor.transaction_manager.current_active_transaction_id();
+        assert!(matches!(tx,Some(id) if id.0!=0));
+        assert_eq!(
+            conn.executor.handle_sql_delete("samples".into(), condition(threshold.clone()))?,
+            ExecutionResult::Updated { count: 1 }
+        );
+        assert_eq!(conn.executor.transaction_manager.current_active_transaction_id(), tx);
+        assert!(conn.query_first("SELECT id FROM samples WHERE id=2")?.is_none());
+        conn.rollback()?;
+        assert!(conn.query_first("SELECT id FROM samples WHERE id=2")?.is_some());
+        assert_eq!(
+            conn.executor.handle_sql_delete("samples".into(), condition(threshold))?,
+            ExecutionResult::Updated { count: 1 }
+        );
+        assert!(conn.executor.transaction_manager.current_active_transaction_id().is_none());
+        assert!(conn.query_first("SELECT id FROM samples WHERE id=2")?.is_none());
+        assert!(std::fs::read(&wal)?.starts_with(&before));
+        drop(conn);
+        let mut conn = Connection::open_decimal_transactional(&path)?;
+        assert!(conn.query_first("SELECT id FROM samples WHERE id=1")?.is_some());
+        assert!(conn.query_first("SELECT id FROM samples WHERE id=2")?.is_none());
+        Ok(())
+    }
+    #[test]
+    fn test_parameterized_ast_transaction_uses_one_boundary() -> Result<(), OxidbError> {
+        use crate::core::query::commands::Command;
+        use crate::core::query::executor::ExecutionResult;
+        use crate::core::query::sql::ast::Statement;
+
+        let mut conn = Connection::open_in_memory()?;
+        for statement in [Statement::TransactionCommit, Statement::TransactionRollback] {
+            assert_eq!(
+                conn.executor.execute_command(Command::ParameterizedSql {
+                    statement: Statement::TransactionBegin,
+                    parameters: Vec::new(),
+                })?,
+                ExecutionResult::Success,
+            );
+            let current = conn.executor.transaction_manager.current_active_transaction_id();
+            assert!(matches!(current, Some(id) if id.0 != 0));
+
+            assert!(conn
+                .executor
+                .execute_command(Command::ParameterizedSql {
+                    statement: Statement::TransactionBegin,
+                    parameters: vec![Value::Integer(1)],
+                })
+                .is_err());
+            assert_eq!(conn.executor.transaction_manager.current_active_transaction_id(), current);
+
+            assert_eq!(
+                conn.executor.execute_command(Command::ParameterizedSql {
+                    statement,
+                    parameters: Vec::new(),
+                })?,
+                ExecutionResult::Success,
+            );
+            assert!(conn.executor.transaction_manager.current_active_transaction_id().is_none());
+        }
         Ok(())
     }
 
@@ -690,18 +1073,46 @@ mod tests {
             other => return Err(OxidbError::Execution(format!("Unexpected result: {:?}", other))),
         }
 
-        // Test execute_update equivalent
-        let result =
-            conn.execute(&format!("UPDATE {} SET name = 'Charlie' WHERE id = 1", table_name))?;
-        // Note: Due to global hash indexes, this may affect rows in multiple tables
-        // that have the same values. This is a known limitation of the current system.
-        assert!(
-            result.row_count() >= 1,
-            "Expected at least 1 row to be affected, got: {}",
-            result.row_count()
+        let rows =
+            conn.execute_update(&format!("UPDATE {table_name} SET name = 'Charlie' WHERE id = 1"))?;
+        assert_eq!(rows, 1);
+        assert_eq!(
+            conn.query_first(&format!("SELECT name FROM {table_name} WHERE id = 1"))?
+                .map(|row| row.values),
+            Some(vec![Value::Text("Charlie".into())])
         );
-        println!("UPDATE affected {} rows (expected >= 1)", result.row_count());
+        Ok(())
+    }
 
+    #[test]
+    fn test_indexed_update_uses_exact_table_storage_key() -> Result<(), OxidbError> {
+        let mut conn = Connection::open_in_memory()?;
+        conn.execute("CREATE TABLE indexed_update (note TEXT, code TEXT PRIMARY KEY)")?;
+        conn.execute("CREATE TABLE indexed_update_archive (note TEXT, code TEXT PRIMARY KEY)")?;
+        conn.execute("INSERT INTO indexed_update VALUES ('live', 'sample(key)')")?;
+        conn.execute("INSERT INTO indexed_update_archive VALUES ('archive', 'sample(key)')")?;
+
+        assert_eq!(
+            conn.execute_update(
+                "UPDATE indexed_update SET note = 'updated' WHERE code = 'sample(key)'"
+            )?,
+            1
+        );
+        assert_eq!(
+            conn.execute_update(
+                "UPDATE indexed_update SET note = 'incorrect' WHERE code = 'absent'"
+            )?,
+            0
+        );
+        for (table, expected) in
+            [("indexed_update", "updated"), ("indexed_update_archive", "archive")]
+        {
+            assert_eq!(
+                conn.query_first(&format!("SELECT note FROM {table} WHERE code = 'sample(key)'"))?
+                    .map(|row| row.values),
+                Some(vec![Value::Text(expected.into())])
+            );
+        }
         Ok(())
     }
 
@@ -718,14 +1129,19 @@ mod tests {
             &format!("INSERT INTO {} (id) VALUES (?)", table_name),
             &[Value::Integer(1), Value::Integer(2)],
         );
-        assert!(result.is_err());
+        assert!(
+            matches!(result, Err(OxidbError::InvalidInput { message }) if message == "Expected 1 SQL parameters, received 2")
+        );
 
         // Test too few parameters
         let result = conn.execute_with_params(
             &format!("INSERT INTO {} (id) VALUES (?, ?)", table_name),
             &[Value::Integer(1)],
         );
-        assert!(result.is_err());
+        assert!(
+            matches!(result, Err(OxidbError::InvalidInput { message }) if message == "Expected 2 SQL parameters, received 1")
+        );
+        assert!(conn.query_all(&format!("SELECT * FROM {table_name}"))?.is_empty());
 
         Ok(())
     }

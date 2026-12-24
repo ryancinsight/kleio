@@ -1,4 +1,4 @@
-use oxidb::{Connection, OxidbError};
+use kleio::{Connection, OxidbError};
 use std::time::Instant;
 
 /// Simple Working Test Suite for Oxidb
@@ -11,7 +11,6 @@ use std::time::Instant;
 /// - DRY, KISS, YAGNI principles
 /// - ACID compliance testing
 /// - SSOT (Single Source of Truth)
-
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("=== Oxidb Simple Working Test Suite ===\n");
 

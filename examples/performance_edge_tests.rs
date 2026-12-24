@@ -1,15 +1,12 @@
-use oxidb::{Connection, OxidbError};
+//! Legacy Kleio stress and edge-case example.
+
+use kleio::{Connection, OxidbError};
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc, Mutex,
 };
 use std::thread;
 use std::time::{Duration, Instant};
-
-/// Performance and Edge Case Tests for Oxidb
-/// Tests system behavior under stress conditions and edge cases
-/// Follows SOLID principles with clear separation of concerns
-/// Implements CUPID principles for composable, predictable tests
 
 const LARGE_DATASET_SIZE: usize = 10_000;
 const CONCURRENT_THREADS: usize = 10;

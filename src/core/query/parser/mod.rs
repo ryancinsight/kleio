@@ -4,9 +4,12 @@
 
 use crate::core::common::OxidbError;
 use crate::core::query::commands::Command;
+use crate::core::query::sql::ast::Statement;
 use crate::core::query::sql::parser::SqlParser;
 use crate::core::query::sql::tokenizer::Tokenizer;
-use crate::core::query::sql::translator::translate_ast_to_command;
+use crate::core::query::sql::translator::{
+    translate_ast_to_command, translate_bound_ast, validate_select_shape, BindValue,
+};
 
 /// Parse a query string into a Command.
 ///
@@ -27,19 +30,94 @@ use crate::core::query::sql::translator::translate_ast_to_command;
 /// - SQL tokenization fails
 /// - SQL parsing fails due to invalid syntax
 pub fn parse_query(query_str: &str) -> Result<Command, OxidbError> {
+    let (statement, _) = parse_statement(query_str)?;
+    translate_ast_to_command(statement)
+}
+
+pub(crate) fn parse_query_transactional(query_str: &str) -> Result<Command, OxidbError> {
+    let (statement, _) = parse_statement(query_str)?;
+    validate_select_shape(&statement, true)?;
+    translate_ast_to_command(statement)
+}
+pub(crate) fn parse_query_with_params(
+    query_str: &str,
+    params: &[impl BindValue],
+) -> Result<Command, OxidbError> {
+    parse_query_with_params_mode(query_str, params, false)
+}
+
+pub(crate) fn parse_query_with_params_transactional(
+    query_str: &str,
+    params: &[impl BindValue],
+) -> Result<Command, OxidbError> {
+    parse_query_with_params_mode(query_str, params, true)
+}
+
+fn parse_query_with_params_mode(
+    query_str: &str,
+    params: &[impl BindValue],
+    strict_profile: bool,
+) -> Result<Command, OxidbError> {
+    let (statement, expected) = parse_statement(query_str)?;
+    if expected != params.len() {
+        return Err(OxidbError::InvalidInput {
+            message: format!("Expected {expected} SQL parameters, received {}", params.len()),
+        });
+    }
+    if strict_profile {
+        validate_select_shape(&statement, true)?;
+    }
+    translate_bound_ast(statement, params)
+}
+/// Retain literal lexemes until the leased DECIMAL profile has its actual
+/// schema. Preserve the existing arity and strict shape checks.
+pub(crate) fn parse_decimal_statement(sql: &str, arity: usize) -> Result<Statement, OxidbError> {
+    let (statement, expected) = parse_statement_mode(sql, true)?;
+    if expected != arity {
+        return Err(OxidbError::InvalidInput {
+            message: format!("Expected {expected} SQL parameters, received {arity}"),
+        });
+    }
+    super::sql::translator::validate_select_shape_mode(&statement, true, true)?;
+    Ok(statement)
+}
+
+pub(crate) fn parse_query_decimal_deferred(
+    sql: &str,
+    params: &[crate::core::common::types::Value],
+) -> Result<Command, OxidbError> {
+    Ok(Command::ParameterizedSql {
+        statement: parse_decimal_statement(sql, params.len())?,
+        parameters: params.to_vec(),
+    })
+}
+fn parse_statement(query_str: &str) -> Result<(Statement, usize), OxidbError> {
+    parse_statement_mode(query_str, false)
+}
+fn parse_statement_mode(
+    query_str: &str,
+    decimal_profile: bool,
+) -> Result<(Statement, usize), OxidbError> {
     // Tokenize the query
-    let mut tokenizer = Tokenizer::new(query_str);
+    let mut tokenizer = if decimal_profile {
+        Tokenizer::new_decimal_profile(query_str)
+    } else {
+        Tokenizer::new(query_str)
+    };
     let tokens = tokenizer
         .tokenize()
         .map_err(|e| OxidbError::SqlParsing(format!("SQL tokenizer error: {e}")))?;
 
     // Parse SQL
-    let mut parser = SqlParser::new(tokens);
+    let mut parser = if decimal_profile {
+        SqlParser::new_decimal_profile(tokens)
+    } else {
+        SqlParser::new(tokens)
+    };
     let statement =
         parser.parse().map_err(|e| OxidbError::SqlParsing(format!("SQL parse error: {e}")))?;
 
-    // Translate AST to Command
-    translate_ast_to_command(statement)
+    Ok((statement, parser.parameter_count()))
 }
 
 #[cfg(test)]

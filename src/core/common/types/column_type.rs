@@ -7,4 +7,5 @@ pub enum ColumnType {
     Blob,
     Vector(Option<usize>), // Represents a vector of floats, optional dimension
     Null,
+    Decimal(super::DecimalType),
 }

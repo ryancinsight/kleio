@@ -1,17 +1,8 @@
-use oxidb::{Connection, OxidbError};
+//! Legacy Kleio database test example. This is not a readiness qualification.
+
+use kleio::{Connection, OxidbError};
 use std::fs;
 use std::time::Instant;
-
-/// Production-Ready Test Suite for Oxidb
-///
-/// This example demonstrates:
-/// - SOLID Principles: Single Responsibility, Open/Closed, Liskov Substitution, Interface Segregation, Dependency Inversion
-/// - GRASP Principles: Information Expert, Creator, Controller, Low Coupling, High Cohesion
-/// - CUPID Principles: Composable, Unix Philosophy, Predictable, Idiomatic, Domain-based
-/// - CLEAN Principles: Clear, Logical, Efficient, Actionable, Natural
-/// - DRY, KISS, YAGNI principles
-/// - ACID compliance testing
-/// - SSOT (Single Source of Truth) validation
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("=== Oxidb Production-Ready Test Suite ===\n");

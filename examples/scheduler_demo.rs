@@ -1,4 +1,4 @@
-use oxidb::core::scheduler::{Priority, Scheduler, TaskStatus};
+use kleio::core::scheduler::{Priority, Scheduler, TaskStatus};
 use std::thread;
 use std::time::Duration;
 

@@ -1,8 +1,9 @@
 use crate::core::common::traits::{DataDeserializer, DataSerializer};
 use crate::core::common::types::Lsn; // Added Lsn
-use crate::core::common::{crc32, OxidbError};
+use crate::core::common::OxidbError;
+use consus_compression::{Checksum, Crc32};
 use std::fs::OpenOptions;
-use std::io::{BufWriter, Read, Write};
+use std::io::{self, BufWriter, Read, Write};
 use std::path::{Path, PathBuf}; // Corrected path for traits
 
 /// Operation type identifier for a 'Put' (insert/update) operation in the WAL.
@@ -64,9 +65,8 @@ impl DataSerializer<Self> for WalEntry {
             }
         }
 
-        let mut hasher = crc32::Hasher::new();
-        hasher.update(&buffer);
-        let checksum = hasher.finalize();
+        // Legacy WAL stores the IEEE (not Castagnoli) CRC in little-endian order.
+        let checksum = Crc32::compute_slice(&buffer);
 
         writer.write_all(&buffer)?;
         writer.write_all(&checksum.to_le_bytes())?;
@@ -78,6 +78,253 @@ impl DataSerializer<Self> for WalEntry {
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn crc32_empty_input() {
+        assert_eq!(Crc32::compute_slice(&[]), 0);
+    }
+
+    #[test]
+    fn crc32_known_values() {
+        assert_eq!(Crc32::compute_slice(b"123456789"), 0xCBF4_3926);
+        assert_eq!(
+            Crc32::compute_slice(b"The quick brown fox jumps over the lazy dog"),
+            0x414F_A339
+        );
+    }
+
+    #[test]
+    fn crc32_incremental_hashing() {
+        let mut crc = Crc32::new();
+        for chunk in [b"Hello".as_slice(), b", ", b"World!"] {
+            crc.update(chunk);
+        }
+        assert_eq!(crc.finalize(), Crc32::compute_slice(b"Hello, World!"));
+    }
+
+    #[test]
+    fn crc32_verify_expected_checksum() {
+        let checksum = Crc32::compute_slice(b"Test data");
+        assert_eq!(Crc32::compute_slice(b"Test data"), checksum);
+        assert_ne!(Crc32::compute_slice(b"Test data"), checksum.wrapping_add(1));
+    }
+
+    #[test]
+    fn crc32_matches_independent_bitwise_reference() {
+        // Test-only bit-at-a-time oracle, not the production lookup table.
+        fn reference(data: &[u8]) -> u32 {
+            let mut crc = u32::MAX;
+            for &byte in data {
+                crc ^= u32::from(byte);
+                for _ in 0..8 {
+                    crc = if crc & 1 != 0 { (crc >> 1) ^ 0xEDB8_8320 } else { crc >> 1 };
+                }
+            }
+            !crc
+        }
+
+        let mut data = [0; 1024];
+        let mut state = 123456789u32;
+        for byte in &mut data {
+            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
+            *byte = (state >> 24) as u8;
+        }
+        for end in 0..=data.len() {
+            let input = &data[..end];
+            let expected = reference(input);
+            assert_eq!(Crc32::compute_slice(input), expected);
+            let mut crc = Crc32::new();
+            for chunk in input.chunks(17) {
+                crc.update(chunk);
+            }
+            assert_eq!(crc.finalize(), expected);
+        }
+    }
+
+    #[test]
+    fn legacy_wal_bytes_and_checksum_rejection() {
+        // Independently generated with Python struct (<BQQ, >Q byte lengths)
+        // and zlib.crc32. Include all four record types and non-ASCII payloads.
+        let cases: [(WalEntry, &[u8]); 4] = [
+            (
+                WalEntry::Put {
+                    lsn: 0x0102_0304_0506_0708,
+                    transaction_id: 0x1112_1314_1516_1718,
+                    key: vec![0x6b, 0x00, 0xff],
+                    value: vec![0x80, 0x76],
+                },
+                &[
+                    0x01, 0x08, 0x07, 0x06, 0x05, 0x04, 0x03, 0x02, 0x01, 0x18, 0x17, 0x16, 0x15,
+                    0x14, 0x13, 0x12, 0x11, 0, 0, 0, 0, 0, 0, 0, 3, 0x6b, 0, 0xff, 0, 0, 0, 0, 0,
+                    0, 0, 2, 0x80, 0x76, 0x81, 0x82, 0x10, 0xb6,
+                ],
+            ),
+            (
+                WalEntry::Delete { lsn: 5, transaction_id: 6, key: vec![] },
+                &[
+                    2, 5, 0, 0, 0, 0, 0, 0, 0, 6, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+                    0x4e, 0xba, 0x1b, 0xc2,
+                ],
+            ),
+            (
+                WalEntry::TransactionCommit { lsn: 7, transaction_id: 8 },
+                &[3, 7, 0, 0, 0, 0, 0, 0, 0, 8, 0, 0, 0, 0, 0, 0, 0, 0xf9, 0x49, 0x69, 0xb4],
+            ),
+            (
+                WalEntry::TransactionRollback { lsn: 9, transaction_id: 10 },
+                &[4, 9, 0, 0, 0, 0, 0, 0, 0, 10, 0, 0, 0, 0, 0, 0, 0, 0x64, 0xc4, 0x5c, 0xf6],
+            ),
+        ];
+        for (entry, expected) in cases {
+            let mut actual = Vec::new();
+            WalEntry::serialize(&entry, &mut actual).unwrap();
+            assert_eq!(actual, expected);
+            assert_eq!(WalEntry::deserialize(&mut Cursor::new(expected)).unwrap(), entry);
+
+            let mut corrupt_positions = vec![1, 9, expected.len() - 1];
+            if matches!(&entry, WalEntry::Put { .. }) {
+                corrupt_positions.extend([25, 37]); // First key and final value bytes.
+            }
+            for index in corrupt_positions {
+                let mut corrupt = expected.to_vec();
+                corrupt[index] ^= 1;
+                assert!(matches!(
+                    WalEntry::deserialize(&mut Cursor::new(corrupt)),
+                    Err(OxidbError::Deserialization(message))
+                        if message == "WAL entry checksum mismatch"
+                ));
+            }
+
+            for length in 0..expected.len() {
+                assert!(matches!(
+                    WalEntry::deserialize(&mut Cursor::new(&expected[..length])),
+                    Err(OxidbError::Io(error)) if error.kind() == io::ErrorKind::UnexpectedEof
+                ));
+            }
+        }
+    }
+
+    #[test]
+    fn fragmented_and_interrupted_reader_preserves_record_boundary() {
+        struct Fragmented<R> {
+            inner: R,
+            interrupt: bool,
+        }
+
+        impl<R: Read> Read for Fragmented<R> {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                self.interrupt = !self.interrupt;
+                if self.interrupt {
+                    return Err(io::Error::from(io::ErrorKind::Interrupted));
+                }
+                let length = buf.len().min(3);
+                self.inner.read(&mut buf[..length])
+            }
+        }
+
+        let entries = [
+            WalEntry::Put {
+                lsn: 1,
+                transaction_id: 2,
+                key: b"key".to_vec(),
+                value: vec![0xff; 64],
+            },
+            WalEntry::Delete { lsn: 3, transaction_id: 2, key: b"key".to_vec() },
+            WalEntry::TransactionCommit { lsn: 4, transaction_id: 2 },
+            WalEntry::TransactionRollback { lsn: 5, transaction_id: 3 },
+        ];
+        let mut bytes = Vec::new();
+        for entry in &entries {
+            WalEntry::serialize(entry, &mut bytes).unwrap();
+        }
+        let mut reader = Fragmented { inner: Cursor::new(bytes), interrupt: false };
+        for entry in entries {
+            assert_eq!(WalEntry::deserialize(&mut reader).unwrap(), entry);
+        }
+        assert!(matches!(
+            WalEntry::deserialize(&mut reader),
+            Err(OxidbError::Io(error)) if error.kind() == io::ErrorKind::UnexpectedEof
+        ));
+    }
+
+    #[test]
+    fn oversized_payload_remains_rejected_before_reading_body() {
+        let mut bytes = vec![PUT_OPERATION];
+        bytes.extend_from_slice(&1u64.to_le_bytes());
+        bytes.extend_from_slice(&2u64.to_le_bytes());
+        bytes.extend_from_slice(&1_000_000_001u64.to_be_bytes());
+        let mut cursor = Cursor::new(bytes);
+        assert!(matches!(
+            WalEntry::deserialize(&mut cursor),
+            Err(OxidbError::Deserialization(message))
+                if message.contains("exceeds maximum allowed size")
+        ));
+        assert_eq!(cursor.position(), 25);
+    }
+
+    #[test]
+    fn underlying_io_error_is_preserved() {
+        struct FailAfterTag(bool);
+
+        impl Read for FailAfterTag {
+            fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+                if self.0 {
+                    return Err(io::Error::new(io::ErrorKind::PermissionDenied, "test reader"));
+                }
+                self.0 = true;
+                buf[0] = PUT_OPERATION;
+                Ok(1)
+            }
+        }
+
+        assert!(matches!(
+            WalEntry::deserialize(&mut FailAfterTag(false)),
+            Err(OxidbError::Io(error))
+                if error.kind() == io::ErrorKind::PermissionDenied
+                    && error.to_string() == "test reader"
+        ));
+    }
+
+    #[test]
+    fn reader_specific_read_exact_is_preserved() {
+        struct ExactOnly<R>(R);
+
+        impl<R: Read> Read for ExactOnly<R> {
+            fn read(&mut self, _buf: &mut [u8]) -> io::Result<usize> {
+                Err(io::Error::from(io::ErrorKind::Unsupported))
+            }
+
+            fn read_exact(&mut self, buf: &mut [u8]) -> io::Result<()> {
+                self.0.read_exact(buf)
+            }
+        }
+
+        let entry = WalEntry::Put {
+            lsn: 1,
+            transaction_id: 2,
+            key: b"k".to_vec(),
+            value: b"value".to_vec(),
+        };
+        let mut bytes = Vec::new();
+        WalEntry::serialize(&entry, &mut bytes).unwrap();
+        let mut reader = ExactOnly(Cursor::new(bytes));
+        assert_eq!(WalEntry::deserialize(&mut reader).unwrap(), entry);
+    }
+
+    #[test]
+    fn invalid_operation_type_does_not_consume_header_or_trailer() {
+        for (tag, expected) in [
+            (0, "Read a zero byte where WAL operation type was expected. Possible file corruption or premature EOF."),
+            (0xFF, "Unknown WAL operation type: 255"),
+        ] {
+            let mut reader = Cursor::new([tag, 3, 2, 1, 0]);
+            assert!(matches!(
+                WalEntry::deserialize(&mut reader),
+                Err(OxidbError::Deserialization(message)) if message == expected
+            ));
+            assert_eq!(reader.position(), 1);
+        }
+    }
 
     #[test]
     fn test_wal_entry_serialize_deserialize() {
@@ -153,6 +400,8 @@ mod tests {
 #[derive(Debug)]
 pub struct WalWriter {
     wal_file_path: PathBuf,
+    #[cfg(test)]
+    fail_next_sync: std::sync::atomic::AtomicBool,
 }
 
 impl WalWriter {
@@ -161,29 +410,36 @@ impl WalWriter {
     /// by appending ".wal" to its extension (e.g., "data.db" -> "data.db.wal")
     /// or by setting the extension to "wal" if the DB file has no extension.
     pub fn new(db_file_path: &Path) -> Self {
-        eprintln!("[engine::wal::WalWriter::new] Received db_file_path: {db_file_path:?}");
-        let mut wal_file_path_buf = db_file_path.to_path_buf();
-        let original_extension = wal_file_path_buf.extension().and_then(std::ffi::OsStr::to_str);
-
-        if let Some(ext_str) = original_extension {
-            wal_file_path_buf.set_extension(format!("{ext_str}.wal"));
-        } else {
-            wal_file_path_buf.set_extension("wal");
+        Self {
+            wal_file_path: Self::path_for(db_file_path),
+            #[cfg(test)]
+            fail_next_sync: std::sync::atomic::AtomicBool::new(false),
         }
-        eprintln!("[engine::wal::WalWriter::new] Derived wal_file_path: {wal_file_path_buf:?}");
-        Self { wal_file_path: wal_file_path_buf }
+    }
+
+    // All physical reads, writes and retirement use the same OS-native path.
+    pub(crate) fn path_for(database: &Path) -> PathBuf {
+        let mut extension = database.extension().unwrap_or_default().to_owned();
+        if database.extension().is_some() {
+            extension.push(".");
+        }
+        extension.push("wal");
+        database.with_extension(extension)
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.wal_file_path
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_sync_for_test(&self) {
+        self.fail_next_sync.store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// Logs a `WalEntry` to the WAL file.
     /// This involves serializing the entry and appending it to the file.
     /// The write is flushed and synced to disk to ensure durability.
     pub fn log_entry(&self, entry: &WalEntry) -> Result<(), OxidbError> {
-        eprintln!("[engine::wal::WalWriter::log_entry] Method entered. Attempting to log to: {:?}, entry: {:?}", &self.wal_file_path, entry); // ADDED THIS LINE
-                                                                                                                                              // Changed
-                                                                                                                                              // eprintln!( // This line is redundant due to the one above.
-                                                                                                                                              //     "[engine::wal::WalWriter::log_entry] Attempting to log to: {:?}, entry: {:?}",
-                                                                                                                                              //     &self.wal_file_path, entry
-                                                                                                                                              // );
         let file_result = OpenOptions::new().create(true).append(true).open(&self.wal_file_path);
 
         if let Err(e) = &file_result {
@@ -191,17 +447,18 @@ impl WalWriter {
                 "[engine::wal::WalWriter::log_entry] Error opening file {:?}: {}",
                 &self.wal_file_path, e
             );
-        } else {
-            eprintln!(
-                "[engine::wal::WalWriter::log_entry] Successfully opened/created file: {:?}",
-                &self.wal_file_path
-            );
         }
         let file = file_result.map_err(OxidbError::Io)?;
 
         let mut writer = BufWriter::new(file);
         <WalEntry as DataSerializer<WalEntry>>::serialize(entry, &mut writer)?;
         writer.flush().map_err(OxidbError::Io)?;
+        #[cfg(test)]
+        if self.fail_next_sync.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            return Err(OxidbError::Io(io::Error::other(
+                "synthetic sync failure after complete WAL flush",
+            )));
+        }
         writer.get_ref().sync_all().map_err(OxidbError::Io)?;
 
         Ok(())
@@ -212,30 +469,62 @@ impl WalEntry {
     // This is now the implementation of DataDeserializer<WalEntry>::deserialize
 }
 
-// Now, let's make deserialize_from_reader the official implementation for DataDeserializer<WalEntry>
+/// Hash the bytes actually consumed, preserving the wrapped reader's read_exact
+/// behavior. The trailing expected checksum is read directly from the inner reader.
+struct ChecksumReader<'a, R> {
+    inner: &'a mut R,
+    crc: Crc32,
+}
+
+impl<R: Read> Read for ChecksumReader<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let count = self.inner.read(buf)?;
+        self.crc.update(&buf[..count]);
+        Ok(count)
+    }
+
+    fn read_exact(&mut self, buf: &mut [u8]) -> io::Result<()> {
+        self.inner.read_exact(buf)?;
+        self.crc.update(buf);
+        Ok(())
+    }
+}
+
 impl DataDeserializer<Self> for WalEntry {
     /// Deserializes a single `WalEntry` from a reader.
     ///
     /// This method reads bytes incrementally to parse one WAL entry. The process is:
     /// 1. Read the operation type (1 byte).
     ///    - If EOF occurs here, it's treated as an unexpected end of stream, returning
-    ///      `DbError::IoError` with `ErrorKind::UnexpectedEof`. This indicates a potentially
+    ///      `OxidbError::Io` with `ErrorKind::UnexpectedEof`. This indicates a potentially
     ///      truncated WAL file if an entry was expected.
     /// 2. Based on the operation type, read the key and (if applicable) value.
     ///    These are deserialized as length-prefixed `Vec<u8>`.
-    ///    - EOF during these reads will also result in `DbError::IoError`.
+    ///    - EOF during these reads will also result in `OxidbError::Io`.
     /// 3. Read the 4-byte CRC32 checksum.
-    ///    - EOF here results in `DbError::IoError`.
-    /// 4. Compute the checksum of the data read so far (operation type + key bytes + value bytes).
+    ///    - EOF here results in `OxidbError::Io`.
+    /// 4. Finalize the running CRC of the serialized entry, excluding the checksum trailer.
     /// 5. Compare the computed checksum with the checksum read from the stream.
-    ///    - A mismatch results in `DbError::DeserializationError`.
+    ///    - A mismatch results in `OxidbError::Deserialization`.
     ///
     /// Returns:
     /// - `Ok(WalEntry)` if deserialization is successful.
     /// - `Err(OxidbError::Io)` for any I/O issues, including unexpected EOF.
     /// - `Err(OxidbError::Deserialization)` for checksum mismatches or unknown operation types.
     fn deserialize<R: Read>(reader: &mut R) -> Result<Self, OxidbError> {
-        // Changed
+        Self::deserialize_bounded(reader, 1_000_000_000)
+    }
+}
+
+impl WalEntry {
+    /// Shared physical parser; bounded readers may choose a smaller payload
+    /// allocation limit without changing the wire format or CRC calculation.
+    pub(crate) fn deserialize_bounded<R: Read>(
+        reader: &mut R,
+        max_field_bytes: usize,
+    ) -> Result<Self, OxidbError> {
+        use crate::core::common::serialization::deserialize_bounded_bytes;
+        let mut reader = ChecksumReader { inner: reader, crc: Crc32::new() };
         let mut operation_type_buffer = [0u8; 1];
         match reader.read_exact(&mut operation_type_buffer) {
             Ok(()) => (),
@@ -247,34 +536,23 @@ impl DataDeserializer<Self> for WalEntry {
         }
         let operation_type = operation_type_buffer[0];
 
-        // Buffer to collect all parts of the entry that are part of the checksum
-        let mut data_to_checksum = vec![operation_type];
-
         let entry = match operation_type {
             PUT_OPERATION => {
                 let mut lsn_bytes = [0u8; 8];
                 reader.read_exact(&mut lsn_bytes).map_err(|e| map_eof_error(e, "LSN for PUT"))?;
                 let lsn = u64::from_le_bytes(lsn_bytes);
-                data_to_checksum.extend_from_slice(&lsn_bytes);
 
                 let mut tx_id_bytes = [0u8; 8];
                 reader
                     .read_exact(&mut tx_id_bytes)
                     .map_err(|e| map_eof_error(e, "transaction ID for PUT"))?;
                 let transaction_id = u64::from_le_bytes(tx_id_bytes);
-                data_to_checksum.extend_from_slice(&tx_id_bytes);
 
-                let key = <Vec<u8> as DataDeserializer<Vec<u8>>>::deserialize(reader)
+                let key = deserialize_bounded_bytes(&mut reader, max_field_bytes)
                     .map_err(|e| map_deserialization_eof(e, "key for PUT operation"))?;
-                let mut temp_key_bytes = Vec::new();
-                <Vec<u8> as DataSerializer<Vec<u8>>>::serialize(&key, &mut temp_key_bytes)?;
-                data_to_checksum.extend_from_slice(&temp_key_bytes);
 
-                let value = <Vec<u8> as DataDeserializer<Vec<u8>>>::deserialize(reader)
+                let value = deserialize_bounded_bytes(&mut reader, max_field_bytes)
                     .map_err(|e| map_deserialization_eof(e, "value for PUT operation"))?;
-                let mut temp_value_bytes = Vec::new();
-                <Vec<u8> as DataSerializer<Vec<u8>>>::serialize(&value, &mut temp_value_bytes)?;
-                data_to_checksum.extend_from_slice(&temp_value_bytes);
 
                 Self::Put { lsn, transaction_id, key, value }
             }
@@ -284,20 +562,15 @@ impl DataDeserializer<Self> for WalEntry {
                     .read_exact(&mut lsn_bytes)
                     .map_err(|e| map_eof_error(e, "LSN for DELETE"))?;
                 let lsn = u64::from_le_bytes(lsn_bytes);
-                data_to_checksum.extend_from_slice(&lsn_bytes);
 
                 let mut tx_id_bytes = [0u8; 8];
                 reader
                     .read_exact(&mut tx_id_bytes)
                     .map_err(|e| map_eof_error(e, "transaction ID for DELETE"))?;
                 let transaction_id = u64::from_le_bytes(tx_id_bytes);
-                data_to_checksum.extend_from_slice(&tx_id_bytes);
 
-                let key = <Vec<u8> as DataDeserializer<Vec<u8>>>::deserialize(reader)
+                let key = deserialize_bounded_bytes(&mut reader, max_field_bytes)
                     .map_err(|e| map_deserialization_eof(e, "key for DELETE operation"))?;
-                let mut temp_key_bytes = Vec::new();
-                <Vec<u8> as DataSerializer<Vec<u8>>>::serialize(&key, &mut temp_key_bytes)?;
-                data_to_checksum.extend_from_slice(&temp_key_bytes);
 
                 Self::Delete { lsn, transaction_id, key }
             }
@@ -307,14 +580,12 @@ impl DataDeserializer<Self> for WalEntry {
                     .read_exact(&mut lsn_bytes)
                     .map_err(|e| map_eof_error(e, "LSN for COMMIT"))?;
                 let lsn = u64::from_le_bytes(lsn_bytes);
-                data_to_checksum.extend_from_slice(&lsn_bytes);
 
                 let mut tx_id_bytes = [0u8; 8];
                 reader
                     .read_exact(&mut tx_id_bytes)
                     .map_err(|e| map_eof_error(e, "transaction ID for COMMIT"))?;
                 let transaction_id = u64::from_le_bytes(tx_id_bytes);
-                data_to_checksum.extend_from_slice(&tx_id_bytes);
                 Self::TransactionCommit { lsn, transaction_id }
             }
             TRANSACTION_ROLLBACK_OPERATION => {
@@ -323,14 +594,12 @@ impl DataDeserializer<Self> for WalEntry {
                     .read_exact(&mut lsn_bytes)
                     .map_err(|e| map_eof_error(e, "LSN for ROLLBACK"))?;
                 let lsn = u64::from_le_bytes(lsn_bytes);
-                data_to_checksum.extend_from_slice(&lsn_bytes);
 
                 let mut tx_id_bytes = [0u8; 8];
                 reader
                     .read_exact(&mut tx_id_bytes)
                     .map_err(|e| map_eof_error(e, "transaction ID for ROLLBACK"))?;
                 let transaction_id = u64::from_le_bytes(tx_id_bytes);
-                data_to_checksum.extend_from_slice(&tx_id_bytes);
                 Self::TransactionRollback { lsn, transaction_id }
             }
             0x00 => {
@@ -347,12 +616,10 @@ impl DataDeserializer<Self> for WalEntry {
         };
 
         let mut checksum_bytes = [0u8; 4];
-        reader.read_exact(&mut checksum_bytes).map_err(|e| map_eof_error(e, "checksum"))?;
+        reader.inner.read_exact(&mut checksum_bytes).map_err(|e| map_eof_error(e, "checksum"))?;
         let expected_checksum = u32::from_le_bytes(checksum_bytes);
 
-        let mut hasher = crc32::Hasher::new();
-        hasher.update(&data_to_checksum);
-        let calculated_checksum = hasher.finalize();
+        let calculated_checksum = reader.crc.finalize();
 
         if expected_checksum != calculated_checksum {
             return Err(OxidbError::Deserialization("WAL entry checksum mismatch".to_string()));

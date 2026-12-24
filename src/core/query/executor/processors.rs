@@ -17,23 +17,43 @@ pub trait CommandProcessor<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 's
 // Implementation of CommandProcessor for the Command enum itself
 impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> CommandProcessor<S> for Command {
     fn process(&self, executor: &mut QueryExecutor<S>) -> Result<ExecutionResult, OxidbError> {
+        // Public callers must never bypass profile admission or transaction
+        // orchestration. The validated dispatch below is crate-private.
+        executor.execute_command(self.clone())
+    }
+}
+
+impl Command {
+    pub(super) fn process_validated<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
+        &self,
+        executor: &mut QueryExecutor<S>,
+        preselected: Option<super::decimal_read::ValidatedDecimalRows>,
+    ) -> Result<ExecutionResult, OxidbError> {
         match self {
             Self::BeginTransaction => executor.handle_begin_transaction(),
             Self::CommitTransaction => executor.handle_commit_transaction(),
             Self::RollbackTransaction => executor.handle_rollback_transaction(),
             Self::Vacuum => executor.handle_vacuum(),
-            Self::Select { columns, source, condition, order_by: _order_by, limit: _limit } => {
-                // Updated pattern
-                // TODO: Pass order_by and limit to handle_select
-                executor.handle_select(columns.clone(), source.clone(), condition.clone())
-            }
-            Self::Update { source, assignments, condition } => {
-                executor.handle_update(source.clone(), assignments.clone(), condition.clone())
-            }
+            Self::Select { columns, source, condition, order_by, .. } => executor.handle_select(
+                columns.clone(),
+                source.clone(),
+                condition.clone(),
+                order_by.as_deref(),
+            ),
+            Self::Update { source, assignments, condition } => executor.handle_update(
+                source.clone(),
+                assignments.clone(),
+                condition.clone(),
+                preselected,
+            ),
             Self::CreateTable { table_name, columns } => {
                 // Call the actual DDL handler in QueryExecutor
                 executor.handle_create_table(table_name.clone(), columns.clone())
             }
+            Self::CreateIndex { name, table, column, unique } => {
+                executor.handle_create_decimal_index(name, table, column, *unique)
+            }
+            Self::DropIndex { name } => executor.handle_drop_decimal_index(name),
             Self::SqlInsert { table_name, columns: insert_columns_opt, values } => {
                 let schema_arc = executor.get_table_schema(table_name)?.ok_or_else(|| {
                     OxidbError::Execution(format!("Table '{table_name}' not found."))
@@ -45,6 +65,10 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> CommandProcesso
                     .current_active_transaction_id()
                     .unwrap_or(crate::core::common::types::TransactionId(0));
 
+                // Prepare all rows and reject batch conflicts before changing data or indexes.
+                let mut prepared = Vec::with_capacity(values.len());
+                let mut batch_keys = std::collections::HashSet::new();
+                let mut batch_unique = std::collections::HashSet::new();
                 for row_values_to_insert in values {
                     let mut row_map_data = std::collections::HashMap::new();
                     let mut pk_value_opt: Option<DataType> = None;
@@ -55,6 +79,15 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> CommandProcesso
                         if insert_column_names.len() != row_values_to_insert.len() {
                             return Err(OxidbError::Execution(
                                 "Column count does not match value count for INSERT.".to_string(),
+                            ));
+                        }
+                        let mut names = std::collections::HashSet::new();
+                        if insert_column_names.iter().any(|name| {
+                            !names.insert(name)
+                                || !schema.columns.iter().any(|col| col.name == *name)
+                        }) {
+                            return Err(OxidbError::ConstraintViolation(
+                                "Unknown or duplicate INSERT column".into(),
                             ));
                         }
                         for (col_name, value) in
@@ -106,6 +139,19 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> CommandProcesso
                             .cloned()
                             .unwrap_or(DataType::Null); // Treat missing columns in map as Null for constraint checks
 
+                        // Canonical integer/text catalogs must not write values
+                        // their own strict recovery format would reject.
+                        if matches!(col_def.data_type, ColumnType::Integer | ColumnType::Text)
+                            && !super::profile_rows::profile_value_matches(
+                                &col_def.data_type,
+                                &value_for_column,
+                            )
+                        {
+                            return Err(OxidbError::ConstraintViolation(format!(
+                                "Invalid type for {}.{}",
+                                table_name, col_def.name
+                            )));
+                        }
                         // NOT NULL Check
                         if !col_def.is_nullable && value_for_column == DataType::Null {
                             return Err(OxidbError::ConstraintViolation(format!(
@@ -121,6 +167,13 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> CommandProcesso
                                 // Standard SQL: Multiple NULLs allowed in UNIQUE column, but not for PK.
                                 // PK nullability is already handled by is_nullable = false for PKs.
                             } else {
+                                if !batch_unique
+                                    .insert((col_def.name.as_str(), value_for_column.clone()))
+                                {
+                                    return Err(OxidbError::ConstraintViolation(
+                                        "Duplicate UNIQUE value in INSERT batch".into(),
+                                    ));
+                                }
                                 // For INSERT, current_row_pk_bytes is None as there's no "current row" yet.
                                 executor.check_uniqueness(
                                     table_name,
@@ -138,56 +191,31 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> CommandProcesso
 
                     // Determine KV store key
                     // TODO: Handle composite PKs. For now, assume single PK or use UUID.
-                    let kv_key = if let (Some(DataType::String(pk_str_val)), Some(ref pk_c_name)) =
+                    let kv_key = if let (Some(pk_value), Some(pk_column)) =
                         (&pk_value_opt, &pk_col_name_opt)
                     {
-                        if pk_c_name == "_kv_key" {
-                            // Special convention: if PK column is named _kv_key and is String, use its value directly.
-                            pk_str_val.as_bytes().to_vec()
-                        } else {
-                            // Standard PK-based key generation
-                            format!(
-                                "{}_pk_{}_{:?}",
-                                table_name,
-                                pk_c_name,
-                                pk_value_opt.as_ref().ok_or_else(|| OxidbError::Internal(
-                                    "PK value expected but not found for key generation"
-                                        .to_string()
-                                ))?
-                            )
-                            .replace("Integer(", "")
-                            .replace("String(\"", "")
-                            .replace("\")", "")
-                            .replace(')', "")
-                            .into_bytes()
-                        }
-                    } else if let (Some(pk_val), Some(pk_c_name)) =
-                        (&pk_value_opt, &pk_col_name_opt)
-                    {
-                        // Standard PK-based key generation for non-string PKs or different PK col name
-                        format!("{table_name}_pk_{pk_c_name}_{pk_val:?}")
-                            .replace("Integer(", "")
-                            .replace("String(\"", "")
-                            .replace("\")", "")
-                            .replace(')', "")
-                            .into_bytes()
+                        super::utils::legacy_sql_primary_key(table_name, pk_column, pk_value)
                     } else {
                         // Fallback to UUID if no PK or complex PK (not yet supported for keying)
                         format!("{}_{}", table_name, uuid::Uuid::new_v4()).into_bytes()
                     };
 
-                    let row_data_type =
-                        DataType::Map(crate::core::types::JsonSafeMap(row_map_data.clone())); // Clone row_map_data for handle_insert
-
-                    // --- Start: Per-column index updates ---
+                    if !batch_keys.insert(kv_key.clone()) || executor.get(&kv_key)?.is_some() {
+                        return Err(OxidbError::ConstraintViolation(
+                            "Duplicate or ambiguous canonical row locator".into(),
+                        ));
+                    }
+                    prepared.push((kv_key, row_map_data));
+                }
+                for (kv_key, row_map_data) in prepared {
+                    // Use the owned row for indexing before moving it to storage.
                     for col_def in &schema.columns {
                         if col_def.is_primary_key || col_def.is_unique {
                             let value_for_column = row_map_data
                                 .get(col_def.name.as_bytes())
-                                .cloned()
-                                .unwrap_or(DataType::Null);
+                                .unwrap_or(&DataType::Null);
 
-                            if value_for_column == DataType::Null && !col_def.is_primary_key {
+                            if *value_for_column == DataType::Null && !col_def.is_primary_key {
                                 // Skip indexing NULLs for non-primary key unique columns
                                 continue;
                             }
@@ -195,7 +223,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> CommandProcesso
                             let index_name = format!("idx_{}_{}", table_name, col_def.name);
                             let serialized_column_value =
                                 crate::core::common::serialization::serialize_data_type(
-                                    &value_for_column,
+                                    value_for_column,
                                 )?;
 
                             // Insert into the specific column index
@@ -226,15 +254,14 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> CommandProcesso
                             }
                         }
                     }
-                    // --- End: Per-column index updates ---
-
-                    // Use helper method for storage operation (DRY principle)
-                    executor.store_row_data(kv_key.clone(), &row_data_type)?;
+                    let row_data_type =
+                        DataType::Map(crate::core::types::JsonSafeMap(row_map_data));
+                    executor.store_row_data(kv_key, &row_data_type)?;
                 }
                 Ok(ExecutionResult::Updated { count: values.len() }) // Return rows affected
             }
             Self::SqlDelete { table_name, condition } => {
-                executor.handle_sql_delete(table_name.clone(), condition.clone())
+                executor.handle_delete(table_name.clone(), condition.clone(), preselected)
             }
             Self::SimilaritySearch {
                 table_name: _table_name,
@@ -252,21 +279,10 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> CommandProcesso
             Self::DropTable { table_name, if_exists } => {
                 executor.handle_drop_table(table_name.clone(), *if_exists)
             }
-            Self::ParameterizedSql { statement, parameters } => {
-                // Handle parameterized SQL execution
-                // Convert Statement to string representation and parameters to DataType slice
-                let statement_str = format!("{:?}", statement); // Placeholder - should be proper SQL string
-                let param_datatypes: Vec<DataType> = parameters
-                    .iter()
-                    .map(|param| {
-                        // Convert ParamValue to DataType - this is a simplification
-                        // In a real implementation, there would be proper conversion logic
-                        DataType::String(format!("{:?}", param))
-                    })
-                    .collect();
-
-                executor.execute_parameterized_statement(&statement_str, &param_datatypes)
-            }
+            // execute_command must translate and admit bound statements before dispatch.
+            Self::ParameterizedSql { .. } => Err(OxidbError::Execution(
+                "Internal invariant: untranslated parameterized SQL reached dispatcher".into(),
+            )),
         }
     }
 }

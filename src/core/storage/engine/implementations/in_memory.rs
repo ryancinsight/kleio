@@ -1,7 +1,10 @@
 // src/core/storage/engine/implementations/in_memory.rs
 use crate::core::common::types::Lsn; // Added Lsn import
 use crate::core::common::OxidbError;
-use crate::core::storage::engine::traits::{KeyValueStore, VersionedValue};
+use crate::core::storage::engine::traits::{
+    check_delete_conflicts, discard_aborted_versions, expire_visible_versions, visible_version,
+    KeyValueStore, VersionedValue,
+};
 use crate::core::storage::engine::wal::WalEntry;
 use crate::core::transaction::Transaction;
 use std::collections::{HashMap, HashSet}; // Added HashSet
@@ -9,12 +12,22 @@ use std::collections::{HashMap, HashSet}; // Added HashSet
 #[derive(Debug, Default)] // Added Default
 pub struct InMemoryKvStore {
     pub(super) data: HashMap<Vec<u8>, Vec<VersionedValue<Vec<u8>>>>, // Made pub(super) for GC tests
+    retired: HashSet<u64>,
 }
 
 impl InMemoryKvStore {
     #[must_use]
     pub fn new() -> Self {
-        Self { data: HashMap::new() }
+        Self::default()
+    }
+}
+
+impl InMemoryKvStore {
+    fn check_transaction(&self, id: u64) -> Result<(), OxidbError> {
+        if id != 0 && self.retired.contains(&id) {
+            return Err(OxidbError::Transaction("Transaction ID has already been retired".into()));
+        }
+        Ok(())
     }
 }
 
@@ -26,6 +39,7 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for InMemoryKvStore {
         transaction: &Transaction,
         _lsn: Lsn, // Added _lsn, unused in this implementation
     ) -> Result<(), OxidbError> {
+        self.check_transaction(transaction.id.0)?;
         let versions = self.data.entry(key).or_default();
         // Mark the latest existing visible version (if any) as expired by this transaction.
         for version in versions.iter_mut().rev() {
@@ -47,49 +61,10 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for InMemoryKvStore {
         snapshot_id: u64,
         committed_ids: &HashSet<u64>,
     ) -> Result<Option<Vec<u8>>, OxidbError> {
-        if let Some(versions) = self.data.get(key) {
-            for version in versions.iter().rev() {
-                // Is the version itself visible?
-                // Case 1: Reading within a transaction (snapshot_id != 0)
-                //         - Version created by the current transaction.
-                // Case 2: Reading committed state (snapshot_id == 0 or snapshot_id != 0)
-                //         - Version created by a committed transaction.
-                // Case 3: Special handling for "auto-committed" data (created_tx_id == 0)
-                //         when read by a "no active transaction" snapshot (snapshot_id == 0).
-                let created_by_current_tx =
-                    snapshot_id != 0 && version.created_tx_id == snapshot_id;
-                let is_committed_creator = committed_ids.contains(&version.created_tx_id);
-                let is_autocommit_data_visible_to_autocommit_snapshot =
-                    version.created_tx_id == 0 && snapshot_id == 0;
-
-                if created_by_current_tx
-                    || is_committed_creator
-                    || is_autocommit_data_visible_to_autocommit_snapshot
-                {
-                    // If visible, check if it's also visibly expired
-                    if let Some(expired_tx_id) = version.expired_tx_id {
-                        let expired_by_current_tx =
-                            snapshot_id != 0 && expired_tx_id == snapshot_id;
-                        let is_committed_expirer = committed_ids.contains(&expired_tx_id);
-                        let is_autocommit_expiry_visible_to_autocommit_snapshot =
-                            expired_tx_id == 0 && snapshot_id == 0;
-
-                        if !(expired_by_current_tx
-                            || is_committed_expirer
-                            || is_autocommit_expiry_visible_to_autocommit_snapshot)
-                        {
-                            // Not visibly expired, so this version is the one
-                            return Ok(Some(version.value.clone()));
-                        }
-                        // If visibly expired, continue to older version
-                    } else {
-                        // No expiration, so this version is the one
-                        return Ok(Some(version.value.clone()));
-                    }
-                }
-            }
-        }
-        Ok(None)
+        Ok(self
+            .data
+            .get(key)
+            .and_then(|versions| visible_version(versions, snapshot_id, committed_ids).cloned()))
     }
 
     fn delete(
@@ -99,44 +74,12 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for InMemoryKvStore {
         _lsn: Lsn, // _lsn is unused in InMemoryKvStore but required by trait
         committed_ids: &HashSet<u64>, // Added committed_ids
     ) -> Result<bool, OxidbError> {
-        if let Some(versions) = self.data.get_mut(key) {
-            for version in versions.iter_mut().rev() {
-                // Determine if this version is currently visible (similar to snapshot_id=0 GET logic)
-                // For InMemoryKvStore, snapshot_id for delete operation is effectively 0 (read committed)
-                let creator_is_committed =
-                    committed_ids.contains(&version.created_tx_id) || version.created_tx_id == 0;
-                let mut is_visible = false;
-                if creator_is_committed {
-                    if let Some(expired_tx_id_val) = version.expired_tx_id {
-                        let expirer_is_committed =
-                            committed_ids.contains(&expired_tx_id_val) || expired_tx_id_val == 0;
-                        if !expirer_is_committed {
-                            is_visible = true; // Creator committed, expirer not committed
-                        }
-                    } else {
-                        is_visible = true; // Creator committed, not expired
-                    }
-                }
-
-                // If the version is visible, this is the one to mark as expired by the current transaction.
-                // Also, handle the case where the current transaction itself created the version (e.g. rollback of an insert).
-                let is_own_uncommitted_write = version.created_tx_id == transaction.id.0
-                    && !committed_ids.contains(&transaction.id.0);
-
-                if is_visible || (is_own_uncommitted_write && version.expired_tx_id.is_none()) {
-                    // If it's visible and not yet expired by this transaction or another committed one, mark it.
-                    // Or if it's an uncommitted write by the same transaction that is now being deleted (e.g. rollback).
-                    if version.expired_tx_id.is_none()
-                        || !committed_ids.contains(&version.expired_tx_id.unwrap_or(0))
-                        || version.expired_tx_id.unwrap_or(0) == transaction.id.0
-                    {
-                        version.expired_tx_id = Some(transaction.id.0);
-                        return Ok(true); // Successfully marked a version as deleted
-                    }
-                }
-            }
-        }
-        Ok(false) // Key not found or no visible version to delete
+        self.check_transaction(transaction.id.0)?;
+        let Some(versions) = self.data.get_mut(key) else {
+            return Ok(false);
+        };
+        check_delete_conflicts(versions, transaction.id.0, committed_ids)?;
+        Ok(expire_visible_versions(versions, transaction.id.0, committed_ids))
     }
 
     fn contains_key(
@@ -149,8 +92,32 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for InMemoryKvStore {
         self.get(key, snapshot_id, committed_ids).map(|opt| opt.is_some())
     }
 
-    fn log_wal_entry(&mut self, _entry: &WalEntry) -> Result<(), OxidbError> {
-        // Changed
+    fn checkpoint(&self) -> Result<(), OxidbError> {
+        // No file or physical log is owned by this volatile backend.
+        Ok(())
+    }
+    fn supports_physical_decisions(&self) -> bool {
+        true
+    }
+
+    fn log_wal_entry(&mut self, entry: &WalEntry) -> Result<(), OxidbError> {
+        let (id, aborted) = match entry {
+            WalEntry::TransactionCommit { transaction_id, .. } => (*transaction_id, false),
+            WalEntry::TransactionRollback { transaction_id, .. } => (*transaction_id, true),
+            _ => {
+                return Err(OxidbError::Transaction("Use store put/delete for data records".into()))
+            }
+        };
+        if id == 0 {
+            return Err(OxidbError::Transaction(
+                "Transaction zero does not admit explicit decision markers".into(),
+            ));
+        }
+        self.check_transaction(id)?;
+        if aborted {
+            discard_aborted_versions(&mut self.data, id);
+        }
+        self.retired.insert(id);
         Ok(())
     }
 
@@ -158,13 +125,14 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for InMemoryKvStore {
         // Changed
         self.data.retain(|_key, versions| {
             versions.retain_mut(|v| {
-                let created_by_committed = committed_ids.contains(&v.created_tx_id);
+                let created_by_committed =
+                    v.created_tx_id == 0 || committed_ids.contains(&v.created_tx_id);
                 if !created_by_committed && v.created_tx_id < low_water_mark {
                     return false;
                 }
                 if created_by_committed && v.expired_tx_id.is_some() {
                     let etid = v.expired_tx_id.unwrap();
-                    if committed_ids.contains(&etid) && etid < low_water_mark {
+                    if (etid == 0 || committed_ids.contains(&etid)) && etid < low_water_mark {
                         return false;
                     }
                 }
@@ -193,6 +161,20 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for InMemoryKvStore {
                 if let Some(visible_version) = best_candidate {
                     results.push((key.clone(), visible_version.value.clone()));
                 }
+            }
+        }
+        Ok(results)
+    }
+
+    fn scan_visible(
+        &self,
+        snapshot_id: u64,
+        committed_ids: &HashSet<u64>,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, OxidbError> {
+        let mut results = Vec::new();
+        for key in self.data.keys() {
+            if let Some(value) = self.get(key, snapshot_id, committed_ids)? {
+                results.push((key.clone(), value));
             }
         }
         Ok(results)

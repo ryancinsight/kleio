@@ -1,56 +1,201 @@
+use crate::core::storage::engine::traits::{
+    check_delete_conflicts, discard_aborted_versions, expire_visible_versions, visible_version,
+};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 // Required by QueryExecutor for the store it holds.
 
 use crate::core::common::types::Lsn; // Added Lsn
 use crate::core::common::OxidbError;
+use crate::core::storage::engine::lease::WriterLease;
 use crate::core::storage::engine::traits::{KeyValueStore, VersionedValue};
 use crate::core::storage::engine::wal::WalWriter;
 use crate::core::transaction::Transaction;
 use std::collections::HashSet;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::persistence; // For load_data_from_disk, save_data_to_disk (will be pub(super))
 use super::recovery; // For replay_wal_into_cache (will be pub(super))
 
+/// Legacy physical storage for a single, exclusively owned database/WAL pair.
+///
+/// The caller must prevent concurrent opens for writing and serialize all
+/// checkpoint calls, including calls sharing an immutable reference. This
+/// type does not acquire an interprocess lease. A nonzero transaction ID is
+/// retired after its terminal marker, or after recovery discards its
+/// abandoned writes. Reuse is admissible only in a fresh WAL epoch after a
+/// successfully removed WAL and complete termination of the prior owner.
+/// The checkpoint contains committed rows, not historical transaction IDs.
+/// Legacy snapshot readers still supply their committed-ID sets explicitly;
+/// this low-level contract does not establish SQL transaction correctness.
+///
+/// A readable valid prefix with an invalid WAL tail is intentionally
+/// nonwritable and noncheckpointable. Original bytes must be retained for
+/// explicit repair or migration.
 #[derive(Debug)]
 pub struct SimpleFileKvStore {
     pub(super) file_path: PathBuf, // Made pub(super) for access from persistence/recovery
     pub(super) cache: HashMap<Vec<u8>, Vec<VersionedValue<Vec<u8>>>>, // pub(super)
     pub(super) wal_writer: WalWriter, // pub(super)
+    committed: HashSet<u64>,
+    retired_uncommitted: HashSet<u64>,
+    wal_healthy: AtomicBool,
+    next_recovered_lsn: u64,
+    lease: Option<WriterLease>,
+    preserve_on_drop: bool,
 }
 
 impl SimpleFileKvStore {
-    /// Creates a new `SimpleFileKvStore` instance.
-    pub fn new(path: impl AsRef<Path>) -> Result<Self, OxidbError> {
-        // Changed
-        let path_buf = path.as_ref().to_path_buf();
-
-        let mut wal_file_path = path_buf.clone();
-        let original_extension = wal_file_path.extension().map(std::ffi::OsStr::to_os_string);
-        if let Some(ext) = original_extension {
-            let mut new_ext = ext;
-            new_ext.push(".wal");
-            wal_file_path.set_extension(new_ext);
-        } else {
-            wal_file_path.set_extension("wal");
-        }
-
-        // WalWriter::new itself isn't fallible in the original code.
-        // If it needs to create files or directories that can fail, it should return Result.
-        // For now, assuming it works as originally designed.
-        // wal_file_path is derived above and used for recovery and loading.
-        // The SimpleFileKvStore's own WalWriter will also derive an identical path from path_buf.
-        let wal_writer = WalWriter::new(&path_buf); // This WalWriter is from core::storage::engine::wal
-        let mut cache = HashMap::new();
-
-        // load_data_from_disk and replay_wal_into_cache still need the explicitly derived wal_file_path
-        // because they operate before the store's wal_writer might have created its file.
-        persistence::load_data_from_disk(&path_buf, &wal_file_path, &mut cache)?;
-        recovery::replay_wal_into_cache(&mut cache, &wal_file_path)?;
-
-        Ok(Self { file_path: path_buf, cache, wal_writer })
+    /// Borrow visible rows from the existing authority without cloning the
+    /// full store. The caller retains the read guard for this iterator.
+    pub(crate) fn visible_rows<'a>(
+        &'a self,
+        snapshot_id: u64,
+        committed_ids: &'a HashSet<u64>,
+    ) -> impl Iterator<Item = (&'a [u8], &'a [u8])> + Clone + 'a {
+        self.borrow_visible(snapshot_id, committed_ids)
+            .map(|(key, value)| (key.as_slice(), value.as_slice()))
     }
 
+    fn borrow_visible<'a>(
+        &'a self,
+        snapshot_id: u64,
+        committed_ids: &'a HashSet<u64>,
+    ) -> impl Iterator<Item = (&'a Vec<u8>, &'a Vec<u8>)> + Clone + 'a {
+        self.cache.iter().filter_map(move |(key, versions)| {
+            visible_version(versions, snapshot_id, committed_ids).map(|value| (key, value))
+        })
+    }
+    /// Creates a new `SimpleFileKvStore` instance.
+    pub fn new(path: impl AsRef<Path>) -> Result<Self, OxidbError> {
+        Self::new_with_mode(path.as_ref(), false, false)
+    }
+
+    pub(crate) fn open_legacy_sql(path: &Path) -> Result<Self, OxidbError> {
+        Self::new_with_mode(path, false, true)
+    }
+
+    fn new_with_mode(path: &Path, strict: bool, sql_legacy: bool) -> Result<Self, OxidbError> {
+        if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("tmp")) {
+            return Err(OxidbError::Storage("Database aliases checkpoint staging".into()));
+        }
+        // Earlier writers dropped a non-UTF-8 extension. Never silently
+        // switch log identities if the old writer may have left a log.
+        if path.extension().is_some_and(|ext| ext.to_str().is_none())
+            && path.with_extension("wal").try_exists()?
+        {
+            return Err(OxidbError::Storage("Ambiguous historical WAL path".into()));
+        }
+        let path_buf = path.to_owned();
+        let wal_writer = WalWriter::new(path);
+        let wal_file_path = wal_writer.path();
+        let mut cache = HashMap::new();
+        if sql_legacy {
+            persistence::load_sql_data_from_disk(&path_buf, &mut cache)?;
+            match std::fs::symlink_metadata(wal_file_path) {
+                Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {}
+                Ok(_) => {
+                    return Err(OxidbError::Storage(
+                        "Legacy SQL WAL requires a regular file".into(),
+                    ))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        } else {
+            persistence::load_data_from_disk(&path_buf, wal_file_path, &mut cache)?;
+        }
+        let recovered = recovery::replay_wal_into_cache(&mut cache, wal_file_path, strict)?;
+
+        Ok(Self {
+            file_path: path_buf,
+            cache,
+            wal_writer,
+            committed: recovered.committed,
+            retired_uncommitted: recovered.retired_uncommitted,
+            wal_healthy: AtomicBool::new(!recovered.invalid_tail),
+            next_recovered_lsn: recovered.next_lsn,
+            lease: None,
+            preserve_on_drop: false,
+        })
+    }
+
+    /// Read a detached reviewed legacy snapshot without opening a writer.
+    pub(crate) fn read_reviewed_legacy_snapshot(
+        path: &Path,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, OxidbError> {
+        persistence::read_reviewed_snapshot(path)
+    }
+    /// Versioned profile retains the entire physical WAL and holds the writer
+    /// lease for its lifetime. It never opens a legacy checkpoint.
+    pub(crate) fn open_wal_only(path: &Path, lease: WriterLease) -> Result<Self, OxidbError> {
+        if path.exists() || path.with_extension("tmp").exists() {
+            return Err(OxidbError::Storage(
+                "Transactional profile does not admit a legacy checkpoint".into(),
+            ));
+        }
+        let mut store = Self::new_with_mode(path, true, false)?;
+        store.lease = Some(lease);
+        if !store.wal_healthy.load(Ordering::Acquire) {
+            return Err(OxidbError::Storage("Transactional profile requires a healthy WAL".into()));
+        }
+        Ok(store)
+    }
+
+    /// Only the live leased and healthy physical writer may attest a prefix.
+    pub(crate) fn observer_profile_path(&self) -> Result<&Path, OxidbError> {
+        if self.lease.is_none() || !self.wal_healthy.load(Ordering::Acquire) {
+            return Err(OxidbError::Storage(
+                "Snapshot receipt requires a healthy leased writer".into(),
+            ));
+        }
+        self.file_path
+            .parent()
+            .ok_or_else(|| OxidbError::Storage("Missing writer profile path".into()))
+    }
+
+    /// Settle the existing prefix under the writer lease, including a physical
+    /// decision recovered after an earlier uncertain sync. Failure must not
+    /// produce a receipt or permit another physical write on this handle.
+    pub(crate) fn sync_receipt_wal(&self, file: &std::fs::File) -> Result<(), OxidbError> {
+        self.observer_profile_path()?;
+        if let Err(error) = file.sync_all() {
+            self.wal_healthy.store(false, Ordering::Release);
+            return Err(error.into());
+        }
+        Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fail_next_wal_sync_for_test(&self) {
+        self.wal_writer.fail_next_sync_for_test();
+    }
+
+    pub(crate) fn verify_observed_wal(
+        &self,
+        observed: &recovery::ObservedWal,
+    ) -> Result<(), OxidbError> {
+        self.observer_profile_path()?;
+        if observed.next_lsn() != self.next_recovered_lsn
+            || observed.committed() != &self.committed
+            || observed.visible_rows().count() != self.visible_rows(0, &self.committed).count()
+            || !observed.visible_rows().all(|(key, value)| {
+                self.cache
+                    .get(key)
+                    .and_then(|versions| visible_version(versions, 0, &self.committed))
+                    .is_some_and(|actual| actual.as_slice() == value)
+            })
+        {
+            return Err(OxidbError::Storage(
+                "Captured WAL differs from acknowledged writer state".into(),
+            ));
+        }
+        Ok(())
+    }
+
+    pub(crate) const fn recovered_lsn(&self) -> u64 {
+        self.next_recovered_lsn
+    }
     #[must_use]
     pub fn file_path(&self) -> &Path {
         &self.file_path
@@ -59,13 +204,104 @@ impl SimpleFileKvStore {
     /// Persists the current state of the cache to disk.
     /// This is equivalent to the old `save_to_disk` method.
     pub fn persist(&self) -> Result<(), OxidbError> {
-        // Changed
-        persistence::save_data_to_disk(&self.file_path, &self.cache)
+        self.save_checkpoint(false)
+    }
+
+    fn save_checkpoint(&self, restart_log: bool) -> Result<(), OxidbError> {
+        if !self.wal_healthy.load(Ordering::Acquire) {
+            return Err(OxidbError::Storage(
+                "WAL is unhealthy; checkpointing requires successful recovery or repair".into(),
+            ));
+        }
+        let committed = |id| id == 0 || self.committed.contains(&id);
+        if self.cache.values().flatten().any(|version| {
+            !committed(version.created_tx_id)
+                || version.expired_tx_id.is_some_and(|id| !committed(id))
+        }) {
+            return Err(OxidbError::Transaction(
+                "Cannot checkpoint while physical transaction decisions are pending".into(),
+            ));
+        }
+        if self.lease.is_some() {
+            return Ok(());
+        }
+        let result = persistence::save_data_to_disk(
+            &self.file_path,
+            &self.cache,
+            &self.committed,
+            restart_log,
+        );
+        if result.is_err() {
+            self.wal_healthy.store(false, Ordering::Release);
+        }
+        result
+    }
+
+    fn append_wal(
+        &mut self,
+        entry: &crate::core::storage::engine::wal::WalEntry,
+    ) -> Result<(), OxidbError> {
+        if !self.wal_healthy.load(Ordering::Acquire) {
+            return Err(OxidbError::Storage(
+                "WAL is unhealthy; writes require successful recovery or repair".into(),
+            ));
+        }
+        use crate::core::storage::engine::wal::WalEntry;
+        let transaction_id = match entry {
+            WalEntry::Put { transaction_id, .. }
+            | WalEntry::Delete { transaction_id, .. }
+            | WalEntry::TransactionCommit { transaction_id, .. }
+            | WalEntry::TransactionRollback { transaction_id, .. } => *transaction_id,
+        };
+        if transaction_id != 0
+            && (self.committed.contains(&transaction_id)
+                || self.retired_uncommitted.contains(&transaction_id))
+        {
+            return Err(OxidbError::Transaction(
+                "Physical transaction ID has already been retired".into(),
+            ));
+        }
+        let lsn = match entry {
+            WalEntry::Put { lsn, .. }
+            | WalEntry::Delete { lsn, .. }
+            | WalEntry::TransactionCommit { lsn, .. }
+            | WalEntry::TransactionRollback { lsn, .. } => *lsn,
+        };
+        if self.lease.is_some()
+            && (transaction_id == 0
+                || lsn < self.next_recovered_lsn
+                || lsn == u64::MAX
+                || (lsn == u64::MAX - 1
+                    && matches!(entry, WalEntry::Put { .. } | WalEntry::Delete { .. })))
+        {
+            return Err(OxidbError::Transaction(
+                "Invalid physical authority LSN or transaction ID".into(),
+            ));
+        }
+        if let Err(error) = self.wal_writer.log_entry(entry) {
+            // A failed write or sync may already have changed the bytes on disk.
+            // Retain the WAL rather than overwrite that uncertain recovery state.
+            self.wal_healthy.store(false, Ordering::Release);
+            return Err(error);
+        }
+        if self.lease.is_some() {
+            self.next_recovered_lsn = lsn + 1;
+        }
+        Ok(())
     }
 
     #[cfg(test)]
     pub(crate) fn get_cache_for_test(&self) -> &HashMap<Vec<u8>, Vec<VersionedValue<Vec<u8>>>> {
         &self.cache
+    }
+
+    #[cfg(test)]
+    pub(crate) fn replace_cache_entry_for_test(
+        &mut self,
+        key: Vec<u8>,
+        versions: Vec<VersionedValue<Vec<u8>>>,
+    ) -> Option<Vec<VersionedValue<Vec<u8>>>> {
+        self.cache.insert(key, versions)
     }
 
     #[cfg(test)]
@@ -85,33 +321,13 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
         transaction: &Transaction,
         lsn: Lsn, // Added lsn parameter
     ) -> Result<(), OxidbError> {
-        eprintln!(
-            "[SimpleFileKvStore::put] Method entered for key: {:?}",
-            String::from_utf8_lossy(&key)
-        ); // ADDED THIS LINE
-        if key == b"tx_delete_rollback_key".as_slice()
-            || key == b"idx_del_key_tx_rollback".as_slice()
-        {
-            println!(
-                "[store.put] Called for key: {:?}, value_bytes_len: {}, tx_id: {}",
-                String::from_utf8_lossy(&key),
-                value.len(),
-                transaction.id.0
-            );
-            println!(
-                "[store.put] Cache BEFORE for key {:?}: {:?}",
-                String::from_utf8_lossy(&key),
-                self.cache.get(&key)
-            );
-        }
-
         let wal_entry = crate::core::storage::engine::wal::WalEntry::Put {
             lsn,
             transaction_id: transaction.id.0, // Ensure .0 is used for u64 WalEntry field
             key: key.clone(),
             value: value.clone(),
         };
-        self.wal_writer.log_entry(&wal_entry)?; // Reverted to log_entry
+        self.append_wal(&wal_entry)?; // Reverted to log_entry
 
         let versions = self.cache.entry(key.clone()).or_default(); // ensure key is cloned for cache entry
                                                                    // Correctly iterate and update existing versions if necessary, then add new one.
@@ -140,15 +356,6 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
         // Removed the TransactionCommit logging for auto-commit from here.
         // That should be handled by QueryExecutor/TransactionManager.
 
-        if key == b"tx_delete_rollback_key".as_slice()
-            || key == b"idx_del_key_tx_rollback".as_slice()
-        {
-            println!(
-                "[store.put] Cache AFTER for key {:?}: {:?}",
-                String::from_utf8_lossy(&key),
-                self.cache.get(&key)
-            );
-        }
         Ok(())
     }
 
@@ -158,94 +365,19 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
         snapshot_id: u64,
         committed_ids: &HashSet<u64>,
     ) -> Result<Option<Vec<u8>>, OxidbError> {
-        eprintln!(
-            "[SFKvStore::get] Attempting to get key: '{}', snapshot_id: {}",
-            String::from_utf8_lossy(key),
-            snapshot_id
-        );
+        Ok(self.borrowed_visible_value(key, snapshot_id, committed_ids)?.cloned())
+    }
 
-        if snapshot_id == 0 {
-            // Non-transactional read (snapshot_id 0): Read latest committed and not expired by a committed transaction.
-            if let Some(versions) = self.cache.get(key) {
-                eprintln!(
-                    "[SFKvStore::get] Key: '{}', snapshot_id: 0. Cache versions: {:?}",
-                    String::from_utf8_lossy(key),
-                    versions
-                );
-                for version in versions.iter().rev() {
-                    // Check if creator is committed (or primordial tx 0)
-                    let creator_is_committed = committed_ids.contains(&version.created_tx_id)
-                        || version.created_tx_id == 0;
-
-                    if creator_is_committed {
-                        if let Some(expired_tx_id_val) = version.expired_tx_id {
-                            // If expired, the expirer must NOT be committed for this version to be visible
-                            let expirer_is_committed = committed_ids.contains(&expired_tx_id_val)
-                                || expired_tx_id_val == 0;
-                            if !expirer_is_committed {
-                                eprintln!("[SFKvStore::get] Key: '{}', snapshot_id: 0. Chosen version (creator committed, expirer not committed): {{ value_len: {}, created_tx: {}, expired_tx: {:?} }}", String::from_utf8_lossy(key), version.value.len(), version.created_tx_id, version.expired_tx_id);
-                                return Ok(Some(version.value.clone()));
-                            }
-                        } else {
-                            // Not expired, and creator is committed
-                            eprintln!("[SFKvStore::get] Key: '{}', snapshot_id: 0. Chosen version (creator committed, not expired): {{ value_len: {}, created_tx: {}, expired_tx: None }}", String::from_utf8_lossy(key), version.value.len(), version.created_tx_id);
-                            return Ok(Some(version.value.clone()));
-                        }
-                    }
-                }
-                eprintln!("[SFKvStore::get] Key: '{}', snapshot_id: 0. No committed and visible version found in cache.", String::from_utf8_lossy(key));
-                Ok(None::<Vec<u8>>)
-            } else {
-                eprintln!(
-                    "[SFKvStore::get] Key: '{}', snapshot_id: 0. Key not found in cache.",
-                    String::from_utf8_lossy(key)
-                );
-                Ok(None::<Vec<u8>>)
-            }
-        } else {
-            // Transactional read (snapshot_id != 0)
-            if let Some(versions) = self.cache.get(key) {
-                eprintln!(
-                    "[SFKvStore::get] Key: '{}', snapshot_id: {}. Cache versions: {:?}",
-                    String::from_utf8_lossy(key),
-                    snapshot_id,
-                    versions
-                );
-                for version in versions.iter().rev() {
-                    let creator_is_visible = (version.created_tx_id == snapshot_id) || // Own transaction's write
-                        committed_ids.contains(&version.created_tx_id) || // Other committed transaction
-                        (version.created_tx_id == 0); // Primordial data
-
-                    if creator_is_visible {
-                        if let Some(expired_tx_id_val) = version.expired_tx_id {
-                            let expirer_is_visible = (expired_tx_id_val == snapshot_id) || // Expired by own transaction
-                                committed_ids.contains(&expired_tx_id_val) || // Expired by other committed transaction
-                                (expired_tx_id_val == 0); // Expired by primordial (unlikely for user data)
-
-                            if !expirer_is_visible {
-                                eprintln!("[SFKvStore::get] Key: '{}', snapshot_id: {}. Chosen version (transactional): {{ value_len: {}, created_tx: {}, expired_tx: {:?} }}", String::from_utf8_lossy(key), snapshot_id, version.value.len(), version.created_tx_id, version.expired_tx_id);
-                                return Ok(Some(version.value.clone()));
-                            }
-                        } else {
-                            // Not expired, and creator is visible
-                            eprintln!("[SFKvStore::get] Key: '{}', snapshot_id: {}. Chosen version (transactional, not expired): {{ value_len: {}, created_tx: {}, expired_tx: None }}", String::from_utf8_lossy(key), snapshot_id, version.value.len(), version.created_tx_id);
-                            return Ok(Some(version.value.clone()));
-                        }
-                    }
-                }
-                eprintln!("[SFKvStore::get] Key: '{}', snapshot_id: {}. No visible version found for this transaction.", String::from_utf8_lossy(key), snapshot_id);
-                Ok(None::<Vec<u8>>)
-            } else {
-                eprintln!(
-                    "[SFKvStore::get] Key: '{}', snapshot_id: {}. Key not found in cache.",
-                    String::from_utf8_lossy(key),
-                    snapshot_id
-                );
-                Ok(None::<Vec<u8>>)
-            }
-        }
-        // Note: The final eprintln! that was here is removed as each branch now returns directly.
-        // If it was intended to log every exit path, it would need to be part of each return Ok(...).
+    fn borrowed_visible_value(
+        &self,
+        key: &Vec<u8>,
+        snapshot_id: u64,
+        committed_ids: &HashSet<u64>,
+    ) -> Result<Option<&Vec<u8>>, OxidbError> {
+        Ok(self
+            .cache
+            .get(key)
+            .and_then(|versions| visible_version(versions, snapshot_id, committed_ids)))
     }
 
     fn delete(
@@ -255,55 +387,19 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
         lsn: Lsn,
         committed_ids: &HashSet<u64>, // Added committed_ids
     ) -> Result<bool, OxidbError> {
-        eprintln!("[SFKvStore::delete] Attempting to delete key: '{}', by transaction_id: {}, with committed_ids: {:?}", String::from_utf8_lossy(key), transaction.id.0, committed_ids);
-
+        if let Some(versions) = self.cache.get(key) {
+            check_delete_conflicts(versions, transaction.id.0, committed_ids)?;
+        }
         let wal_entry = crate::core::storage::engine::wal::WalEntry::Delete {
             lsn,
             transaction_id: transaction.id.0,
             key: key.clone(),
         };
-        self.wal_writer.log_entry(&wal_entry)?;
+        self.append_wal(&wal_entry)?;
 
-        let mut deleted_a_version = false;
-        if let Some(versions) = self.cache.get_mut(key) {
-            eprintln!(
-                "[SFKvStore::delete] Key: '{}', tx_id: {}. Cache versions BEFORE delete op: {:?}",
-                String::from_utf8_lossy(key),
-                transaction.id.0,
-                versions
-            );
-            for version in versions.iter_mut().rev() {
-                let creator_is_committed_or_own_tx = (version.created_tx_id == transaction.id.0)
-                    || committed_ids.contains(&version.created_tx_id)
-                    || version.created_tx_id == 0;
-
-                if creator_is_committed_or_own_tx && version.expired_tx_id.is_none() {
-                    // This version is visible to the current transaction and not yet expired.
-                    // Or it's an uncommitted write by the current transaction.
-                    eprintln!("[SFKvStore::delete] Key: '{}', tx_id: {}. Found version to mark expired: {{ value_len: {}, created_tx: {}, current_expired_tx: None }}. Marking expired with tx_id: {}",
-                        String::from_utf8_lossy(key), transaction.id.0, version.value.len(), version.created_tx_id, transaction.id.0);
-                    version.expired_tx_id = Some(transaction.id.0);
-                    deleted_a_version = true;
-                    break;
-                }
-            }
-            if deleted_a_version {
-                eprintln!("[SFKvStore::delete] Key: '{}', tx_id: {}. Cache versions AFTER delete op: {:?}", String::from_utf8_lossy(key), transaction.id.0, versions);
-            } else {
-                eprintln!("[SFKvStore::delete] Key: '{}', tx_id: {}. No effectively live version found to mark expired by this transaction.", String::from_utf8_lossy(key), transaction.id.0);
-            }
-        } else {
-            eprintln!(
-                "[SFKvStore::delete] Key: '{}', tx_id: {}. Key not found in cache.",
-                String::from_utf8_lossy(key),
-                transaction.id.0
-            );
-        }
-
-        // Removed the TransactionCommit logging for auto-commit from here.
-
-        eprintln!("[SFKvStore::delete] Key: '{}', tx_id: {}. Delete operation outcome (deleted_a_version): {}", String::from_utf8_lossy(key), transaction.id.0, deleted_a_version);
-        Ok(deleted_a_version)
+        Ok(self.cache.get_mut(key).is_some_and(|versions| {
+            expire_visible_versions(versions, transaction.id.0, committed_ids)
+        }))
     }
 
     fn contains_key(
@@ -316,16 +412,55 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
         self.get(key, snapshot_id, committed_ids).map(|opt| opt.is_some())
     }
 
+    fn checkpoint(&self) -> Result<(), OxidbError> {
+        self.save_checkpoint(true)
+    }
+
+    fn recovered_transactions(&self) -> (Vec<u64>, u64) {
+        let high =
+            self.committed.iter().chain(&self.retired_uncommitted).copied().max().unwrap_or(0);
+        (self.committed.iter().copied().collect(), high.saturating_add(1))
+    }
+    fn preserve_original_on_failed_open(&mut self) {
+        self.preserve_on_drop = true;
+    }
+    fn supports_physical_decisions(&self) -> bool {
+        true
+    }
+
     fn log_wal_entry(
         &mut self,
         entry: &super::super::super::wal::WalEntry,
     ) -> Result<(), OxidbError> {
-        // Changed
-        // Adjusted path
-        self.wal_writer.log_entry(entry) // Reverted to log_entry, no separate flush needed as log_entry syncs
+        use crate::core::storage::engine::wal::WalEntry;
+        if matches!(
+            entry,
+            WalEntry::TransactionCommit { transaction_id: 0, .. }
+                | WalEntry::TransactionRollback { transaction_id: 0, .. }
+        ) {
+            return Err(OxidbError::Transaction(
+                "Transaction zero does not admit explicit decision markers".into(),
+            ));
+        }
+        if matches!(entry, WalEntry::Put { .. } | WalEntry::Delete { .. }) {
+            return Err(OxidbError::Transaction("Use store put/delete for data records".into()));
+        }
+        // A physical decision takes effect only after its marker has synced.
+        self.append_wal(entry)?;
+        match entry {
+            WalEntry::TransactionCommit { transaction_id, .. } if *transaction_id != 0 => {
+                self.committed.insert(*transaction_id);
+            }
+            WalEntry::TransactionRollback { transaction_id, .. } if *transaction_id != 0 => {
+                self.retired_uncommitted.insert(*transaction_id);
+                discard_aborted_versions(&mut self.cache, *transaction_id);
+            }
+            _ => {}
+        }
+        Ok(())
     }
 
-    fn gc(&mut self, low_water_mark: u64, committed_ids: &HashSet<u64>) -> Result<(), OxidbError> {
+    fn gc(&mut self, low_water_mark: u64, _committed_ids: &HashSet<u64>) -> Result<(), OxidbError> {
         // Remove versions that are fully obsolete: both the creator and expirer are committed
         // and the expiring transaction is at or below the low_water_mark.
         let mut keys_to_remove: Vec<Vec<u8>> = Vec::new();
@@ -334,9 +469,9 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
                 match v.expired_tx_id {
                     Some(expirer_tx) => {
                         let creator_committed =
-                            committed_ids.contains(&v.created_tx_id) || v.created_tx_id == 0;
+                            self.committed.contains(&v.created_tx_id) || v.created_tx_id == 0;
                         let expirer_committed =
-                            committed_ids.contains(&expirer_tx) || expirer_tx == 0;
+                            self.committed.contains(&expirer_tx) || expirer_tx == 0;
                         // Safe to drop if fully committed and expirer is not newer than the lowest active transaction
                         !(creator_committed && expirer_committed && expirer_tx <= low_water_mark)
                     }
@@ -373,6 +508,29 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
         Ok(results)
     }
 
+    fn borrowed_visible_rows<'a>(
+        &'a self,
+        snapshot_id: u64,
+        committed_ids: &'a HashSet<u64>,
+    ) -> Result<impl Iterator<Item = (&'a Vec<u8>, &'a Vec<u8>)> + Clone + 'a, OxidbError>
+    where
+        Self: Sized,
+        Vec<u8>: 'a,
+    {
+        Ok(self.borrow_visible(snapshot_id, committed_ids))
+    }
+
+    fn scan_visible(
+        &self,
+        snapshot_id: u64,
+        committed_ids: &HashSet<u64>,
+    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, OxidbError> {
+        Ok(self
+            .visible_rows(snapshot_id, committed_ids)
+            .map(|(key, value)| (key.to_vec(), value.to_vec()))
+            .collect())
+    }
+
     fn get_schema(
         &self,
         schema_key: &Vec<u8>,
@@ -399,8 +557,12 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
 
 impl Drop for SimpleFileKvStore {
     fn drop(&mut self) {
+        // The leased profile recovers solely from its retained WAL.
+        if self.lease.is_some() || self.preserve_on_drop {
+            return;
+        }
         // The save_data_to_disk function (now in persistence module) should handle WAL clearing.
-        if let Err(e) = persistence::save_data_to_disk(&self.file_path, &self.cache) {
+        if let Err(e) = self.persist() {
             eprintln!("Error saving data to disk during drop: {e}");
         }
     }

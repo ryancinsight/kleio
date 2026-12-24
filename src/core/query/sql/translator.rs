@@ -1,19 +1,140 @@
 use super::ast;
-use crate::core::common::types::ColumnType;
+use crate::core::common::types::{ColumnType, Value};
 use crate::core::common::OxidbError; // Changed
 use crate::core::query::commands::{self, Command};
+use crate::core::query::executor::ValueConverter;
 use crate::core::types::{DataType, VectorData}; // Added VectorData
 
 pub fn translate_ast_to_command(ast_statement: ast::Statement) -> Result<Command, OxidbError> {
-    // Changed
+    validate_select_shape(&ast_statement, false)?;
+    translate_statement(
+        ast_statement,
+        &mut Binder { params: None::<&[Value]>, bound: 0, allow_decimal_predicate: false },
+    )
+}
+
+pub(crate) fn translate_bound_ast<T: BindValue>(
+    ast_statement: ast::Statement,
+    params: &[T],
+) -> Result<Command, OxidbError> {
+    translate_bound_ast_mode(ast_statement, params, false)
+}
+
+pub(crate) fn translate_bound_ast_mode<T: BindValue>(
+    ast_statement: ast::Statement,
+    params: &[T],
+    allow_decimal_predicate: bool,
+) -> Result<Command, OxidbError> {
+    validate_select_shape_mode(&ast_statement, allow_decimal_predicate, allow_decimal_predicate)?;
+    let mut binder = Binder { params: Some(params), bound: 0, allow_decimal_predicate };
+    let command = translate_statement(ast_statement, &mut binder)?;
+    if binder.bound != params.len() {
+        return Err(OxidbError::InvalidInput {
+            message: format!(
+                "Statement bound {} parameters but received {}",
+                binder.bound,
+                params.len()
+            ),
+        });
+    }
+    Ok(command)
+}
+
+/// Validate before translation discards syntax not represented by Command.
+/// Both bound and unbound SQL reject shapes not executed end to end.
+/// The parser AST still represents these forms for future implementation.
+pub(crate) fn validate_select_shape(
+    statement: &ast::Statement,
+    strict_profile: bool,
+) -> Result<(), OxidbError> {
+    validate_select_shape_mode(statement, strict_profile, false)
+}
+
+pub(crate) fn validate_select_shape_mode(
+    statement: &ast::Statement,
+    strict_profile: bool,
+    allow_decimal_order: bool,
+) -> Result<(), OxidbError> {
+    if matches!(statement, ast::Statement::Select(select) if
+        select.columns.is_empty()
+        || !select.joins.is_empty()
+        || select.group_by.is_some()
+        || select.having.is_some()
+        || (!allow_decimal_order && select.order_by.is_some())
+        || select.limit.is_some()
+        || (strict_profile && select.from_clause.alias.is_some())
+        || (select.columns.len() > 1
+            && select.columns.iter().any(|col| matches!(col, ast::SelectColumn::Asterisk)))
+        || select.columns.iter().any(|col| matches!(col,
+            ast::SelectColumn::AggregateFunction { .. } | ast::SelectColumn::QualifiedAsterisk(_))))
+    {
+        return Err(OxidbError::NotImplemented {
+            feature: if strict_profile {
+                "transactional profile SELECT clause"
+            } else {
+                "SELECT clause is not implemented end to end"
+            }
+            .into(),
+        });
+    }
+    Ok(())
+}
+pub(crate) trait BindValue {
+    fn to_bound_value(&self) -> DataType;
+}
+
+impl BindValue for Value {
+    fn to_bound_value(&self) -> DataType {
+        ValueConverter::convert_value_to_datatype(self)
+    }
+}
+
+impl BindValue for DataType {
+    fn to_bound_value(&self) -> DataType {
+        self.clone()
+    }
+}
+
+struct Binder<'a, T> {
+    params: Option<&'a [T]>,
+    bound: usize,
+    allow_decimal_predicate: bool,
+}
+
+impl<T: BindValue> Binder<'_, T> {
+    fn bind(&mut self, index: u32) -> Result<DataType, OxidbError> {
+        let Some(params) = &self.params else {
+            return Err(OxidbError::InvalidInput {
+                message: "Parameter placeholders require parameterized execution".to_string(),
+            });
+        };
+        // The parser numbers placeholders in source order. Reject skipped clauses.
+        if index as usize != self.bound {
+            return Err(OxidbError::InvalidInput {
+                message: "Parameter placeholder in an unsupported SQL clause".to_string(),
+            });
+        }
+        let value = params.get(self.bound).ok_or(OxidbError::ParameterIndexOutOfBounds {
+            index: self.bound,
+            max: params.len(),
+        })?;
+        self.bound += 1;
+        Ok(value.to_bound_value())
+    }
+}
+
+fn translate_statement(
+    ast_statement: ast::Statement,
+    binder: &mut Binder<'_, impl BindValue>,
+) -> Result<Command, OxidbError> {
     match ast_statement {
         ast::Statement::Select(select_ast) => {
             // Extract columns
-            let columns = select_ast.columns.clone();
+            let columns = select_ast.columns;
             let columns_spec = translate_select_columns(columns);
             let condition_cmd = match select_ast.condition {
                 Some(cond_tree_ast) => {
-                    Some(translate_condition_tree_to_sql_condition_tree(&cond_tree_ast)?)
+                    Some(translate_condition_tree_to_sql_condition_tree(&cond_tree_ast, binder)?)
                 }
                 None => None,
             };
@@ -55,11 +176,11 @@ pub fn translate_ast_to_command(ast_statement: ast::Statement) -> Result<Command
             let assignments_cmd = update_ast
                 .assignments
                 .iter()
-                .map(translate_assignment_to_sql_assignment)
+                .map(|assignment| translate_assignment_to_sql_assignment(assignment, binder))
                 .collect::<Result<Vec<_>, _>>()?;
             let condition_cmd = match update_ast.condition {
                 Some(cond_tree_ast) => {
-                    Some(translate_condition_tree_to_sql_condition_tree(&cond_tree_ast)?)
+                    Some(translate_condition_tree_to_sql_condition_tree(&cond_tree_ast, binder)?)
                 }
                 None => None,
             };
@@ -74,6 +195,7 @@ pub fn translate_ast_to_command(ast_statement: ast::Statement) -> Result<Command
             for ast_col_def in create_ast.columns {
                 let data_type = match ast_col_def.data_type {
                     ast::AstDataType::Integer => ColumnType::Integer,
+                    ast::AstDataType::Decimal(spec) => ColumnType::Decimal(spec),
                     ast::AstDataType::Text => ColumnType::Text,
                     ast::AstDataType::Boolean => ColumnType::Boolean,
                     ast::AstDataType::Float => ColumnType::Float,
@@ -126,11 +248,11 @@ pub fn translate_ast_to_command(ast_statement: ast::Statement) -> Result<Command
             Ok(Command::CreateTable { table_name: create_ast.table_name, columns: command_columns })
         }
         ast::Statement::Insert(insert_ast) => {
-            let mut translated_values_list = Vec::new();
+            let mut translated_values_list = Vec::with_capacity(insert_ast.values.len());
             for row_values_ast in insert_ast.values {
-                let mut translated_row = Vec::new();
+                let mut translated_row = Vec::with_capacity(row_values_ast.len());
                 for val_ast in row_values_ast {
-                    translated_row.push(translate_expression_value(&val_ast)?);
+                    translated_row.push(translate_expression_value(&val_ast, binder)?);
                 }
                 translated_values_list.push(translated_row);
             }
@@ -143,12 +265,16 @@ pub fn translate_ast_to_command(ast_statement: ast::Statement) -> Result<Command
         ast::Statement::Delete(delete_stmt) => {
             let condition_cmd = match delete_stmt.condition {
                 Some(cond_tree_ast) => {
-                    Some(translate_condition_tree_to_sql_condition_tree(&cond_tree_ast)?)
+                    Some(translate_condition_tree_to_sql_condition_tree(&cond_tree_ast, binder)?)
                 }
                 None => None,
             };
             Ok(Command::SqlDelete { table_name: delete_stmt.table_name, condition: condition_cmd })
         }
+        ast::Statement::CreateIndex { name, table, column, unique } => {
+            Ok(Command::CreateIndex { name, table, column, unique })
+        }
+        ast::Statement::DropIndex { name } => Ok(Command::DropIndex { name }),
         ast::Statement::DropTable(drop_stmt) => Ok(Command::DropTable {
             table_name: drop_stmt.table_name,
             if_exists: drop_stmt.if_exists,
@@ -181,6 +307,7 @@ pub fn translate_datatype_to_ast_literal(
     match data_type {
         DataType::String(s) => Ok(ast::AstLiteralValue::String(s.clone())),
         DataType::Integer(i) => Ok(ast::AstLiteralValue::Number(i.to_string())),
+        DataType::Decimal(value)=>Ok(ast::AstLiteralValue::Decimal(*value)),
         DataType::Float(f) => Ok(ast::AstLiteralValue::Number(f.0.to_string())),
         DataType::Boolean(b) => Ok(ast::AstLiteralValue::Boolean(*b)),
         DataType::Null => Ok(ast::AstLiteralValue::Null),
@@ -197,16 +324,13 @@ pub fn translate_datatype_to_ast_literal(
 }
 
 // Translate an expression value (literal, parameter, or column reference)
-// For parameterized queries, parameters should be resolved at execution time
-fn translate_expression_value(expr: &ast::AstExpressionValue) -> Result<DataType, OxidbError> {
+fn translate_expression_value(
+    expr: &ast::AstExpressionValue,
+    binder: &mut Binder<'_, impl BindValue>,
+) -> Result<DataType, OxidbError> {
     match expr {
         ast::AstExpressionValue::Literal(literal) => translate_literal(literal),
-        ast::AstExpressionValue::Parameter(_) => {
-            // Parameters should be resolved at execution time, not translation time
-            Err(OxidbError::InvalidInput {
-                message: "Parameter placeholders cannot be resolved at translation time. Use parameterized execution instead.".to_string()
-            })
-        }
+        ast::AstExpressionValue::Parameter(index) => binder.bind(*index),
         ast::AstExpressionValue::ColumnIdentifier(col_name) => {
             // Column references in VALUES clauses are not typically supported
             Err(OxidbError::InvalidInput {
@@ -231,6 +355,7 @@ fn translate_literal(literal: &ast::AstLiteralValue) -> Result<DataType, OxidbEr
             }
         }
         ast::AstLiteralValue::Boolean(b) => Ok(DataType::Boolean(*b)),
+        ast::AstLiteralValue::Decimal(value) => Ok(DataType::Decimal(*value)),
         ast::AstLiteralValue::Null => Ok(DataType::Null),
         ast::AstLiteralValue::Vector(elements_ast) => {
             let mut float_elements = Vec::with_capacity(elements_ast.len());
@@ -269,6 +394,7 @@ fn translate_literal(literal: &ast::AstLiteralValue) -> Result<DataType, OxidbEr
 // Renamed and updated to translate ConditionTree
 fn translate_condition_tree_to_sql_condition_tree(
     ast_tree: &ast::ConditionTree,
+    binder: &mut Binder<'_, impl BindValue>,
 ) -> Result<commands::SqlConditionTree, OxidbError> {
     match ast_tree {
         ast::ConditionTree::Comparison(ast_cond) => {
@@ -276,11 +402,30 @@ fn translate_condition_tree_to_sql_condition_tree(
                 ast::AstExpressionValue::Literal(literal_val) => {
                     commands::ConditionValue::Literal(translate_literal(literal_val)?)
                 }
-                ast::AstExpressionValue::Parameter(_) => {
-                    // Parameters should be resolved at execution time, not translation time
-                    return Err(OxidbError::InvalidInput {
-                        message: "Parameter placeholders in WHERE clauses cannot be resolved at translation time. Use parameterized execution instead.".to_string()
-                    });
+                ast::AstExpressionValue::Parameter(index) => {
+                    let value = binder.bind(*index)?;
+                    let exact_predicate = binder.allow_decimal_predicate
+                        && matches!(value, DataType::Decimal(_) | DataType::Null);
+                    if ast_cond.operator != "=" && !exact_predicate {
+                        return Err(OxidbError::NotImplemented {
+                            feature: "bound non-equality predicate".to_string(),
+                        });
+                    }
+                    // The SELECT optimizer re-literalizes predicates; guard types it may reinterpret.
+                    if !exact_predicate
+                        && !matches!(
+                            value,
+                            DataType::Integer(_)
+                                | DataType::String(_)
+                                | DataType::Boolean(_)
+                                | DataType::Null
+                        )
+                    {
+                        return Err(OxidbError::NotImplemented {
+                            feature: format!("bound {} predicate", value.type_name()),
+                        });
+                    }
+                    commands::ConditionValue::Literal(value)
                 }
                 ast::AstExpressionValue::ColumnIdentifier(col_name) => {
                     commands::ConditionValue::Column(col_name.clone())
@@ -293,17 +438,17 @@ fn translate_condition_tree_to_sql_condition_tree(
             }))
         }
         ast::ConditionTree::And(left_ast, right_ast) => {
-            let left_sql = translate_condition_tree_to_sql_condition_tree(left_ast)?;
-            let right_sql = translate_condition_tree_to_sql_condition_tree(right_ast)?;
+            let left_sql = translate_condition_tree_to_sql_condition_tree(left_ast, binder)?;
+            let right_sql = translate_condition_tree_to_sql_condition_tree(right_ast, binder)?;
             Ok(commands::SqlConditionTree::And(Box::new(left_sql), Box::new(right_sql)))
         }
         ast::ConditionTree::Or(left_ast, right_ast) => {
-            let left_sql = translate_condition_tree_to_sql_condition_tree(left_ast)?;
-            let right_sql = translate_condition_tree_to_sql_condition_tree(right_ast)?;
+            let left_sql = translate_condition_tree_to_sql_condition_tree(left_ast, binder)?;
+            let right_sql = translate_condition_tree_to_sql_condition_tree(right_ast, binder)?;
             Ok(commands::SqlConditionTree::Or(Box::new(left_sql), Box::new(right_sql)))
         }
         ast::ConditionTree::Not(ast_cond) => {
-            let sql_cond = translate_condition_tree_to_sql_condition_tree(ast_cond)?;
+            let sql_cond = translate_condition_tree_to_sql_condition_tree(ast_cond, binder)?;
             Ok(commands::SqlConditionTree::Not(Box::new(sql_cond)))
         }
     }
@@ -311,9 +456,10 @@ fn translate_condition_tree_to_sql_condition_tree(
 
 fn translate_assignment_to_sql_assignment(
     ast_assignment: &ast::Assignment,
+    binder: &mut Binder<'_, impl BindValue>,
 ) -> Result<commands::SqlAssignment, OxidbError> {
     // Changed
-    let value = translate_expression_value(&ast_assignment.value)?;
+    let value = translate_expression_value(&ast_assignment.value, binder)?;
     Ok(commands::SqlAssignment { column: ast_assignment.column.clone(), value })
 }
 
@@ -451,7 +597,10 @@ mod tests {
                 operator: "=".to_string(),
                 value: commands::ConditionValue::Literal(DataType::String("test_user".to_string())),
             });
-        match translate_condition_tree_to_sql_condition_tree(&ast_cond_tree) {
+        match translate_condition_tree_to_sql_condition_tree(
+            &ast_cond_tree,
+            &mut Binder { params: None::<&[Value]>, bound: 0, allow_decimal_predicate: false },
+        ) {
             Ok(res_cond_tree) => assert_eq!(res_cond_tree, expected_sql_cond_tree),
             Err(e) => assert!(false, "Translation failed: {:?}", e),
         }
@@ -470,7 +619,10 @@ mod tests {
                 operator: ">".to_string(),
                 value: commands::ConditionValue::Literal(DataType::Integer(30)),
             });
-        match translate_condition_tree_to_sql_condition_tree(&ast_cond_tree) {
+        match translate_condition_tree_to_sql_condition_tree(
+            &ast_cond_tree,
+            &mut Binder { params: None::<&[Value]>, bound: 0, allow_decimal_predicate: false },
+        ) {
             Ok(res_cond_tree) => assert_eq!(res_cond_tree, expected_sql_cond_tree),
             Err(e) => assert!(false, "Translation failed: {:?}", e),
         }
@@ -489,7 +641,10 @@ mod tests {
                 operator: ">".to_string(),
                 value: commands::ConditionValue::Column("avg_salary".to_string()),
             });
-        match translate_condition_tree_to_sql_condition_tree(&ast_cond_tree) {
+        match translate_condition_tree_to_sql_condition_tree(
+            &ast_cond_tree,
+            &mut Binder { params: None::<&[Value]>, bound: 0, allow_decimal_predicate: false },
+        ) {
             Ok(res_cond_tree) => assert_eq!(res_cond_tree, expected_sql_cond_tree),
             Err(e) => assert!(false, "Translation failed: {:?}", e),
         }
@@ -508,7 +663,7 @@ mod tests {
             value: DataType::String("new@example.com".to_string()),
         };
         assert!(
-            matches!(translate_assignment_to_sql_assignment(&ast_assign), Ok(ref res_assign) if *res_assign == expected_sql_assign)
+            matches!(translate_assignment_to_sql_assignment(&ast_assign, &mut Binder { params: None::<&[Value]>, bound: 0, allow_decimal_predicate: false }), Ok(ref res_assign) if *res_assign == expected_sql_assign)
         );
     }
 
@@ -523,7 +678,7 @@ mod tests {
             value: DataType::Boolean(true),
         };
         assert!(
-            matches!(translate_assignment_to_sql_assignment(&ast_assign), Ok(ref res_assign) if *res_assign == expected_sql_assign)
+            matches!(translate_assignment_to_sql_assignment(&ast_assign, &mut Binder { params: None::<&[Value]>, bound: 0, allow_decimal_predicate: false }), Ok(ref res_assign) if *res_assign == expected_sql_assign)
         );
     }
 
@@ -624,7 +779,10 @@ mod tests {
                 if let Some(commands::SqlConditionTree::Comparison(simple_cond)) = condition {
                     assert_eq!(simple_cond.column, "id");
                     assert_eq!(simple_cond.operator, "=");
-                    assert_eq!(simple_cond.value, commands::ConditionValue::Literal(DataType::Integer(101)));
+                    assert_eq!(
+                        simple_cond.value,
+                        commands::ConditionValue::Literal(DataType::Integer(101))
+                    );
                 } else {
                     assert!(false, "Expected Comparison condition tree variant");
                 }
@@ -666,7 +824,10 @@ mod tests {
                 assert!(condition.is_some());
                 if let Some(commands::SqlConditionTree::Comparison(simple_cond)) = condition {
                     assert_eq!(simple_cond.column, "product_id");
-                    assert_eq!(simple_cond.value, commands::ConditionValue::Literal(DataType::String("XYZ123".to_string())));
+                    assert_eq!(
+                        simple_cond.value,
+                        commands::ConditionValue::Literal(DataType::String("XYZ123".to_string()))
+                    );
                 } else {
                     assert!(false, "Expected Comparison condition tree variant for Update");
                 }

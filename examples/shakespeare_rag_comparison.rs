@@ -11,14 +11,14 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use oxidb::core::common::types::Value;
-use oxidb::core::rag::document::Document;
-use oxidb::core::rag::embedder::{EmbeddingModel, SemanticEmbedder, TfIdfEmbedder};
-use oxidb::core::rag::graphrag::{
+use kleio::core::common::types::Value;
+use kleio::core::rag::document::Document;
+use kleio::core::rag::embedder::{EmbeddingModel, SemanticEmbedder, TfIdfEmbedder};
+use kleio::core::rag::graphrag::{
     GraphRAGContext, GraphRAGEngineImpl, KnowledgeEdge, KnowledgeNode,
 };
-use oxidb::core::rag::retriever::{InMemoryRetriever, SimilarityMetric};
-use oxidb::core::rag::Retriever;
+use kleio::core::rag::retriever::{InMemoryRetriever, SimilarityMetric};
+use kleio::core::rag::Retriever;
 use regex::Regex;
 use std::fs;
 use std::path::Path;
@@ -127,10 +127,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Step 4: Setup enhanced GraphRAG system
     println!("🕸️  Setting up enhanced GraphRAG system...");
     let _graphrag_retriever = Box::new(InMemoryRetriever::new(graphrag_documents.clone()));
-    let graph_store = Arc::new(Mutex::new(Box::new(oxidb::core::graph::InMemoryGraphStore::new())
-        as Box<dyn oxidb::core::graph::GraphStore>));
+    let graph_store = Arc::new(Mutex::new(Box::new(kleio::core::graph::InMemoryGraphStore::new())
+        as Box<dyn kleio::core::graph::GraphStore>));
     let embedder = Arc::new(SemanticEmbedder::new(384)); // Standard embedding dimension
-    let config = oxidb::core::rag::GraphRAGConfig::default();
+    let config = kleio::core::rag::GraphRAGConfig::default();
     let mut graphrag_engine = GraphRAGEngineImpl::new(graph_store, embedder, config);
 
     // Build enhanced knowledge graph
@@ -489,7 +489,7 @@ async fn benchmark_enhanced_graphrag_retrieval(
 
     // Note: retrieve method may not exist, using alternative approach
     // let result = engine.retrieve(context).await?;
-    let result = oxidb::core::rag::graphrag::GraphRAGResult {
+    let result = kleio::core::rag::graphrag::GraphRAGResult {
         documents: vec![],
         reasoning_paths: vec![],
         scores: vec![],

@@ -60,69 +60,69 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> DeleteOperator<
     /// Returns a list of (`primary_key`, `serialized_row_data`) for each successfully
     /// deleted row, which can be used for updating indexes or other post-deletion tasks.
     fn perform_deletes(&mut self) -> Result<Vec<(Key, Vec<u8>)>, OxidbError> {
-        let mut deleted_rows_info = Vec::new();
-        let input_iterator = self.input.execute()?;
-
-        for tuple_result in input_iterator {
-            let tuple = tuple_result?;
-
-            let pk_data_type = tuple.get(self.primary_key_column_index).ok_or_else(|| {
-                OxidbError::Execution(
-                    "Primary key column missing in input tuple for DELETE.".to_string(),
-                )
-            })?;
-
-            let primary_key: Key = match pk_data_type {
-                DataType::String(s) => s.as_bytes().to_vec(),
-                DataType::Integer(i) => {
-                    // Construct key in the format: {table_name}_pk_id_{id}
-                    format!("{}_pk_id_{}", self.table_name, i).into_bytes()
-                }
-                DataType::RawBytes(b) => b.clone(), // Handle RawBytes
-                _ => {
-                    return Err(OxidbError::Execution(format!(
-                        "Unsupported primary key type {pk_data_type:?} for DELETE."
-                    )))
-                }
-            };
-
-            // Construct row map from tuple and schema for serialization
-            let mut row_map_data = std::collections::HashMap::new();
+        let mut candidates = Vec::new();
+        let mut seen = HashSet::new();
+        let primary = self
+            .schema
+            .columns
+            .get(self.primary_key_column_index)
+            .filter(|col| col.is_primary_key)
+            .ok_or_else(|| OxidbError::Storage("DELETE requires declared primary key".into()))?;
+        for result in self.input.execute()? {
+            let tuple = result?;
             if tuple.len() != self.schema.columns.len() {
-                return Err(OxidbError::Execution(
-                    "Tuple length does not match schema column count in DeleteOperator."
-                        .to_string(),
+                return Err(OxidbError::Execution("DELETE row shape differs from schema".into()));
+            }
+            let value = &tuple[self.primary_key_column_index];
+            let key = crate::core::query::executor::utils::legacy_sql_primary_key(
+                &self.table_name,
+                &primary.name,
+                value,
+            );
+            crate::core::query::executor::utils::validate_primary_locator(
+                &self.table_name,
+                primary,
+                value,
+                &key,
+            )?;
+            let bytes = self
+                .store
+                .read()
+                .map_err(|e| OxidbError::LockTimeout(format!("store read: {e}")))?
+                .get(&key, self.transaction_id.0, &self.committed_ids)?
+                .ok_or_else(|| OxidbError::Storage("DELETE selected a missing row".into()))?;
+            let actual = super::sql_row::hydrate(&key, &bytes, &self.schema)?;
+            if actual != tuple || !seen.insert(key.clone()) {
+                return Err(OxidbError::Storage(
+                    "DELETE selected an inconsistent or duplicate row".into(),
                 ));
             }
-            for (idx, col_def) in self.schema.columns.iter().enumerate() {
-                row_map_data.insert(col_def.name.as_bytes().to_vec(), tuple[idx].clone());
-            }
-            let serialized_row_data =
-                serialize_data_type(&DataType::Map(JsonSafeMap(row_map_data)))?;
-
-            let lsn = self.log_manager.next_lsn();
-            let tx_for_store = crate::core::transaction::Transaction::new(self.transaction_id);
-
-            let was_deleted = self
-                .store
-                .write()
-                .map_err(|e| {
-                    OxidbError::LockTimeout(format!("Failed to acquire write lock on store: {e}"))
-                })?
-                .delete(&primary_key, &tx_for_store, lsn, &self.committed_ids)?;
-            if was_deleted {
-                // count += 1; // No longer returning count directly
-                deleted_rows_info.push((primary_key, serialized_row_data));
-            }
+            candidates.push((key, bytes));
         }
-        // Ok(count)
+        // Preserve exact stored before-images for index maintenance and undo.
+        let mut deleted_rows_info = Vec::with_capacity(candidates.len());
+        let tx = crate::core::transaction::Transaction::new(self.transaction_id);
+        let mut store =
+            self.store.write().map_err(|e| OxidbError::LockTimeout(format!("store write: {e}")))?;
+        for (key, bytes) in candidates {
+            if !store.delete(
+                &key,
+                &tx,
+                self.log_manager.allocate_physical::<false>()?,
+                &self.committed_ids,
+            )? {
+                return Err(OxidbError::Storage(
+                    "DELETE target disappeared after validation".into(),
+                ));
+            }
+            deleted_rows_info.push((key, bytes));
+        }
         Ok(deleted_rows_info)
     }
 }
 
-use crate::core::common::serialization::serialize_data_type; // For serializing row map
 use crate::core::types::schema::Schema;
-use crate::core::types::{DataType, JsonSafeMap}; // Added for constructing row map // Required to interpret the tuple correctly
+use crate::core::types::DataType; // Added for constructing row map // Required to interpret the tuple correctly
 
 // Implement the ExecutionOperator trait
 impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> ExecutionOperator

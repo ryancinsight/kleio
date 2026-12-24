@@ -19,8 +19,8 @@ pub enum ConditionValue {
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub struct SqlSimpleCondition {
     pub column: String,
-    pub operator: String, // e.g., "=", "!=", "<", ">", "<=", ">="
-    pub value: ConditionValue,  // Use ConditionValue here
+    pub operator: String,      // e.g., "=", "!=", "<", ">", "<=", ">="
+    pub value: ConditionValue, // Use ConditionValue here
 }
 
 #[derive(Debug, PartialEq, Clone)]
@@ -89,6 +89,15 @@ pub enum Command {
         table_name: String,
         columns: Vec<crate::core::types::schema::ColumnDef>, // Ensuring correct path
     },
+    CreateIndex {
+        name: String,
+        table: String,
+        column: String,
+        unique: bool,
+    },
+    DropIndex {
+        name: String,
+    },
     SqlInsert {
         // For SQL INSERT INTO table (cols) VALUES (vals)
         table_name: String,
@@ -125,3 +134,20 @@ pub enum Command {
 // pub fn create_get_command(key: Key) -> Command {
 //     Command::Get { key }
 // }
+
+impl Command {
+    /// This command representation carries order and limit for compatibility,
+    /// Only the explicitly admitted Decimal profile supports a bounded ORDER BY.
+    pub(crate) fn validate_select_execution(
+        &self,
+        allow_decimal_order: bool,
+    ) -> Result<(), crate::core::common::OxidbError> {
+        if matches!(self, Self::Select { order_by, limit, .. } if (!allow_decimal_order && order_by.is_some()) || limit.is_some())
+        {
+            return Err(crate::core::common::OxidbError::NotImplemented {
+                feature: "SELECT ORDER BY/LIMIT execution".into(),
+            });
+        }
+        Ok(())
+    }
+}

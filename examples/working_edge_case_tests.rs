@@ -1,4 +1,4 @@
-use oxidb::{Connection, OxidbError};
+use kleio::{Connection, OxidbError};
 use std::time::Instant;
 
 /// Working Edge Case Tests for Oxidb
@@ -6,7 +6,6 @@ use std::time::Instant;
 /// Each test function has a single responsibility (SRP)
 /// Tests are independent and focused (KISS principle)
 /// DRY principle applied through helper functions
-
 fn main() -> Result<(), OxidbError> {
     println!("=== Oxidb Working Edge Case Tests ===\n");
 

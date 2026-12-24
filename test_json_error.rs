@@ -1,4 +1,4 @@
-use oxidb::core::common::errors::OxidbError;
+use kleio::core::common::errors::OxidbError;
 
 fn main() {
     let json_err_str = "{\"invalid\": json"; // Invalid JSON

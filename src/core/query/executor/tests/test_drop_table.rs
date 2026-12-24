@@ -1,16 +1,17 @@
 #[cfg(test)]
 mod tests {
     use crate::core::common::types::ColumnType;
+    use crate::core::common::OxidbError;
     use crate::core::query::commands::Command;
     use crate::core::query::executor::*;
     use crate::core::storage::engine::SimpleFileKvStore;
     use crate::core::types::DataType;
-    use tempfile::NamedTempFile;
-    use crate::core::common::OxidbError;
     use crate::core::wal::writer::WalWriter;
     use std::sync::Arc;
+    use tempfile::NamedTempFile;
 
-    fn create_test_executor() -> (QueryExecutor<SimpleFileKvStore>, tempfile::TempDir, NamedTempFile) {
+    fn create_test_executor() -> (QueryExecutor<SimpleFileKvStore>, tempfile::TempDir, NamedTempFile)
+    {
         let temp_dir = tempfile::tempdir().expect("Failed to create temp dir for indexes");
         let index_path = temp_dir.path().to_path_buf();
         let temp_store_file = NamedTempFile::new().expect("Failed to create temp db file");
@@ -71,17 +72,15 @@ mod tests {
             limit: None,
         };
         let res = exec.execute_command(select)?;
-        match res {
-            ExecutionResult::Query { rows, .. } => assert_eq!(rows.len(), 2),
-            ExecutionResult::RankedResults(results) => assert_eq!(results.len(), 2),
-            _ => panic!("Expected Query or RankedResults, got {:?}", res),
-        }
+        let row_count = match &res {
+            ExecutionResult::Query { rows, .. } => Some(rows.len()),
+            ExecutionResult::RankedResults(results) => Some(results.len()),
+            _ => None,
+        };
+        assert_eq!(row_count, Some(2), "Unexpected query result: {res:?}");
 
         // 3. Drop Table
-        let drop = Command::DropTable {
-            table_name: "users".to_string(),
-            if_exists: false,
-        };
+        let drop = Command::DropTable { table_name: "users".to_string(), if_exists: false };
         let result = exec.execute_command(drop)?;
         assert!(matches!(result, ExecutionResult::Success));
 
@@ -96,7 +95,11 @@ mod tests {
         // Expecting TableNotFound error implicitly or explicitly depending on Select implementation
         // Select calls get_table_schema inside.
         let result_select = exec.execute_command(select_after);
-        assert!(result_select.is_err(), "Expected error after dropping table, got Ok({:?})", result_select.unwrap()); // TableNotFound
+        assert!(
+            result_select.is_err(),
+            "Expected error after dropping table, got Ok({:?})",
+            result_select.unwrap()
+        ); // TableNotFound
 
         // 5. Verify Index Gone (Optional, check files)
         // Accessing internal index manager is hard here, but we can try creating the table again
@@ -111,10 +114,7 @@ mod tests {
         let (mut exec, _temp_dir, _store_file) = create_test_executor();
 
         // Drop non-existent table with IF EXISTS
-        let drop = Command::DropTable {
-            table_name: "non_existent".to_string(),
-            if_exists: true,
-        };
+        let drop = Command::DropTable { table_name: "non_existent".to_string(), if_exists: true };
         let result = exec.execute_command(drop)?;
         assert!(matches!(result, ExecutionResult::Success));
 
@@ -126,15 +126,11 @@ mod tests {
         let (mut exec, _temp_dir, _store_file) = create_test_executor();
 
         // Drop non-existent table without IF EXISTS
-        let drop = Command::DropTable {
-            table_name: "non_existent".to_string(),
-            if_exists: false,
-        };
+        let drop = Command::DropTable { table_name: "non_existent".to_string(), if_exists: false };
         let result = exec.execute_command(drop);
-        assert!(result.is_err());
-        match result {
-            Err(OxidbError::TableNotFound(name)) => assert_eq!(name, "non_existent"),
-            _ => panic!("Expected TableNotFound error"),
-        }
+        assert!(
+            matches!(&result, Err(OxidbError::TableNotFound(name)) if name == "non_existent"),
+            "Expected TableNotFound for non_existent, got {result:?}"
+        );
     }
 }

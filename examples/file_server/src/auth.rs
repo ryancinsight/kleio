@@ -9,8 +9,8 @@ use axum::{
 use bcrypt::{hash, verify, DEFAULT_COST};
 use chrono::{DateTime, Duration, Utc};
 use jsonwebtoken::{decode, encode, DecodingKey, EncodingKey, Header, Validation};
-use oxidb::api::QueryResult;
-use oxidb::core::common::types::Value;
+use kleio::api::QueryResult;
+use kleio::core::common::types::Value;
 use uuid::Uuid;
 
 const JWT_SECRET: &[u8] = b"your-secret-key-change-this-in-production";

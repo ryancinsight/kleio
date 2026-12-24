@@ -1,20 +1,23 @@
 [package]
-name = "oxidb"
+name = "kleio-db"
 version = "0.1.0"
+publish = false
 edition = "2021"
-description = "A high-performance Rust database with advanced vector similarity search, RAG capabilities, and SQL compatibility"
+description = "Experimental Rust relational database engine"
 license = "MIT"
-repository = "https://github.com/ryancinsight/OxiDB"
+repository = "https://github.com/ryancinsight/kleio"
 keywords = ["database", "vector", "rag", "sql", "search"]
 categories = ["database-implementations"]
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [lib]
+name = "kleio"
 crate-type = ["lib", "cdylib"]
 
 [dependencies]
-# crc32fast = "1.4.0" # Replaced with pure Rust implementation
+consus-compression = { version = "0.5", default-features = false }
+moirai-crypto = { version = "0.12.1", default-features = false }
 # paste = "1.0" # Replaced with manual test implementations
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
@@ -32,6 +35,7 @@ async-trait = "0.1"
 rand = "0.8"
 regex = "1.10"
 chrono = { version = "0.4", features = ["serde"] }
+tempfile = "3.20"
 
 # Platform-specific dependencies
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
@@ -49,8 +53,11 @@ tokio = { version = "1", features = ["sync", "macros", "time", "rt"], default-fe
 reqwest = { version = "0.11", features = ["json"], default-features = false }
 uuid = { version = "1.8.0", features = ["v4", "js"] }
 
+[target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
+# Test binaries install the counter over System. The engine keeps its allocator.
+mnemosyne-memory = { version = "0.14.0", default-features = false, features = ["allocation-attempts"] }
+
 [dev-dependencies]
-tempfile = "3.8" # Or a more recent compatible version
 approx = "0.5" # For floating point comparisons in tests
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] } # For async tests
 criterion = { version = "0.5", features = ["html_reports"] } # For benchmarking

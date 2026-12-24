@@ -124,12 +124,24 @@ pub struct Tokenizer<'a> {
     input: &'a str,
     chars: std::iter::Peekable<std::str::CharIndices<'a>>,
     current_pos: usize,
+    signed_literals: bool,
 }
 
 impl<'a> Tokenizer<'a> {
     #[must_use]
     pub fn new(input: &'a str) -> Self {
-        Tokenizer { input, chars: input.char_indices().peekable(), current_pos: 0 }
+        Tokenizer {
+            input,
+            chars: input.char_indices().peekable(),
+            current_pos: 0,
+            signed_literals: false,
+        }
+    }
+
+    pub(crate) fn new_decimal_profile(input: &'a str) -> Self {
+        let mut tokenizer = Self::new(input);
+        tokenizer.signed_literals = true;
+        tokenizer
     }
 
     fn skip_whitespace(&mut self) {
@@ -143,27 +155,17 @@ impl<'a> Tokenizer<'a> {
     }
 
     fn read_identifier_or_keyword(&mut self, start_idx: usize) -> Result<Token, SqlTokenizerError> {
-        // The `end_idx` variable is used to determine the end of the slice for an identifier/keyword.
-        // It's initialized with `start_idx` and updated in the loop.
-        // The compiler might warn about `unused_assignments` if the loop condition isn't met initially,
-        // but given the calling context (first char is alphanumeric/underscore), the loop runs at least once.
-        // The variable is essential for `&self.input[start_idx..=end_idx]`.
-        let mut end_idx = start_idx;
-        while let Some((idx, ch)) = self.chars.peek() {
-            if ch.is_alphanumeric() || *ch == '_' {
-                end_idx = *idx;
-                self.chars.next();
-            } else {
-                break;
-            }
+        while self.chars.peek().is_some_and(|&(_, ch)| ch.is_alphanumeric() || ch == '_') {
+            self.chars.next();
         }
-        // Need to get the slice from the original input
-        // The loop consumes the last char of the identifier, so end_idx is correct.
-        // We need to ensure we capture the full length of the identifier.
-        let ident = &self.input[start_idx..=end_idx];
-        self.current_pos = end_idx + 1;
+        // CharIndices reports the next character's byte start, an exclusive
+        // UTF-8 boundary; at EOF the input length is that boundary.
+        let end = self.chars.peek().map_or(self.input.len(), |&(idx, _)| idx);
+        let ident = &self.input[start_idx..end];
+        self.current_pos = end;
 
-        Ok(match ident.to_uppercase().as_str() {
+        // Keywords are ASCII; preserve non-ASCII identifier spellings.
+        Ok(match ident.to_ascii_uppercase().as_str() {
             "SELECT" => Token::Select,
             "FROM" => Token::From,
             "WHERE" => Token::Where,
@@ -201,7 +203,7 @@ impl<'a> Tokenizer<'a> {
                 // Actually, let's just not add a specific token for TRANSACTION yet unless we modify the parser to consume it.
                 // So I will leave it as Identifier.
                 Token::Identifier(ident.to_string())
-            },
+            }
             "JOIN" => Token::Join,
             "ON" => Token::On,
             "INNER" => Token::Inner,
@@ -319,18 +321,16 @@ impl<'a> Tokenizer<'a> {
             if let Some((idx, ch)) = self.chars.peek().copied() {
                 match ch {
                     '=' | '<' | '>' | '!' => {
-                        // Potential multi-char operators later
                         self.chars.next();
-                        // Basic for now, extend for !=, <=, >=
-                        if ch == '!'
-                            && self.chars.peek().is_some_and(|&(_, next_ch)| next_ch == '=')
-                        {
+                        let mut end = idx + 1;
+                        // Only adjacent supported two-character operators combine.
+                        // Keep malformed forms such as `> =`, `==`, and `<>` separate.
+                        if ch != '=' && self.chars.peek().is_some_and(|&(_, next)| next == '=') {
                             self.chars.next();
-                            tokens.push(Token::Operator("!=".to_string()));
-                        } else {
-                            tokens.push(Token::Operator(ch.to_string()));
+                            end += 1;
                         }
-                        self.current_pos = idx + 1; // Update position
+                        tokens.push(Token::Operator(self.input[idx..end].to_string()));
+                        self.current_pos = end;
                     }
                     '(' => {
                         self.chars.next();
@@ -377,6 +377,16 @@ impl<'a> Tokenizer<'a> {
                     }
                     c if c.is_alphabetic() || c == '_' => {
                         tokens.push(self.read_identifier_or_keyword(idx)?);
+                    }
+                    '+' | '-'
+                        if self.signed_literals
+                            && self
+                                .chars
+                                .clone()
+                                .nth(1)
+                                .is_some_and(|(_, next)| next.is_ascii_digit()) =>
+                    {
+                        tokens.push(self.read_numeric_literal(idx)?);
                     }
                     c if c.is_ascii_digit() => {
                         tokens.push(self.read_numeric_literal(idx)?);

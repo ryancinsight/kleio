@@ -763,6 +763,76 @@ fn test_wal_recovery_multiple_interleaved_transactions() {
 }
 
 #[test]
+fn wal_replay_keeps_later_autocommit_put_and_delete_in_append_order() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("append.db");
+    let writer = WalWriter::new(&path);
+    let keep = b"keep".to_vec();
+    let deleted = b"deleted".to_vec();
+
+    // Physical order, not the transaction IDs or legacy LSNs, determines which update is newest.
+    for (lsn, tx, key, value) in [
+        (10, 0, &keep, b"seed".as_slice()),
+        (11, 1, &keep, b"explicit".as_slice()),
+        (11, 1, &deleted, b"explicit".as_slice()),
+    ] {
+        writer
+            .log_entry(&WalEntry::Put {
+                lsn,
+                transaction_id: tx,
+                key: key.clone(),
+                value: value.to_vec(),
+            })
+            .unwrap();
+    }
+    writer.log_entry(&WalEntry::TransactionCommit { lsn: 12, transaction_id: 1 }).unwrap();
+    writer
+        .log_entry(&WalEntry::Put {
+            lsn: 0,
+            transaction_id: 0,
+            key: keep.clone(),
+            value: b"later-auto".to_vec(),
+        })
+        .unwrap();
+    writer
+        .log_entry(&WalEntry::Delete { lsn: 0, transaction_id: 0, key: deleted.clone() })
+        .unwrap();
+
+    let store = SimpleFileKvStore::new(&path).unwrap();
+    let committed = HashSet::from([1]);
+    assert_eq!(store.get(&keep, 0, &committed).unwrap(), Some(b"later-auto".to_vec()));
+    assert_eq!(store.get(&deleted, 0, &committed).unwrap(), None);
+}
+
+#[test]
+fn wal_replay_does_not_accept_a_truncated_commit_decision() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("partial.db");
+    let writer = WalWriter::new(&path);
+    let key = b"existing".to_vec();
+    for (lsn, tx, value) in [(10, 0, b"safe".as_slice()), (11, 1, b"not-committed".as_slice())] {
+        writer
+            .log_entry(&WalEntry::Put {
+                lsn,
+                transaction_id: tx,
+                key: key.clone(),
+                value: value.to_vec(),
+            })
+            .unwrap();
+    }
+
+    let mut commit = Vec::new();
+    WalEntry::serialize(&WalEntry::TransactionCommit { lsn: 12, transaction_id: 1 }, &mut commit)
+        .unwrap();
+    let mut file = OpenOptions::new().append(true).open(derive_wal_path(&path)).unwrap();
+    file.write_all(&commit[..commit.len() - 1]).unwrap();
+    drop(file);
+
+    let store = SimpleFileKvStore::new(&path).unwrap();
+    assert_eq!(store.get(&key, 0, &HashSet::from([1])).unwrap(), Some(b"safe".to_vec()));
+}
+
+#[test]
 fn test_wal_truncation_after_save_to_disk() {
     let db_file = NamedTempFile::new().unwrap();
     let db_path = db_file.path();
@@ -944,7 +1014,7 @@ fn test_delete_atomicity_wal_failure() {
     assert!(!wal_path.exists());
     // Create a file at the WAL path to simulate a permission/access issue
     // instead of a directory, which would cause file open failures
-    std::fs::write(&wal_path, b"dummy_content").unwrap();
+    std::fs::write(&wal_path, b"").unwrap();
     // Make the file read-only to simulate a write permission failure
     let mut perms = std::fs::metadata(&wal_path).unwrap().permissions();
     perms.set_readonly(true);
@@ -1064,29 +1134,21 @@ fn test_scan_operation() -> Result<(), OxidbError> {
     // Ensure key3 is not present
     assert!(!results2.iter().any(|(k, _)| k == &key3), "key3 should be deleted");
 
-    // Test 4: Scan after persisting and reloading (data loaded from file)
-    store.persist()?; // This saves only latest, non-expired versions
+    // Test 4: Raw scan includes a pending version, but the main file must
+    // never publish it. Existing committed rows survive WAL-only recovery.
+    let wal_path = derive_wal_path(&db_path);
+    let wal_before = read(&wal_path)?;
+    assert!(matches!(store.persist(), Err(OxidbError::Transaction(_))));
+    assert_eq!(read(&wal_path)?, wal_before);
+    drop(store);
+    assert_eq!(read(&wal_path)?, wal_before);
+
     let store_reloaded = SimpleFileKvStore::new(&db_path)?;
     let mut results_reloaded = store_reloaded.scan()?;
     results_reloaded.sort_by(|a, b| a.0.cmp(&b.0));
-
-    // After persist, only versions considered "committed" and latest are saved.
-    // The SimpleFileKvStore's persist logic writes the latest non-expired version.
-    // So, key1/val1_v2, key2/val2 should be there. key3 is deleted.
-    // key4_uncommitted_or_specific_tx was put by tx_other. If tx_other is not considered "committed"
-    // by the persistence logic (which it isn't, persistence saves latest non-expired from cache),
-    // it might not be persisted if there's no overarching commit concept for SimpleFileKvStore's file format.
-    // However, persistence logic for SimpleFileKvStore iterates cache and saves latest non-expired.
-    // So key4 should be there.
-
-    let mut expected_reloaded_results = vec![
-        (key1.clone(), val1_v2.clone()),
-        (key2.clone(), val2.clone()),
-        (key4_uncommitted_or_specific_tx.clone(), val4_uncommitted_or_specific_tx.clone()),
-    ];
+    let mut expected_reloaded_results =
+        vec![(key1.clone(), val1_v2.clone()), (key2.clone(), val2.clone())];
     expected_reloaded_results.sort_by(|a, b| a.0.cmp(&b.0));
-
-    assert_eq!(results_reloaded.len(), 3, "Reloaded store scan results: {:?}", results_reloaded);
     assert_eq!(results_reloaded, expected_reloaded_results, "Reloaded scan results mismatch.");
 
     // Test 5: Scan a store with one item
@@ -1102,133 +1164,370 @@ fn test_scan_operation() -> Result<(), OxidbError> {
     Ok(())
 }
 
-// Test commented out since it uses the deprecated Oxidb API
-// TODO: Convert to use Connection API or direct storage engine API
 #[test]
-#[allow(deprecated)]
+#[allow(clippy::panic)] // Unexpected WAL kinds or row results must fail this test.
 fn test_physical_wal_lsn_integration() {
-    let temp_dir = tempfile::tempdir().expect("Failed to create temp dir");
+    let temp_dir = tempfile::tempdir().unwrap();
     let db_path = temp_dir.path().join("lsn_test.db");
+    let mut conn = crate::api::Connection::open(&db_path).unwrap();
 
-    // 1. Setup Oxidb
-    let _oxidb = crate::Oxidb::new(&db_path).expect("Failed to create Oxidb instance");
-    // let exec = &mut oxidb.executor; // For direct access to TransactionManager if needed for LSN assertions
-    // Oxidb struct doesn't expose executor directly as public field anymore, using Connection is preferred,
-    // but tests might need direct access. The error suggests Oxidb struct definition changed.
-    // However, Oxidb struct is likely wrapping Connection or similar.
-    // Looking at src/lib.rs, Oxidb is re-exported from api.
-
-    let mut conn = crate::api::Connection::open(&db_path).expect("Failed to create connection");
-
-    // 2. Execute Operations
-    // Using conn.execute() which takes a SQL string. The original test used internal commands.
-    // We need to translate the internal commands to SQL.
-
-    conn.execute("CREATE TABLE test_lsn (id INTEGER PRIMARY KEY, name TEXT)")
-        .expect("CREATE TABLE failed");
-
-    conn.execute("INSERT INTO test_lsn (id, name) VALUES (1, 'Alice')")
-        .expect("INSERT 1 failed");
-
-    conn.execute("INSERT INTO test_lsn (id, name) VALUES (2, 'Bob')")
-        .expect("INSERT 2 failed");
-
-    conn.execute("UPDATE test_lsn SET name = 'Alicia' WHERE id = 1")
-        .expect("UPDATE failed");
-
-    // NOTE: DELETE statements are not yet fully supported by the optimizer
-    // This is a known limitation. For now, we'll skip the DELETE operation in this test
-    // TODO: Implement DELETE statement support in the optimizer
-    conn.execute("DELETE FROM test_lsn WHERE id = 2")
-        .expect("DELETE failed");
-
-    conn.execute("BEGIN")
-        .expect("BEGIN failed");
-
-    conn.execute("INSERT INTO test_lsn (id, name) VALUES (3, 'Charlie')")
-        .expect("TX1: INSERT Charlie failed");
-
-    // This was the missing operation
-    conn.execute("UPDATE test_lsn SET name = 'AliceNewName' WHERE id = 1")
-        .expect("TX1: UPDATE Alice failed");
-
-    conn.execute("COMMIT")
-        .expect("TX1: COMMIT failed");
-    // The logical COMMIT will also consume an LSN from the shared LogManager.
-
-    let physical_wal_path = derive_wal_path(&db_path);
-    assert!(
-        physical_wal_path.exists(),
-        "Physical WAL file should exist at {:?}",
-        physical_wal_path
-    );
-
-    let wal_entries =
-        read_all_wal_entries(&physical_wal_path).expect("Failed to read physical WAL entries");
-
-    println!("Read WAL entries: {:?}", wal_entries);
-    assert!(!wal_entries.is_empty(), "Should have WAL entries");
-
-    // Expected LSNs for the physical WAL entries based on the current implementation behavior.
-    // The previous expectations [0, 2, 4, 6, 8, 11, 12] assumed strict interleaving of data and commit records.
-    // However, LSN generation and WAL writing might differ slightly in the actual implementation (e.g., buffering, commit LSN assignment).
-    //
-    // Observed LSNs from failure output: [0, 0, 0, 4, 6, 0, 9] (Note: some 0s might be default/initial or specific logic).
-    // Let's analyze the entries themselves:
-    // 1. Put Schema (lsn 0) - Create Table
-    // 2. Put Alice (lsn 0? - previously 2) - Insert 1 (Auto-commit)
-    // 3. Put Bob (lsn 0? - previously 4) - Insert 2 (Auto-commit)
-    // 4. Put Alicia (lsn 4? - previously 6) - Update (Auto-commit)
-    // 5. Delete Bob (lsn 6? - previously 8) - Delete (Auto-commit)
-    // 6. Put Charlie (lsn 0? - previously 11) - Insert 3 (Tx1)
-    // 7. Put AliceNewName (lsn 9? - previously 12) - Update (Tx1)
-
-    // The test assertion failure "left: 0, right: 2" for idx 1 confirms the actual LSN is 0 for the second entry.
-    // It seems auto-commit transactions or certain operations are reusing LSN 0 or not incrementing as expected in the physical WAL log for Puts.
-    // However, the test's goal is to verify DELETE integration.
-    // We should focus on verifying that the DELETE operation (idx 4) is present and is a Delete entry.
-
-    // Instead of asserting exact LSNs which are implementation details of the LogManager/WalWriter interaction,
-    // let's verify the sequence of operations types and their keys/values where appropriate.
-
-    assert_eq!(wal_entries.len(), 7, "Total physical WAL entries should be 7");
-
-    let mut physical_data_ops = 0;
-
-    for (idx, entry) in wal_entries.iter().enumerate() {
-        match entry {
-            WalEntry::Put { lsn: _, transaction_id: _, .. } => {
-                // Verify it's a Put
-                physical_data_ops += 1;
-            }
-            WalEntry::Delete { lsn: _, transaction_id: _, .. } => {
-                // Verify it's a Delete
-                // The 5th operation (index 4) should be the DELETE
-                if idx == 4 {
-                     // expected position for DELETE
-                }
-                physical_data_ops += 1;
-            }
-            // TransactionCommit/Rollback should not be in the physical store WAL with the new design
-            WalEntry::TransactionCommit { lsn, transaction_id, .. } => {
-                assert!(false, "Unexpected TransactionCommit (lsn:{}, tx:{}) in physical store WAL at index {}", lsn, transaction_id, idx);
-            }
-            WalEntry::TransactionRollback { lsn, transaction_id, .. } => {
-                assert!(false, "Unexpected TransactionRollback (lsn:{}, tx:{}) in physical store WAL at index {}", lsn, transaction_id, idx);
-            }
-        }
+    for sql in [
+        "CREATE TABLE test_lsn (id INTEGER PRIMARY KEY, name TEXT)",
+        "INSERT INTO test_lsn (id, name) VALUES (1, 'Alice')",
+        "INSERT INTO test_lsn (id, name) VALUES (2, 'Bob')",
+        "UPDATE test_lsn SET name = 'Alicia' WHERE id = 1",
+        "DELETE FROM test_lsn WHERE id = 2",
+        "BEGIN",
+        "INSERT INTO test_lsn (id, name) VALUES (3, 'Charlie')",
+        "UPDATE test_lsn SET name = 'AliceNewName' WHERE id = 1",
+        "COMMIT",
+    ] {
+        conn.execute(sql).unwrap();
     }
 
-    // Expected physical data operations:
-    // 1. Put Schema (_schema_test_lsn) - Tx0 (LSN 0)
-    // 2. Put (1, "Alice") - Tx0 (LSN 2)
-    // 3. Put (2, "Bob") - Tx0 (LSN 4)
-    // 4. Put (1, "Alicia") for UPDATE WHERE id=1 - Tx0 (LSN 6)
-    // 5. Delete (2) for DELETE WHERE id=2 - Tx0 (LSN 8)
-    // 6. Put (3, "Charlie") - Tx1 (LSN 11)
-    // 7. Put (1, "AliceNewName") for UPDATE WHERE id=1 in TX1 - Tx1 (LSN 12)
-    assert_eq!(physical_data_ops, 7, "Expected 7 data operations in physical WAL");
-    assert_eq!(wal_entries.len(), 7, "Total physical WAL entries should be 7");
+    let physical_wal_path = derive_wal_path(&db_path);
+    let entries = read_all_wal_entries(&physical_wal_path).unwrap();
+    // Seven original data operations, followed by their new durable decision.
+    assert_eq!(entries.len(), 8);
+    let keys: [&[u8]; 7] = [
+        b"schema:test_lsn",
+        b"test_lsn_pk_id_1",
+        b"test_lsn_pk_id_2",
+        b"test_lsn_pk_id_1",
+        b"test_lsn_pk_id_2",
+        b"test_lsn_pk_id_3",
+        b"test_lsn_pk_id_1",
+    ];
+    let mut explicit = None;
+    let mut previous_lsn = 0;
+    for (i, entry) in entries[..7].iter().enumerate() {
+        let (key, id, lsn) = match entry {
+            WalEntry::Put { key, transaction_id, lsn, .. } if i != 4 => {
+                (key, *transaction_id, *lsn)
+            }
+            WalEntry::Delete { key, transaction_id, lsn, .. } if i == 4 => {
+                (key, *transaction_id, *lsn)
+            }
+            _ => panic!("unexpected data operation at {i}: {entry:?}"),
+        };
+        assert_eq!(key.as_slice(), keys[i]);
+        if i < 5 {
+            assert_eq!(id, 0);
+        } else {
+            assert_ne!(id, 0);
+            assert_eq!(*explicit.get_or_insert(id), id);
+            assert!(lsn > previous_lsn);
+        }
+        previous_lsn = lsn;
+    }
+    match entries.last().unwrap() {
+        WalEntry::TransactionCommit { transaction_id, lsn } => {
+            assert_eq!(Some(*transaction_id), explicit);
+            assert!(*lsn > previous_lsn);
+        }
+        other => panic!("missing physical durability decision: {other:?}"),
+    }
+    use crate::api::QueryResult;
+    use crate::api::Value;
+    let QueryResult::Data(ds) = conn.query("SELECT id, name FROM test_lsn").unwrap() else {
+        panic!("expected data");
+    };
+    assert_eq!(ds.rows.len(), 2);
+    assert!(ds
+        .rows
+        .iter()
+        .any(|r| r.values == [Value::Integer(1), Value::Text("AliceNewName".into())]));
+    assert!(ds.rows.iter().any(|r| r.values == [Value::Integer(3), Value::Text("Charlie".into())]));
+}
+#[test]
+fn deletes_do_not_resurrect_superseded_transaction_versions() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("delete-versions.db");
+    let key = b"row".to_vec();
+    let mut store = SimpleFileKvStore::new(&path).unwrap();
+    let tx0 = Transaction::new(TransactionId(0));
+    let tx1 = Transaction::new(TransactionId(1));
+    let tx2 = Transaction::new(TransactionId(2));
+    let tx3 = Transaction::new(TransactionId(3));
+    store.put(key.clone(), b"seed".to_vec(), &tx0, 1).unwrap();
+    store.put(key.clone(), b"updated".to_vec(), &tx1, 2).unwrap();
+    store.log_wal_entry(&WalEntry::TransactionCommit { lsn: 3, transaction_id: 1 }).unwrap();
+    let committed = HashSet::from([1]);
+    assert_eq!(store.get(&key, 0, &committed).unwrap(), Some(b"updated".to_vec()));
 
-    temp_dir.close().expect("Failed to remove temp dir");
+    // An uncommitted deletion must hide the entire logical row from its own
+    // reader, not reveal an older committed version.
+    assert!(store.delete(&key, &tx2, 4, &committed).unwrap());
+    assert_eq!(store.get(&key, 2, &committed).unwrap(), None);
+    assert!(store.scan_visible(2, &committed).unwrap().is_empty());
+    assert_eq!(store.get(&key, 0, &committed).unwrap(), Some(b"updated".to_vec()));
+    let wal_before = std::fs::metadata(derive_wal_path(&path)).unwrap().len();
+    assert!(matches!(
+        store.delete(&key, &tx3, 5, &committed),
+        Err(OxidbError::LockConflict { .. })
+    ));
+    assert_eq!(std::fs::metadata(derive_wal_path(&path)).unwrap().len(), wal_before);
+    assert_eq!(store.get(&key, 2, &committed).unwrap(), None);
+    store.log_wal_entry(&WalEntry::TransactionRollback { lsn: 5, transaction_id: 2 }).unwrap();
+    assert_eq!(store.get(&key, 0, &committed).unwrap(), Some(b"updated".to_vec()));
+    assert_eq!(
+        store.scan_visible(0, &committed).unwrap(),
+        vec![(key.clone(), b"updated".to_vec())]
+    );
+
+    // The abort removed the expired markers. A later deletion must
+    // delete the visible row and persist that state across GC and reopen.
+    assert!(store.delete(&key, &tx3, 6, &committed).unwrap());
+    store.log_wal_entry(&WalEntry::TransactionCommit { lsn: 7, transaction_id: 3 }).unwrap();
+    let committed = HashSet::from([1, 3]);
+    assert_eq!(store.get(&key, 0, &committed).unwrap(), None);
+    assert!(store.scan_visible(0, &committed).unwrap().is_empty());
+    assert!(!store.delete(&key, &tx0, 8, &committed).unwrap());
+    let crash_path = dir.path().join("delete-versions-crash.db");
+    // WAL entries have synced before returning. A separate snapshot avoids
+    // opening a second writer on the original file and bypasses clean Drop.
+    std::fs::copy(derive_wal_path(&path), derive_wal_path(&crash_path)).unwrap();
+    let recovered = SimpleFileKvStore::new(&crash_path).unwrap();
+    assert_eq!(recovered.get(&key, 0, &committed).unwrap(), None);
+    assert!(recovered.scan_visible(0, &committed).unwrap().is_empty());
+    store.gc(4, &committed).unwrap();
+    assert_eq!(store.get(&key, 0, &committed).unwrap(), None);
+    drop(store);
+    let reopened = SimpleFileKvStore::new(&path).unwrap();
+    assert_eq!(reopened.get(&key, 0, &committed).unwrap(), None);
+}
+
+#[test]
+fn rollback_marker_failure_does_not_change_visible_versions() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("rollback-marker.db");
+    let key = b"row".to_vec();
+    let inserted = b"new-row".to_vec();
+    let tx0 = Transaction::new(TransactionId(0));
+    let tx1 = Transaction::new(TransactionId(1));
+    let tx2 = Transaction::new(TransactionId(2));
+    let committed = HashSet::new();
+    let mut store = SimpleFileKvStore::new(&path).unwrap();
+    store.put(key.clone(), b"seed".to_vec(), &tx0, 1).unwrap();
+    store.put(inserted.clone(), b"new-value".to_vec(), &tx1, 2).unwrap();
+    assert!(matches!(
+        store.delete(&inserted, &tx2, 3, &committed),
+        Err(OxidbError::LockConflict { .. })
+    ));
+    assert!(store.delete(&key, &tx1, 3, &committed).unwrap());
+    assert_eq!(store.get(&key, 1, &committed).unwrap(), None);
+    assert_eq!(store.get(&inserted, 1, &committed).unwrap(), Some(b"new-value".to_vec()));
+
+    let wal = derive_wal_path(&path);
+    let saved_wal = dir.path().join("saved.wal");
+    std::fs::rename(&wal, &saved_wal).unwrap();
+    std::fs::create_dir(&wal).unwrap();
+    let rollback = WalEntry::TransactionRollback { lsn: 4, transaction_id: 1 };
+    assert!(store.log_wal_entry(&rollback).is_err());
+    assert_eq!(store.get(&key, 1, &committed).unwrap(), None);
+    assert_eq!(store.get(&inserted, 1, &committed).unwrap(), Some(b"new-value".to_vec()));
+    std::fs::remove_dir(&wal).unwrap();
+    std::fs::rename(&saved_wal, &wal).unwrap();
+
+    // A failed append cannot establish whether a decision reached the WAL.
+    // Do not accept a second decision or truncate the recovery evidence.
+    let wal_before = read(&wal).unwrap();
+    assert!(store.log_wal_entry(&rollback).is_err());
+    assert!(store.persist().is_err());
+    drop(store);
+    assert_eq!(read(&wal).unwrap(), wal_before);
+
+    let reopened = SimpleFileKvStore::new(&path).unwrap();
+    assert_eq!(reopened.get(&key, 0, &committed).unwrap(), Some(b"seed".to_vec()));
+    assert_eq!(reopened.get(&inserted, 0, &committed).unwrap(), None);
+}
+#[test]
+fn committed_row_survives_uncommitted_delete_and_clean_close() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("pending-delete.db");
+    let key = b"row".to_vec();
+    let committed = HashSet::from([1]);
+    let tx0 = Transaction::new(TransactionId(0));
+    let tx1 = Transaction::new(TransactionId(1));
+    let tx2 = Transaction::new(TransactionId(2));
+    let mut store = SimpleFileKvStore::new(&path).unwrap();
+    store.put(key.clone(), b"seed".to_vec(), &tx0, 1).unwrap();
+    store.persist().unwrap();
+    let main_before = read(&path).unwrap();
+    store.put(key.clone(), b"updated".to_vec(), &tx1, 2).unwrap();
+    store.log_wal_entry(&WalEntry::TransactionCommit { lsn: 3, transaction_id: 1 }).unwrap();
+    assert!(store.delete(&key, &tx2, 4, &committed).unwrap());
+    assert_eq!(store.get(&key, 0, &committed).unwrap(), Some(b"updated".to_vec()));
+    let crash_path = dir.path().join("crash.db");
+    std::fs::copy(&path, &crash_path).unwrap();
+    std::fs::copy(derive_wal_path(&path), derive_wal_path(&crash_path)).unwrap();
+    let recovered = SimpleFileKvStore::new(&crash_path).unwrap();
+    assert_eq!(recovered.get(&key, 0, &committed).unwrap(), Some(b"updated".to_vec()));
+    drop(recovered);
+    let wal_before = read(derive_wal_path(&path)).unwrap();
+    assert!(matches!(store.persist(), Err(OxidbError::Transaction(_))));
+    assert_eq!(read(&path).unwrap(), main_before);
+    assert!(!path.with_extension("tmp").exists());
+    drop(store);
+    assert_eq!(read(derive_wal_path(&path)).unwrap(), wal_before);
+    assert_eq!(read(&path).unwrap(), main_before);
+    assert!(!path.with_extension("tmp").exists());
+    let reopened = SimpleFileKvStore::new(&path).unwrap();
+    let actual = reopened.get(&key, 0, &committed).unwrap();
+    println!("clean-close row = {:?}", actual.as_deref().map(String::from_utf8_lossy));
+    assert_eq!(actual, Some(b"updated".to_vec()));
+    reopened.persist().unwrap();
+    drop(reopened);
+    assert!(!derive_wal_path(&path).exists());
+    let checkpointed = SimpleFileKvStore::new(&path).unwrap();
+    assert_eq!(checkpointed.get(&key, 0, &HashSet::new()).unwrap(), Some(b"updated".to_vec()));
+}
+
+#[test]
+fn committed_id_cannot_be_reused_or_reversed_after_checkpoint() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("commit-retirement.db");
+    let key = b"row".to_vec();
+    let tx = Transaction::new(TransactionId(1));
+    let committed = HashSet::from([1]);
+    let mut store = SimpleFileKvStore::new(&path).unwrap();
+    store.put(key.clone(), b"original".to_vec(), &tx, 1).unwrap();
+    store.log_wal_entry(&WalEntry::TransactionCommit { lsn: 2, transaction_id: 1 }).unwrap();
+    let wal_path = derive_wal_path(&path);
+    let wal_before = read(&wal_path).unwrap();
+    assert!(matches!(
+        store.log_wal_entry(&WalEntry::TransactionRollback { lsn: 3, transaction_id: 1 }),
+        Err(OxidbError::Transaction(_))
+    ));
+    assert!(matches!(
+        store.log_wal_entry(&WalEntry::TransactionCommit { lsn: 3, transaction_id: 1 }),
+        Err(OxidbError::Transaction(_))
+    ));
+    assert_eq!(read(&wal_path).unwrap(), wal_before);
+    let crash_path = dir.path().join("committed-before-checkpoint.db");
+    std::fs::copy(&wal_path, derive_wal_path(&crash_path)).unwrap();
+    let mut recovered = SimpleFileKvStore::new(&crash_path).unwrap();
+    assert!(matches!(
+        recovered.put(key.clone(), b"reused".to_vec(), &tx, 3),
+        Err(OxidbError::Transaction(_))
+    ));
+    assert_eq!(recovered.get(&key, 0, &committed).unwrap(), Some(b"original".to_vec()));
+    assert_eq!(read(derive_wal_path(&crash_path)).unwrap(), wal_before);
+    drop(recovered);
+    store.persist().unwrap();
+    let checkpoint = read(&path).unwrap();
+    assert!(matches!(
+        store.put(key.clone(), b"reused".to_vec(), &tx, 3),
+        Err(OxidbError::Transaction(_))
+    ));
+    assert!(matches!(store.delete(&key, &tx, 4, &committed), Err(OxidbError::Transaction(_))));
+    assert!(matches!(
+        store.log_wal_entry(&WalEntry::TransactionRollback { lsn: 5, transaction_id: 1 }),
+        Err(OxidbError::Transaction(_))
+    ));
+    assert_eq!(store.get(&key, 0, &committed).unwrap(), Some(b"original".to_vec()));
+    assert!(!derive_wal_path(&path).exists());
+    assert_eq!(read(&path).unwrap(), checkpoint);
+}
+
+#[test]
+fn terminal_and_abandoned_wal_ids_remain_retired_on_recovery() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("retired.db");
+    let key = b"row".to_vec();
+    let tx1 = Transaction::new(TransactionId(1));
+    let tx2 = Transaction::new(TransactionId(2));
+    let committed = HashSet::new();
+    let mut store = SimpleFileKvStore::new(&path).unwrap();
+    store.put(key.clone(), b"rolled-back".to_vec(), &tx1, 1).unwrap();
+    store.log_wal_entry(&WalEntry::TransactionRollback { lsn: 2, transaction_id: 1 }).unwrap();
+    let wal = derive_wal_path(&path);
+    let before = read(&wal).unwrap();
+    assert!(matches!(
+        store.put(key.clone(), b"reused".to_vec(), &tx1, 3),
+        Err(OxidbError::Transaction(_))
+    ));
+    assert!(matches!(
+        store.log_wal_entry(&WalEntry::TransactionCommit { lsn: 4, transaction_id: 1 }),
+        Err(OxidbError::Transaction(_))
+    ));
+    assert_eq!(read(&wal).unwrap(), before);
+    store.put(key.clone(), b"abandoned".to_vec(), &tx2, 5).unwrap();
+    drop(store);
+    let mut reopened = SimpleFileKvStore::new(&path).unwrap();
+    assert_eq!(reopened.get(&key, 0, &committed).unwrap(), None);
+    let before = read(&wal).unwrap();
+    for tx in [tx1, tx2] {
+        assert!(matches!(
+            reopened.put(key.clone(), b"reused".to_vec(), &tx, 6),
+            Err(OxidbError::Transaction(_))
+        ));
+        assert!(matches!(
+            reopened
+                .log_wal_entry(&WalEntry::TransactionCommit { lsn: 7, transaction_id: tx.id.0 }),
+            Err(OxidbError::Transaction(_))
+        ));
+    }
+    assert_eq!(read(&wal).unwrap(), before);
+    reopened.put(key.clone(), b"fresh".to_vec(), &Transaction::new(TransactionId(3)), 8).unwrap();
+    reopened.log_wal_entry(&WalEntry::TransactionCommit { lsn: 9, transaction_id: 3 }).unwrap();
+    drop(reopened);
+    let recovered = SimpleFileKvStore::new(&path).unwrap();
+    assert_eq!(recovered.get(&key, 0, &HashSet::new()).unwrap(), Some(b"fresh".to_vec()));
+}
+
+#[test]
+fn invalid_wal_tail_preserves_readable_prefix_without_acknowledging_writes() {
+    for tail in [b"\xff".as_slice(), &[0x03, 0x05, 0x11][..]] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("tail.db");
+        let key = b"seed".to_vec();
+        let writer = WalWriter::new(&path);
+        writer
+            .log_entry(&WalEntry::Put {
+                lsn: 1,
+                transaction_id: 0,
+                key: key.clone(),
+                value: b"safe".to_vec(),
+            })
+            .unwrap();
+        let wal_path = derive_wal_path(&path);
+        let mut wal = OpenOptions::new().append(true).open(&wal_path).unwrap();
+        wal.write_all(tail).unwrap();
+        wal.sync_all().unwrap();
+        drop(wal);
+        let before = read(&wal_path).unwrap();
+        let mut store = SimpleFileKvStore::new(&path).unwrap();
+        assert_eq!(store.get(&key, 0, &HashSet::new()).unwrap(), Some(b"safe".to_vec()));
+        assert!(store
+            .put(b"new".to_vec(), b"lost".to_vec(), &Transaction::new(TransactionId(0)), 2)
+            .is_err());
+        assert!(store.persist().is_err());
+        drop(store);
+        assert_eq!(read(&wal_path).unwrap(), before);
+        assert!(!path.exists());
+        assert!(!path.with_extension("tmp").exists());
+    }
+}
+
+#[test]
+fn failed_wal_unlink_reports_checkpoint_failure_and_poisons_writer() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("unlink.db");
+    let key = b"row".to_vec();
+    let tx0 = Transaction::new(TransactionId(0));
+    let mut store = SimpleFileKvStore::new(&path).unwrap();
+    store.put(key.clone(), b"safe".to_vec(), &tx0, 1).unwrap();
+    let wal_path = derive_wal_path(&path);
+    let saved = dir.path().join("retained.wal");
+    std::fs::rename(&wal_path, &saved).unwrap();
+    std::fs::create_dir(&wal_path).unwrap();
+    assert!(store.persist().is_err());
+    assert!(store.put(key.clone(), b"not-written".to_vec(), &tx0, 2).is_err());
+    assert!(store.persist().is_err());
+    drop(store);
+    std::fs::remove_dir(&wal_path).unwrap();
+    std::fs::rename(&saved, &wal_path).unwrap();
+    let recovered = SimpleFileKvStore::new(&path).unwrap();
+    assert_eq!(recovered.get(&key, 0, &HashSet::new()).unwrap(), Some(b"safe".to_vec()));
 }

@@ -45,12 +45,8 @@ mod tests {
 
     #[test]
     fn test_lock_error_messages() {
-        // Create a mutex and poison it
         let mutex = Mutex::new(42);
-        let _guard = mutex.lock().unwrap();
-
-        // The error messages should be as expected
-        // Create a guard by locking the mutex
+        // The error owns its guard; the first assertion drops it before the next lock.
         let guard = mutex.lock().unwrap();
 
         assert_eq!(

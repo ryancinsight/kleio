@@ -266,13 +266,13 @@ fn test_filter_operator_nested_logical_ops() -> Result<(), OxidbError> {
 #[test]
 fn test_filter_unsupported_operator_in_compare() -> Result<(), OxidbError> {
     let mock_input = MockInputOperator::new(vec![vec![DataType::Integer(1)]]);
-    let predicate = compare_op(column(0), "IS NULL", literal(DataType::Null)); // IS NULL not directly supported by this op structure
+    let predicate = compare_op(column(0), "IS DISTINCT FROM", literal(DataType::Null));
     let mut filter_op = FilterOperator::new(Box::new(mock_input), predicate);
     let result: Result<Vec<Tuple>, OxidbError> = filter_op.execute()?.collect();
     assert!(result.is_err());
     match result.err().unwrap() {
         OxidbError::NotImplemented { feature } => {
-            assert!(feature.contains("Operator 'IS NULL' not implemented in CompareOp."))
+            assert!(feature.contains("Operator 'IS DISTINCT FROM' not implemented in CompareOp."))
         }
         e => assert!(false, "Expected NotImplemented error, got {:?}", e),
     }

@@ -2,7 +2,7 @@
 //!
 //! This example tests basic Oxidb functionality to ensure the database is working correctly.
 
-use oxidb::{Connection, QueryResult};
+use kleio::{Connection, QueryResult};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("=== Simple Oxidb Test ===\n");

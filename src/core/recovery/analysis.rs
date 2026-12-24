@@ -89,67 +89,21 @@ impl<'a> AnalysisPhase<'a> {
     /// This method scans the WAL from the last checkpoint (if any) to the end,
     /// building the transaction table and dirty page table.
     pub async fn analyze(&mut self) -> Result<AnalysisResult, RecoveryError> {
-        // Step 1: Find the last checkpoint
-        self.find_last_checkpoint().await?;
-
-        // Step 2: Initialize tables from checkpoint (if found)
-        self.initialize_from_checkpoint().await?;
-
-        // Step 3: Scan forward from checkpoint to end of log
-        self.scan_forward_from_checkpoint().await?;
-
-        // Step 4: Determine redo starting LSN
+        // A later incomplete checkpoint cannot invalidate the last complete
+        // one. Use the actual pair we decoded, never a second lookup by LSN.
+        self.result = AnalysisResult::new();
+        if let Some((_, LogRecord::CheckpointEnd { lsn, active_transactions, dirty_pages })) = self
+            .wal_reader
+            .find_last_checkpoint()
+            .map_err(|e| RecoveryError::WalError(e.to_string()))?
+        {
+            self.result.last_checkpoint_lsn = Some(lsn);
+            self.initialize_transaction_table_from_checkpoint(&active_transactions);
+            self.initialize_dirty_page_table_from_checkpoint(&dirty_pages);
+        }
+        self.scan_forward_from_checkpoint()?;
         self.determine_redo_lsn();
-
-        Ok(self.result.clone())
-    }
-
-    /// Finds the last checkpoint in the WAL.
-    async fn find_last_checkpoint(&mut self) -> Result<(), RecoveryError> {
-        match self.wal_reader.find_last_checkpoint() {
-            Ok(Some((_, checkpoint_end))) => {
-                // Extract LSN from the checkpoint end record
-                let checkpoint_lsn = match checkpoint_end {
-                    LogRecord::CheckpointEnd { lsn, .. } => lsn,
-                    _ => {
-                        return Err(RecoveryError::WalError(
-                            "Invalid checkpoint end record".to_string(),
-                        ))
-                    }
-                };
-                self.result.last_checkpoint_lsn = Some(checkpoint_lsn);
-            }
-            Ok(None) => {
-                // No checkpoint found, will scan from beginning
-                self.result.last_checkpoint_lsn = None;
-            }
-            Err(e) => {
-                return Err(RecoveryError::WalError(format!("Error finding last checkpoint: {e}")));
-            }
-        }
-        Ok(())
-    }
-
-    /// Initializes the transaction and dirty page tables from the last checkpoint.
-    async fn initialize_from_checkpoint(&mut self) -> Result<(), RecoveryError> {
-        if let Some(checkpoint_lsn) = self.result.last_checkpoint_lsn {
-            // Find the CheckpointEnd record that contains the table data
-            let records = self
-                .wal_reader
-                .read_all_records()
-                .map_err(|e| RecoveryError::WalError(format!("Failed to read records: {e}")))?;
-
-            for record in records {
-                if let LogRecord::CheckpointEnd { lsn, active_transactions, dirty_pages } = record {
-                    if lsn == checkpoint_lsn {
-                        self.initialize_transaction_table_from_checkpoint(&active_transactions);
-                        self.initialize_dirty_page_table_from_checkpoint(&dirty_pages);
-                        break;
-                    }
-                }
-            }
-        }
-        Ok(())
+        Ok(std::mem::take(&mut self.result))
     }
 
     /// Initializes the transaction table from checkpoint data.
@@ -171,17 +125,24 @@ impl<'a> AnalysisPhase<'a> {
     }
 
     /// Scans forward from the checkpoint (or beginning) to the end of the log.
-    async fn scan_forward_from_checkpoint(&mut self) -> Result<(), RecoveryError> {
+    fn scan_forward_from_checkpoint(&mut self) -> Result<(), RecoveryError> {
         let start_lsn = self.result.last_checkpoint_lsn.unwrap_or(0);
 
         let records = self
             .wal_reader
-            .read_all_records()
+            .iter_records()
             .map_err(|e| RecoveryError::WalError(format!("Failed to read records: {e}")))?;
 
-        for record in records {
+        let mut last = None;
+        for item in records {
+            let record = item.map_err(|e| RecoveryError::WalError(e.to_string()))?;
+            let lsn = record.lsn();
+            if last.is_some_and(|prior| prior >= lsn) {
+                return Err(RecoveryError::WalError("Ambiguous recovery LSN order".into()));
+            }
+            last = Some(lsn);
             // Only process records after the checkpoint
-            if self.get_record_lsn(&record) >= start_lsn {
+            if lsn >= start_lsn {
                 self.process_log_record(&record)?;
                 self.result.records_processed += 1;
             }
@@ -235,22 +196,6 @@ impl<'a> AnalysisPhase<'a> {
     fn determine_redo_lsn(&mut self) {
         // The redo LSN is the minimum recovery LSN from the dirty page table
         self.result.redo_lsn = self.result.dirty_page_table.min_recovery_lsn();
-    }
-
-    /// Extracts the LSN from a log record.
-    const fn get_record_lsn(&self, record: &LogRecord) -> Lsn {
-        match record {
-            LogRecord::BeginTransaction { lsn, .. }
-            | LogRecord::CommitTransaction { lsn, .. }
-            | LogRecord::AbortTransaction { lsn, .. }
-            | LogRecord::InsertRecord { lsn, .. }
-            | LogRecord::DeleteRecord { lsn, .. }
-            | LogRecord::UpdateRecord { lsn, .. }
-            | LogRecord::NewPage { lsn, .. }
-            | LogRecord::CompensationLogRecord { lsn, .. }
-            | LogRecord::CheckpointBegin { lsn, .. }
-            | LogRecord::CheckpointEnd { lsn, .. } => *lsn,
-        }
     }
 }
 
@@ -408,5 +353,24 @@ mod tests {
         // Transaction should be updated with new LSN
         let tx_info = result.transaction_table.get(&tx_id).unwrap();
         assert_eq!(tx_info.last_lsn, 12); // Updated by the UpdateRecord
+    }
+    #[tokio::test]
+    async fn interrupted_checkpoint_retains_the_last_complete_recovery_boundary() {
+        let page_id = PageId(42);
+        let tx_id = TransactionId(7);
+        let log = create_test_wal_with_records(vec![
+            LogRecord::CheckpointBegin { lsn: 10 },
+            LogRecord::CheckpointEnd {
+                lsn: 11,
+                active_transactions: vec![ActiveTransactionInfo { tx_id, last_lsn: 4 }],
+                dirty_pages: vec![DirtyPageInfo { page_id, recovery_lsn: 3 }],
+            },
+            LogRecord::CheckpointBegin { lsn: 12 },
+        ]);
+        let mut reader = WalReader::with_defaults(log.path());
+        let result = AnalysisPhase::new(&mut reader).analyze().await.unwrap();
+        assert_eq!(result.last_checkpoint_lsn, Some(11));
+        assert_eq!(result.redo_lsn, Some(3));
+        assert_eq!(result.transaction_table.get(&tx_id).unwrap().last_lsn, 4);
     }
 }

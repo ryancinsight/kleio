@@ -1,6 +1,7 @@
 use super::{ExecutionResult, QueryExecutor};
 use crate::core::common::OxidbError; // Changed
 use crate::core::storage::engine::traits::KeyValueStore;
+use crate::core::storage::engine::wal::WalEntry;
 use crate::core::transaction::{Transaction, UndoOperation}; // Removed TransactionState, adjusted path
 use std::collections::{HashMap, HashSet}; // Use super to refer to parent mod
 
@@ -8,13 +9,26 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
     /// Handles the BEGIN TRANSACTION command.
     /// Starts a new transaction using the transaction manager.
     pub(crate) fn handle_begin_transaction(&mut self) -> Result<ExecutionResult, OxidbError> {
-        self.transaction_manager.begin_transaction()?; // Use ? to handle the Result
+        if !self
+            .store
+            .read()
+            .map_err(|e| OxidbError::LockTimeout(format!("store read: {e}")))?
+            .supports_physical_decisions()
+        {
+            return Err(OxidbError::NotImplemented {
+                feature: "Explicit transactions require storage decision semantics".into(),
+            });
+        }
+        self.transaction_manager.begin_physical()?;
         Ok(ExecutionResult::Success)
     }
 
     /// Handles the COMMIT TRANSACTION command.
     /// Commits the currently active transaction, releasing its locks and making its changes permanent.
     pub(crate) fn handle_commit_transaction(&mut self) -> Result<ExecutionResult, OxidbError> {
+        if self.transaction_manager.current_active_transaction_id().is_some_and(|id| id.0 != 0) {
+            return self.finish_physical(true);
+        }
         // Changed
         if let Some(active_tx) = self.transaction_manager.get_active_transaction_mut() {
             let tx_id_to_release = active_tx.id;
@@ -43,6 +57,9 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
     /// Aborts the currently active transaction, reverting any changes made by it
     /// using the undo log and releasing its locks.
     pub(crate) fn handle_rollback_transaction(&mut self) -> Result<ExecutionResult, OxidbError> {
+        if self.physical_authority {
+            return self.finish_physical(false);
+        }
         // Changed
         let tx_id_to_release = if let Some(tx) = self.transaction_manager.get_active_transaction() {
             tx.id
@@ -50,6 +67,20 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
             return Err(OxidbError::NoActiveTransaction);
         };
 
+        let explicit_physical = tx_id_to_release.0 != 0;
+        if explicit_physical {
+            // Keep the connection and its locks unavailable on ambiguous I/O
+            // or later derived-index failure. Recovery owns the durable decision.
+            self.poisoned = true;
+            let marker = WalEntry::TransactionRollback {
+                lsn: self.log_manager.next_lsn(),
+                transaction_id: tx_id_to_release.0,
+            };
+            self.store
+                .write()
+                .map_err(|e| OxidbError::LockTimeout(format!("store write: {e}")))?
+                .log_wal_entry(&marker)?;
+        }
         // For rollback, the committed_ids set should be those transactions committed *before* this one.
         // The current transaction (tx_id_to_release) is NOT committed.
         let committed_ids_for_undo: HashSet<u64> = self
@@ -67,12 +98,14 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
                 "Mismatch in transaction ID during rollback prep"
             );
 
-            eprintln!("[QueryExecutor::handle_rollback_transaction] Rolling back TX ID: {:?}, Undo Log: {:?}", tx_id_to_release, active_tx.undo_log);
             let temp_transaction_for_undo = Transaction::new(tx_id_to_release);
 
             for undo_op in active_tx.undo_log.iter().rev() {
                 match undo_op {
                     UndoOperation::RevertInsert { key } => {
+                        if explicit_physical {
+                            continue;
+                        }
                         let lsn = self.log_manager.next_lsn();
                         self.store
                             .write()
@@ -85,6 +118,9 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
                             )?;
                     }
                     UndoOperation::RevertUpdate { key, old_value: _ } => {
+                        if explicit_physical {
+                            continue;
+                        }
                         // old_value is used for index, not directly here for store
                         let lsn = self.log_manager.next_lsn();
                         // This delete operation finds the version created by temp_transaction_for_undo (the transaction being rolled back)
@@ -103,6 +139,9 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
                             )?;
                     }
                     UndoOperation::RevertDelete { key, old_value } => {
+                        if explicit_physical {
+                            continue;
+                        }
                         let lsn = self.log_manager.next_lsn();
                         self.store
                             .write()
@@ -158,24 +197,59 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
             active_tx.undo_log.clear();
             active_tx.redo_log.clear();
 
-            // let lsn = self.log_manager.next_lsn(); // This LSN was for the store's WAL entry, now removed.
-            // Update prev_lsn of the transaction being rolled back.
-            // active_tx.prev_lsn = lsn; // DO NOT UPDATE prev_lsn here.
-            // TM::abort_transaction will use the existing active_tx.prev_lsn
-            // (set by the last data op) and then update it to the abort record's LSN.
-
-            // Physical WAL entry for rollback is removed.
-            // The TransactionManager's abort_transaction will log a LogRecord::AbortTransaction
-            // to the Transaction Manager's WAL.
-
-            self.lock_manager.release_locks(tx_id_to_release.0); // Pass u64 for release_locks
-            self.transaction_manager.abort_transaction().map_err(OxidbError::Io)?;
+            if explicit_physical {
+                self.transaction_manager.finish_physical_decision(tx_id_to_release, false)?;
+                self.lock_manager.release_locks(tx_id_to_release.0);
+                self.poisoned = false;
+            } else {
+                self.lock_manager.release_locks(tx_id_to_release.0);
+                self.transaction_manager.abort_transaction().map_err(OxidbError::Io)?;
+            }
             Ok(ExecutionResult::Success)
         } else {
             Err(OxidbError::NoActiveTransaction) // Changed
         }
     }
 
+    fn finish_physical(&mut self, committed: bool) -> Result<ExecutionResult, OxidbError> {
+        let tx = self
+            .transaction_manager
+            .current_active_transaction_id()
+            .ok_or(OxidbError::NoActiveTransaction)?;
+        // The candidate contains only transaction-visible canonical rows.
+        // Reject before writing a durable COMMIT, never after acknowledgment.
+        let candidate = if committed && self.decimal_catalog_mode {
+            match self.prepare_decimal_catalog(tx.0) {
+                Ok(candidate) => candidate,
+                Err(error) => {
+                    self.finish_physical(false)?;
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
+        let lsn = self.log_manager.allocate_physical::<true>()?;
+        let marker = if committed {
+            WalEntry::TransactionCommit { lsn, transaction_id: tx.0 }
+        } else {
+            WalEntry::TransactionRollback { lsn, transaction_id: tx.0 }
+        };
+        self.poisoned = true;
+        self.store
+            .write()
+            .map_err(|e| OxidbError::LockTimeout(format!("store write: {e}")))?
+            .log_wal_entry(&marker)?;
+        self.transaction_manager.finish_physical_decision(tx, committed)?;
+        if !committed {
+            self.rebuild_primary_indexes()?;
+        } else if self.decimal_catalog_mode {
+            self.decimal_catalog = candidate;
+        }
+        self.lock_manager.release_locks(tx.0);
+        self.poisoned = false;
+        Ok(ExecutionResult::Success)
+    }
     /// Handles the VACUUM command.
     /// Performs garbage collection on the key-value store, removing versions of data
     /// that are no longer visible to any active or future transactions, based on

@@ -1,4 +1,4 @@
-use oxidb::{Connection, OxidbError};
+use kleio::{Connection, OxidbError};
 use std::time::{Duration, Instant};
 
 fn main() -> Result<(), OxidbError> {
@@ -99,9 +99,9 @@ fn benchmark_query_performance() -> Result<(), OxidbError> {
         let result = conn.execute(sql)?;
         let duration = start.elapsed();
         let count = match result {
-            oxidb::QueryResult::Data(ds) => ds.row_count(),
-            oxidb::QueryResult::RowsAffected(n) => n as usize,
-            oxidb::QueryResult::Success => 0,
+            kleio::QueryResult::Data(ds) => ds.row_count(),
+            kleio::QueryResult::RowsAffected(n) => n as usize,
+            kleio::QueryResult::Success => 0,
         };
         println!("✓ {}: {} results in {:?}", name, count, duration);
     }
@@ -235,7 +235,7 @@ fn benchmark_concurrent_operations() -> Result<(), OxidbError> {
 
     // Verify data integrity
     let result = conn.execute("SELECT COUNT(*) as total FROM concurrent_test")?;
-    if let oxidb::QueryResult::Data(ds) = result {
+    if let kleio::QueryResult::Data(ds) = result {
         if let Some(row) = ds.rows.first() {
             println!("✓ Data integrity verified: {:?}", row);
         }

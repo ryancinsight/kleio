@@ -1,4 +1,4 @@
-use oxidb::{Connection, OxidbError};
+use kleio::{Connection, OxidbError};
 
 /// Advanced Integration Tests for Oxidb
 /// Tests complex scenarios combining multiple database features

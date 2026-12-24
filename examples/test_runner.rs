@@ -1,4 +1,4 @@
-use oxidb::{Connection, OxidbError, QueryResult};
+use kleio::{Connection, OxidbError, QueryResult};
 use std::time::Instant;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {

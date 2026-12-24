@@ -4,10 +4,10 @@
 //! This example demonstrates how to use both traditional retrieval and graph-based
 //! knowledge retrieval in a hybrid approach.
 
-use oxidb::core::rag::retriever::InMemoryRetriever;
-use oxidb::core::rag::{Document, KnowledgeNode};
-use oxidb::Connection;
-use oxidb::Value;
+use kleio::core::rag::retriever::InMemoryRetriever;
+use kleio::core::rag::{Document, KnowledgeNode};
+use kleio::Connection;
+use kleio::Value;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -98,7 +98,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Generate embedding for the document
         let embedding_dimension = 384;
         let embedding = generate_embedding(&doc.content, embedding_dimension);
-        let embedded_doc = doc.with_embedding(oxidb::core::rag::Embedding { vector: embedding });
+        let embedded_doc = doc.with_embedding(kleio::core::rag::Embedding { vector: embedding });
         embedded_docs.push(embedded_doc);
     }
 
@@ -209,14 +209,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("Products developed by TechCorp:");
     match result {
-        oxidb::QueryResult::Data(data) => {
+        kleio::QueryResult::Data(data) => {
             for row in &data.rows {
-                let name = match row.get(0).unwrap_or(&oxidb::Value::Null) {
-                    oxidb::Value::Text(s) => s,
+                let name = match row.get(0).unwrap_or(&kleio::Value::Null) {
+                    kleio::Value::Text(s) => s,
                     _ => "Unknown",
                 };
-                let desc = match row.get(1).unwrap_or(&oxidb::Value::Null) {
-                    oxidb::Value::Text(s) => s,
+                let desc = match row.get(1).unwrap_or(&kleio::Value::Null) {
+                    kleio::Value::Text(s) => s,
                     _ => "No description",
                 };
                 println!("  - {}: {}", name, desc);
@@ -237,14 +237,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     println!("\nAcquisitions:");
     match result {
-        oxidb::QueryResult::Data(data) => {
+        kleio::QueryResult::Data(data) => {
             for row in &data.rows {
-                let acquirer = match row.get(0).unwrap_or(&oxidb::Value::Null) {
-                    oxidb::Value::Text(s) => s,
+                let acquirer = match row.get(0).unwrap_or(&kleio::Value::Null) {
+                    kleio::Value::Text(s) => s,
                     _ => "Unknown",
                 };
-                let acquired = match row.get(1).unwrap_or(&oxidb::Value::Null) {
-                    oxidb::Value::Text(s) => s,
+                let acquired = match row.get(1).unwrap_or(&kleio::Value::Null) {
+                    kleio::Value::Text(s) => s,
                     _ => "Unknown",
                 };
                 println!("  - {} acquired {}", acquirer, acquired);

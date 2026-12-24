@@ -13,6 +13,13 @@ use crate::core::types::schema::Schema; // Ensure Schema is imported for Arc<Sch
 use std::collections::HashSet;
 use std::sync::Arc;
 
+/// Output required from an indexed row source.
+#[derive(Clone, Copy)]
+pub(super) enum ScanShape {
+    SqlRow,
+    MutationLocator,
+}
+
 impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S> {
     /// Extract the table name from a query plan node
     fn extract_table_name(&self, plan: &QueryPlanNode) -> Result<String, OxidbError> {
@@ -31,11 +38,51 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
         }
     }
 
+    /// Shared scan/primary-optimizer fallback for SQL mutations.
+    pub(super) fn build_mutation_select_plan(
+        &self,
+        table: &str,
+        condition: Option<&crate::core::query::commands::SqlConditionTree>,
+    ) -> Result<QueryPlanNode, OxidbError> {
+        use crate::core::query::sql::ast::{
+            SelectColumn, SelectStatement, Statement, TableReference,
+        };
+        let condition = condition
+            .map(|condition| {
+                super::select_execution::command_condition_tree_to_ast_condition_tree(
+                    condition, self,
+                )
+            })
+            .transpose()?;
+        let statement = Statement::Select(SelectStatement {
+            columns: vec![SelectColumn::Asterisk],
+            from_clause: TableReference { name: table.into(), alias: None },
+            joins: Vec::new(),
+            condition,
+            group_by: None,
+            having: None,
+            order_by: None,
+            limit: None,
+        });
+        let initial = self.optimizer.build_initial_plan(&statement)?;
+        self.optimizer.optimize_with_indexes(initial, &self.index_manager)
+    }
+
     pub(crate) fn build_execution_tree(
         &self,
         plan: QueryPlanNode,
         snapshot_id: u64,
         committed_ids: Arc<HashSet<u64>>,
+    ) -> Result<Box<dyn ExecutionOperator + Send + Sync>, OxidbError> {
+        self.build_tree(plan, snapshot_id, committed_ids, ScanShape::MutationLocator)
+    }
+
+    pub(super) fn build_tree(
+        &self,
+        plan: QueryPlanNode,
+        snapshot_id: u64,
+        committed_ids: Arc<HashSet<u64>>,
+        scan_shape: ScanShape,
     ) -> Result<Box<dyn ExecutionOperator + Send + Sync>, OxidbError> {
         match plan {
             QueryPlanNode::TableScan { table_name, alias: _ } => {
@@ -51,14 +98,15 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
                     snapshot_id,
                     committed_ids,
                 );
+                let operator = operator.with_snapshot_visibility();
                 Ok(Box::new(operator))
             }
-            QueryPlanNode::IndexScan { index_name, table_name: _, alias: _, scan_condition } => {
+            QueryPlanNode::IndexScan { index_name, table_name, alias: _, scan_condition } => {
                 let simple_predicate = scan_condition.ok_or_else(|| {
                     OxidbError::SqlParsing("IndexScan requires a scan condition".to_string())
                 })?;
-                let scan_value_dt = simple_predicate.value;
-                let serialized_scan_value = serialize_data_type(&scan_value_dt)?;
+                let scan_value_dt = &simple_predicate.value;
+                let serialized_scan_value = serialize_data_type(scan_value_dt)?;
                 let operator = IndexScanOperator::new(
                     self.store.clone(),
                     self.index_manager.clone(),
@@ -67,12 +115,19 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
                     snapshot_id,
                     committed_ids,
                 );
+                let operator = operator.with_sql_schema(
+                    self.get_table_schema(&table_name)?
+                        .ok_or_else(|| OxidbError::TableNotFound(table_name.clone()))?,
+                    table_name,
+                    simple_predicate,
+                    matches!(scan_shape, ScanShape::SqlRow),
+                );
                 Ok(Box::new(operator))
             }
             QueryPlanNode::Filter { input, predicate } => {
                 // First build the input operator
                 let input_operator =
-                    self.build_execution_tree(*input.clone(), snapshot_id, committed_ids)?;
+                    self.build_tree(*input.clone(), snapshot_id, committed_ids, scan_shape)?;
 
                 // Try to extract table name and get schema
                 // If the input is a projection, we need to handle column mapping differently
@@ -108,7 +163,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
             }
             QueryPlanNode::Project { input, columns } => {
                 let input_operator =
-                    self.build_execution_tree(*input.clone(), snapshot_id, committed_ids)?;
+                    self.build_tree(*input.clone(), snapshot_id, committed_ids, scan_shape)?;
 
                 let mut column_indices = Vec::new();
                 if columns.len() == 1 && columns[0] == "*" {
@@ -136,20 +191,16 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
             }
             QueryPlanNode::NestedLoopJoin { left, right, join_predicate } => {
                 let left_operator =
-                    self.build_execution_tree(*left, snapshot_id, committed_ids.clone())?;
+                    self.build_tree(*left, snapshot_id, committed_ids.clone(), scan_shape)?;
                 let right_operator =
-                    self.build_execution_tree(*right, snapshot_id, committed_ids)?;
+                    self.build_tree(*right, snapshot_id, committed_ids, scan_shape)?;
                 let operator =
                     NestedLoopJoinOperator::new(left_operator, right_operator, join_predicate);
                 Ok(Box::new(operator))
             }
             QueryPlanNode::DeleteNode { input, table_name } => {
                 let input_operator =
-                    self.build_execution_tree(*input, snapshot_id, committed_ids.clone())?;
-
-                // Placeholder for primary_key_column_index.
-                // A robust solution would fetch this from schema.
-                let primary_key_column_index = 0;
+                    self.build_tree(*input, snapshot_id, committed_ids.clone(), ScanShape::SqlRow)?;
 
                 let schema_arc: Arc<Schema> =
                     self.get_table_schema(&table_name)?.ok_or_else(|| {
@@ -158,6 +209,10 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
                         ))
                     })?;
 
+                let primary_key_column_index =
+                    schema_arc.columns.iter().position(|col| col.is_primary_key).ok_or_else(
+                        || OxidbError::Storage("DELETE requires a primary key".into()),
+                    )?;
                 // Call DeleteOperator::new with 8 individual arguments, matching the signature
                 // reportedly now in src/core/execution/operators/delete.rs
                 let delete_operator = crate::core::execution::operators::DeleteOperator::new(
@@ -181,7 +236,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
                     .ok_or_else(|| OxidbError::TableNotFound(table_name.clone()))?;
 
                 let input_operator =
-                    self.build_execution_tree(*input, snapshot_id, committed_ids)?;
+                    self.build_tree(*input, snapshot_id, committed_ids, scan_shape)?;
 
                 // Convert optimizer AggregateSpec to execution AggregateSpec
                 let exec_aggregates = aggregates

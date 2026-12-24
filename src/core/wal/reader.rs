@@ -10,7 +10,9 @@
 // [4-byte length (big-endian)][serialized LogRecord][4-byte length][serialized LogRecord]...
 
 use std::fs::File;
-use std::io::{BufReader, Error as IoError, ErrorKind as IoErrorKind, Read};
+use std::io::{
+    BufRead, BufReader, Error as IoError, ErrorKind as IoErrorKind, Read, Seek, SeekFrom,
+};
 use std::path::{Path, PathBuf};
 
 use crate::core::common::types::Lsn;
@@ -78,6 +80,7 @@ pub struct WalRecordIterator {
     config: WalReaderConfig,
     last_lsn: Option<Lsn>,
     records_read: usize,
+    frame_size: u64,
 }
 
 impl WalRecordIterator {
@@ -101,7 +104,7 @@ impl WalRecordIterator {
         let file = File::open(path).map_err(WalReaderError::Io)?;
         let reader = BufReader::with_capacity(config.buffer_size, file);
 
-        Ok(Self { reader, config, last_lsn: None, records_read: 0 })
+        Ok(Self { reader, config, last_lsn: None, records_read: 0, frame_size: 0 })
     }
 
     /// Get the number of records read so far
@@ -120,12 +123,21 @@ impl WalRecordIterator {
     /// - Unexpected end of file during record reading
     pub fn next_record(&mut self) -> Result<Option<LogRecord>, WalReaderError> {
         // Read the 4-byte length prefix
+        // Only a boundary at EOF is clean. Never append compensations
+        // behind a partially persisted length prefix.
+        loop {
+            match self.reader.fill_buf() {
+                Ok([]) => return Ok(None),
+                Ok(_) => break,
+                Err(e) if e.kind() == IoErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
         let mut length_bytes = [0u8; 4];
         match self.reader.read_exact(&mut length_bytes) {
             Ok(()) => {}
             Err(e) if e.kind() == IoErrorKind::UnexpectedEof => {
-                // End of file reached
-                return Ok(None);
+                return Err(WalReaderError::UnexpectedEof);
             }
             Err(e) => return Err(WalReaderError::Io(e)),
         }
@@ -155,7 +167,7 @@ impl WalRecordIterator {
 
         // Validate LSN ordering if enabled
         if self.config.validate_lsn_ordering {
-            let current_lsn = Self::extract_lsn(&log_record);
+            let current_lsn = log_record.lsn();
             if let Some(last_lsn) = self.last_lsn {
                 if current_lsn < last_lsn {
                     return Err(WalReaderError::LsnOrderingViolation {
@@ -168,23 +180,8 @@ impl WalRecordIterator {
         }
 
         self.records_read = self.records_read.saturating_add(1);
+        self.frame_size = 4 + u64::from(record_length);
         Ok(Some(log_record))
-    }
-
-    /// Extract LSN from a log record
-    const fn extract_lsn(record: &LogRecord) -> Lsn {
-        match record {
-            LogRecord::BeginTransaction { lsn, .. }
-            | LogRecord::CommitTransaction { lsn, .. }
-            | LogRecord::AbortTransaction { lsn, .. }
-            | LogRecord::InsertRecord { lsn, .. }
-            | LogRecord::DeleteRecord { lsn, .. }
-            | LogRecord::UpdateRecord { lsn, .. }
-            | LogRecord::NewPage { lsn, .. }
-            | LogRecord::CompensationLogRecord { lsn, .. }
-            | LogRecord::CheckpointBegin { lsn, .. }
-            | LogRecord::CheckpointEnd { lsn, .. } => *lsn,
-        }
     }
 }
 
@@ -197,6 +194,34 @@ impl Iterator for WalRecordIterator {
             Ok(None) => None,
             Err(e) => Some(Err(e)),
         }
+    }
+}
+
+/// Random access to a validated prefix under exclusive recovery ownership.
+/// Only (LSN, byte offset) pairs survive the scan. Row images are read on
+/// demand from the same open file, even if undo appends additional records.
+pub(crate) struct WalRecordIndex {
+    input: WalRecordIterator,
+    offsets: Vec<(Lsn, u64)>,
+}
+
+impl WalRecordIndex {
+    pub(crate) fn last_lsn(&self) -> Option<Lsn> {
+        self.offsets.last().map(|entry| entry.0)
+    }
+
+    pub(crate) fn get(&mut self, lsn: Lsn) -> Result<LogRecord, WalReaderError> {
+        let index = self
+            .offsets
+            .binary_search_by_key(&lsn, |entry| entry.0)
+            .map_err(|_| WalReaderError::Deserialization("Missing recovery LSN".into()))?;
+        self.input.reader.seek(SeekFrom::Start(self.offsets[index].1))?;
+        self.input.last_lsn = None;
+        let record = self.input.next_record()?.ok_or(WalReaderError::UnexpectedEof)?;
+        if record.lsn() != lsn {
+            return Err(WalReaderError::Deserialization("Recovery log changed".into()));
+        }
+        Ok(record)
     }
 }
 
@@ -221,6 +246,22 @@ impl WalReader {
     /// Create an iterator over all records in the WAL file
     pub fn iter_records(&self) -> Result<WalRecordIterator, WalReaderError> {
         WalRecordIterator::new(&self.wal_file_path, self.config)
+    }
+
+    pub(crate) fn recovery_index(&self) -> Result<WalRecordIndex, WalReaderError> {
+        let mut index = WalRecordIndex { input: self.iter_records()?, offsets: Vec::new() };
+        let mut position = 0_u64;
+        while let Some(record) = index.input.next_record()? {
+            let lsn = record.lsn();
+            if index.last_lsn().is_some_and(|previous| previous >= lsn) {
+                return Err(WalReaderError::Deserialization("Ambiguous recovery LSN order".into()));
+            }
+            index.offsets.push((lsn, position));
+            position = position
+                .checked_add(index.input.frame_size)
+                .ok_or(WalReaderError::UnexpectedEof)?;
+        }
+        Ok(index)
     }
 
     /// Read all records from the WAL file into a vector
@@ -273,29 +314,20 @@ impl WalReader {
     /// - Record parsing fails
     /// - I/O errors occur during file operations
     pub fn find_last_checkpoint(&self) -> Result<Option<(LogRecord, LogRecord)>, WalReaderError> {
-        let mut last_checkpoint_begin: Option<LogRecord> = None;
-        let mut last_checkpoint_end: Option<LogRecord> = None;
-        let mut iterator = self.iter_records()?;
-
-        while let Some(record) = iterator.next_record()? {
-            match &record {
-                LogRecord::CheckpointBegin { .. } => {
-                    last_checkpoint_begin = Some(record);
-                    last_checkpoint_end = None; // Reset end until we find the matching end
-                }
-                LogRecord::CheckpointEnd { .. } => {
-                    if last_checkpoint_begin.is_some() {
-                        last_checkpoint_end = Some(record);
+        let mut pending = None;
+        let mut complete = None;
+        for item in self.iter_records()? {
+            match item? {
+                begin @ LogRecord::CheckpointBegin { .. } => pending = Some(begin),
+                end @ LogRecord::CheckpointEnd { .. } => {
+                    if let Some(begin) = pending.take() {
+                        complete = Some((begin, end));
                     }
                 }
                 _ => {}
             }
         }
-
-        match (last_checkpoint_begin, last_checkpoint_end) {
-            (Some(begin), Some(end)) => Ok(Some((begin, end))),
-            _ => Ok(None),
-        }
+        Ok(complete)
     }
 
     /// Get comprehensive statistics about the WAL file.
@@ -658,5 +690,23 @@ mod tests {
 
         let checkpoint = reader.find_last_checkpoint().expect("Failed to search for checkpoint");
         assert!(checkpoint.is_none());
+    }
+
+    #[test]
+    fn recovery_index_reads_nonadjacent_frames_in_reverse_and_rejects_missing_lsns() {
+        let (file, expected) = create_test_wal_file();
+        let reader =
+            WalReader::new(file.path(), WalReaderConfig { buffer_size: 3, ..Default::default() });
+        let mut index = reader.recovery_index().unwrap();
+        assert_eq!(index.last_lsn(), Some(4));
+        for n in [4, 2, 1, 3, 1, 4] {
+            assert_eq!(index.get(n as u64).unwrap(), expected[n - 1]);
+        }
+        assert!(index.get(5).is_err());
+        assert_eq!(index.offsets.len(), 4);
+        let mut writer = WalWriter::new(file.path().to_owned(), WalWriterConfig::default());
+        writer.add_record(&expected[3]).unwrap();
+        writer.flush().unwrap();
+        assert!(reader.recovery_index().is_err());
     }
 }

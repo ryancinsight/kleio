@@ -5,13 +5,22 @@ use crate::core::query::sql::tokenizer::Token;
 pub struct SqlParser {
     pub(super) tokens: Vec<Token>, // pub(super) for access from statement.rs and expression.rs
     pub(super) current: usize,     // pub(super)
+    pub(super) decimal_profile: bool,
     pub(super) parameter_count: u32, // Track parameter placeholders for indexing
 }
 
 impl SqlParser {
     #[must_use]
     pub const fn new(tokens: Vec<Token>) -> Self {
-        Self { tokens, current: 0, parameter_count: 0 }
+        Self { tokens, current: 0, decimal_profile: false, parameter_count: 0 }
+    }
+
+    pub(crate) const fn new_decimal_profile(tokens: Vec<Token>) -> Self {
+        Self { tokens, current: 0, decimal_profile: true, parameter_count: 0 }
+    }
+
+    pub(crate) const fn parameter_count(&self) -> usize {
+        self.parameter_count as usize
     }
 
     pub(super) const fn current_token_pos(&self) -> usize {

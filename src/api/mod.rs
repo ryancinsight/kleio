@@ -6,7 +6,10 @@
 mod connection;
 pub mod types;
 
-pub use connection::Connection;
+pub use connection::{
+    CommittedSnapshot, Connection, DecimalIndexSnapshot, LegacyMigrationReceipt,
+    VendorMigrationReceipt,
+};
 pub use types::{QueryResult, Row};
 
 // Re-export core types that users need

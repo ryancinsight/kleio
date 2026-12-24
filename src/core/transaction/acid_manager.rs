@@ -11,9 +11,8 @@ use crate::core::types::TransactionId;
 use crate::core::wal::log_manager::LogManager;
 use crate::core::wal::log_record::LogRecord;
 use crate::core::wal::writer::WalWriter;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
-use std::time::Instant;
 
 /// ACID Transaction Manager
 /// Follows SOLID's Single Responsibility Principle - manages ACID properties
@@ -29,16 +28,11 @@ pub struct AcidTransactionManager {
 
     /// Active transactions with their metadata
     active_transactions: Arc<RwLock<HashMap<TransactionId, TransactionMetadata>>>,
-
-    /// Deadlock detector
-    deadlock_detector: Arc<Mutex<DeadlockDetector>>,
 }
 
 /// Metadata for active transactions
 #[derive(Debug, Clone)]
 struct TransactionMetadata {
-    pub start_time: Instant,
-    pub locks_held: HashSet<String>,
     pub modifications: Vec<Modification>,
     pub isolation_level: IsolationLevel,
 }
@@ -61,71 +55,6 @@ pub enum IsolationLevel {
     Serializable,
 }
 
-/// Deadlock detection and resolution
-#[derive(Debug)]
-struct DeadlockDetector {
-    wait_for_graph: HashMap<TransactionId, HashSet<TransactionId>>,
-}
-
-impl DeadlockDetector {
-    fn new() -> Self {
-        Self { wait_for_graph: HashMap::new() }
-    }
-
-    fn add_wait_for(&mut self, waiting_tx: TransactionId, holding_tx: TransactionId) {
-        self.wait_for_graph.entry(waiting_tx).or_default().insert(holding_tx);
-    }
-
-    fn remove_transaction(&mut self, tx_id: TransactionId) {
-        self.wait_for_graph.remove(&tx_id);
-        for dependencies in self.wait_for_graph.values_mut() {
-            dependencies.remove(&tx_id);
-        }
-    }
-
-    fn detect_cycle(&self) -> Option<Vec<TransactionId>> {
-        for &start_tx in self.wait_for_graph.keys() {
-            if let Some(cycle) =
-                self.dfs_cycle_detection(start_tx, &mut HashSet::new(), &mut Vec::new())
-            {
-                return Some(cycle);
-            }
-        }
-        None
-    }
-
-    fn dfs_cycle_detection(
-        &self,
-        current: TransactionId,
-        visited: &mut HashSet<TransactionId>,
-        path: &mut Vec<TransactionId>,
-    ) -> Option<Vec<TransactionId>> {
-        if path.contains(&current) {
-            // Found cycle
-            let cycle_start = path.iter().position(|&tx| tx == current).unwrap();
-            return Some(path[cycle_start..].to_vec());
-        }
-
-        if visited.contains(&current) {
-            return None;
-        }
-
-        visited.insert(current);
-        path.push(current);
-
-        if let Some(dependencies) = self.wait_for_graph.get(&current) {
-            for &next_tx in dependencies {
-                if let Some(cycle) = self.dfs_cycle_detection(next_tx, visited, path) {
-                    return Some(cycle);
-                }
-            }
-        }
-
-        path.pop();
-        None
-    }
-}
-
 impl AcidTransactionManager {
     /// Create a new ACID transaction manager
     #[must_use]
@@ -138,7 +67,6 @@ impl AcidTransactionManager {
             lock_manager: Arc::new(Mutex::new(LockManager::new())),
             log_manager,
             active_transactions: Arc::new(RwLock::new(HashMap::new())),
-            deadlock_detector: Arc::new(Mutex::new(DeadlockDetector::new())),
         }
     }
 
@@ -155,12 +83,7 @@ impl AcidTransactionManager {
         let tx_id = transaction.id;
 
         // Record transaction metadata
-        let metadata = TransactionMetadata {
-            start_time: Instant::now(),
-            locks_held: HashSet::new(),
-            modifications: Vec::new(),
-            isolation_level,
-        };
+        let metadata = TransactionMetadata { modifications: Vec::new(), isolation_level };
 
         self.active_transactions.write().unwrap().insert(tx_id, metadata);
 
@@ -174,65 +97,23 @@ impl AcidTransactionManager {
         Ok(tx_id)
     }
 
-    /// Acquire a lock for a transaction
+    /// Try to grant a lock for an active transaction without waiting on a conflicting holder.
+    ///
+    /// An incompatible grant returns `LockConflict`; no waiter remains registered after return.
     pub fn acquire_lock(
         &self,
         tx_id: TransactionId,
         resource: &str,
         lock_mode: LockMode,
     ) -> Result<(), OxidbError> {
+        // Serialize the active-state check and grant with lock release at finish.
         let mut lock_manager = self.lock_manager.lock().unwrap();
-        let mut deadlock_detector = self.deadlock_detector.lock().unwrap();
-
-        // Check for potential deadlock
-        if let Some(holder) = lock_manager.get_lock_holder(resource) {
-            if holder != tx_id.0 {
-                deadlock_detector.add_wait_for(tx_id, TransactionId(holder));
-
-                if let Some(cycle) = deadlock_detector.detect_cycle() {
-                    // Deadlock detected - abort the youngest transaction
-                    let victim = cycle
-                        .iter()
-                        .min_by_key(|&&tx| {
-                            self.active_transactions
-                                .read()
-                                .unwrap()
-                                .get(&tx)
-                                .map_or(Instant::now(), |meta| meta.start_time)
-                        })
-                        .copied()
-                        .unwrap_or(tx_id);
-
-                    return Err(OxidbError::DeadlockDetected(format!(
-                        "Transaction {victim:?} aborted due to deadlock"
-                    )));
-                }
-            }
+        if !self.active_transactions.read().unwrap().contains_key(&tx_id) {
+            return Err(OxidbError::TransactionNotFound(format!(
+                "Transaction {tx_id:?} not found"
+            )));
         }
-
-        // Acquire the lock
-        let key_bytes = resource.as_bytes().to_vec();
-        if lock_manager.acquire_lock(tx_id.0, &key_bytes, lock_mode).is_ok() {
-            // Update transaction metadata
-            if let Ok(mut active_txs) = self.active_transactions.write() {
-                if let Some(metadata) = active_txs.get_mut(&tx_id) {
-                    metadata.locks_held.insert(resource.to_string());
-                }
-            }
-
-            // Remove from wait-for graph
-            deadlock_detector.remove_transaction(tx_id);
-            Ok(())
-        } else {
-            Err(OxidbError::LockTimeout(format!(
-                "Could not acquire {} lock on {}",
-                match lock_mode {
-                    LockMode::Shared => "shared",
-                    LockMode::Exclusive => "exclusive",
-                },
-                resource
-            )))
-        }
+        lock_manager.acquire_lock(tx_id.0, &resource.as_bytes().to_vec(), lock_mode)
     }
 
     /// Record a modification for potential rollback
@@ -285,15 +166,10 @@ impl AcidTransactionManager {
         // Commit the transaction
         let mut tx_manager = self.transaction_manager.lock().unwrap();
         tx_manager
-            .commit_transaction()
+            .commit_transaction_by_id(tx_id)
             .map_err(|e| OxidbError::Transaction(format!("Failed to commit transaction: {e}")))?;
 
-        // Release all locks
-        self.lock_manager.lock().unwrap().release_locks(tx_id.0);
-
-        // Clean up metadata
-        self.active_transactions.write().unwrap().remove(&tx_id);
-        self.deadlock_detector.lock().unwrap().remove_transaction(tx_id);
+        self.finish_lock_ownership(tx_id);
 
         Ok(())
     }
@@ -320,17 +196,19 @@ impl AcidTransactionManager {
         // Abort the transaction
         let mut tx_manager = self.transaction_manager.lock().unwrap();
         tx_manager
-            .abort_transaction()
+            .abort_transaction_by_id(tx_id)
             .map_err(|e| OxidbError::Transaction(format!("Failed to abort transaction: {e}")))?;
 
-        // Release all locks
-        self.lock_manager.lock().unwrap().release_locks(tx_id.0);
-
-        // Clean up metadata
-        self.active_transactions.write().unwrap().remove(&tx_id);
-        self.deadlock_detector.lock().unwrap().remove_transaction(tx_id);
+        self.finish_lock_ownership(tx_id);
 
         Ok(())
+    }
+
+    fn finish_lock_ownership(&self, tx_id: TransactionId) {
+        // Match acquire_lock and can_read: lock manager before active metadata.
+        let mut lock_manager = self.lock_manager.lock().unwrap();
+        self.active_transactions.write().unwrap().remove(&tx_id);
+        lock_manager.release_locks(tx_id.0);
     }
 
     /// Undo a specific modification during transaction rollback
@@ -376,76 +254,25 @@ impl AcidTransactionManager {
         }
     }
 
-    /// Check if a transaction can read a value based on isolation level
-    /// This is critical for maintaining ACID Isolation guarantees
+    /// Check read-lock eligibility for an active transaction.
+    ///
+    /// A successful check does not grant a lock, select a visible row version, or
+    /// ensure repeatable reads or serializability.
     #[must_use]
     pub fn can_read(&self, tx_id: TransactionId, resource: &str) -> bool {
-        let active_txs = self.active_transactions.read().unwrap();
-        if let Some(metadata) = active_txs.get(&tx_id) {
-            match metadata.isolation_level {
-                IsolationLevel::ReadUncommitted => {
-                    // Can read even uncommitted data - lowest isolation level
-                    // Still check if resource is locked for writing by another transaction
-                    let lock_manager = self.lock_manager.lock().unwrap();
-                    if let Some(holder) = lock_manager.get_lock_holder(resource) {
-                        // If another transaction holds an exclusive lock, we can't read
-                        holder == tx_id.0
-                    } else {
-                        true
-                    }
-                }
-                IsolationLevel::ReadCommitted => {
-                    // Can only read committed data
-                    let lock_manager = self.lock_manager.lock().unwrap();
-                    if let Some(holder) = lock_manager.get_lock_holder(resource) {
-                        // If another transaction holds an exclusive lock, the data is uncommitted
-                        // We can only read if we hold the lock ourselves
-                        holder == tx_id.0
-                    } else {
-                        // No exclusive lock means data is committed and readable
-                        true
-                    }
-                }
-                IsolationLevel::RepeatableRead => {
-                    // Must ensure repeatable reads - once we read a value, it can't change
-                    let lock_manager = self.lock_manager.lock().unwrap();
-
-                    // Check if we already hold a shared lock on this resource
-                    if let Some(holder) = lock_manager.get_lock_holder(resource) {
-                        if holder == tx_id.0 {
-                            // We hold the lock, can read
-                            return true;
-                        }
-                        // Another transaction holds exclusive lock, can't read
-                        return false;
-                    }
-
-                    // Try to acquire a shared lock to ensure repeatability
-                    // In a real implementation, this would be more sophisticated
-                    // For now, allow read if no conflicting locks exist
-                    true
-                }
-                IsolationLevel::Serializable => {
-                    // Strictest isolation - must prevent phantom reads
-                    let lock_manager = self.lock_manager.lock().unwrap();
-
-                    // Check for any conflicting locks
-                    if let Some(holder) = lock_manager.get_lock_holder(resource) {
-                        if holder != tx_id.0 {
-                            // Another transaction has a lock, potential serialization conflict
-                            eprintln!("SERIALIZABLE: Read blocked due to lock held by transaction {holder}");
-                            return false;
-                        }
-                    }
-
-                    // In a full implementation, we would also check for phantom reads
-                    // by examining range locks and predicate locks
-                    true
-                }
+        // Match acquire_lock's order: lock manager before active metadata.
+        let lock_manager = self.lock_manager.lock().unwrap();
+        let active = self.active_transactions.read().unwrap();
+        let Some(level) = active.get(&tx_id).map(|metadata| metadata.isolation_level) else {
+            return false;
+        };
+        match level {
+            IsolationLevel::ReadUncommitted
+            | IsolationLevel::ReadCommitted
+            | IsolationLevel::RepeatableRead
+            | IsolationLevel::Serializable => {
+                lock_manager.can_acquire(tx_id.0, resource.as_bytes(), LockMode::Shared)
             }
-        } else {
-            // Transaction not found - cannot read
-            false
         }
     }
 }
@@ -482,15 +309,136 @@ mod tests {
     }
 
     #[test]
-    fn test_deadlock_detection() {
-        let mut detector = DeadlockDetector::new();
+    fn read_eligibility_respects_granted_lock_modes() {
+        let temp = tempfile::tempdir().unwrap();
+        let wal = WalWriter::new(temp.path().join("read-locks.wal"), Default::default());
+        let manager = AcidTransactionManager::new(wal, Arc::new(LogManager::new()));
+        let owner = manager.begin_transaction(IsolationLevel::ReadCommitted).unwrap();
+        let levels = [
+            IsolationLevel::ReadUncommitted,
+            IsolationLevel::ReadCommitted,
+            IsolationLevel::RepeatableRead,
+            IsolationLevel::Serializable,
+        ];
+        let readers = levels.map(|level| manager.begin_transaction(level).unwrap());
+        manager.acquire_lock(owner, "shared-row", LockMode::Shared).unwrap();
+        manager.acquire_lock(owner, "exclusive-row", LockMode::Exclusive).unwrap();
 
-        detector.add_wait_for(TransactionId(1), TransactionId(2));
-        detector.add_wait_for(TransactionId(2), TransactionId(1));
+        for (reader, level) in readers.into_iter().zip(levels) {
+            assert!(manager.can_read(reader, "unlocked-row"), "{level:?}");
+            assert!(manager.can_read(reader, "shared-row"), "{level:?}");
+            manager.acquire_lock(reader, "shared-row", LockMode::Shared).unwrap();
+            assert!(!manager.can_read(reader, "exclusive-row"), "{level:?}");
+        }
+        assert!(manager.can_read(owner, "exclusive-row"));
+        assert!(!manager.can_read(TransactionId(u64::MAX), "unlocked-row"));
+    }
 
-        // Should detect the cycle
-        let cycle = detector.detect_cycle();
-        assert!(cycle.is_some());
-        assert_eq!(cycle.unwrap().len(), 2);
+    #[test]
+    fn completing_older_transaction_keeps_current_transaction_and_its_lock() {
+        let temp = tempfile::tempdir().unwrap();
+        let wal = WalWriter::new(temp.path().join("by-id.wal"), Default::default());
+        let manager = AcidTransactionManager::new(wal, Arc::new(LogManager::new()));
+        for commit in [true, false] {
+            let older = manager.begin_transaction(IsolationLevel::ReadCommitted).unwrap();
+            let current = manager.begin_transaction(IsolationLevel::ReadCommitted).unwrap();
+            manager.acquire_lock(older, "older", LockMode::Exclusive).unwrap();
+            manager.acquire_lock(current, "current", LockMode::Exclusive).unwrap();
+            if commit {
+                manager.commit_transaction(older).unwrap();
+            } else {
+                manager.abort_transaction(older).unwrap();
+            }
+            {
+                let core = manager.transaction_manager.lock().unwrap();
+                assert_eq!(core.current_active_transaction_id(), Some(current));
+                assert_eq!(core.is_committed(older), commit);
+                assert!(!core.is_committed(current));
+            }
+            assert!(manager.can_read(current, "older"));
+            assert!(!manager.can_read(older, "older"));
+            let observer = manager.begin_transaction(IsolationLevel::ReadCommitted).unwrap();
+            assert!(!manager.can_read(observer, "current"));
+            manager.abort_transaction(observer).unwrap();
+            manager.abort_transaction(current).unwrap();
+        }
+    }
+
+    #[test]
+    fn committing_out_of_order_keeps_both_ids_visible() {
+        let temp = tempfile::tempdir().unwrap();
+        let wal = WalWriter::new(temp.path().join("out-of-order.wal"), Default::default());
+        let manager = AcidTransactionManager::new(wal, Arc::new(LogManager::new()));
+        let older = manager.begin_transaction(IsolationLevel::ReadCommitted).unwrap();
+        let newer = manager.begin_transaction(IsolationLevel::ReadCommitted).unwrap();
+        manager.commit_transaction(newer).unwrap();
+        manager.commit_transaction(older).unwrap();
+        let core = manager.transaction_manager.lock().unwrap();
+        assert_eq!(core.current_active_transaction_id(), None);
+        assert!(core.is_committed(older));
+        assert!(core.is_committed(newer));
+    }
+
+    #[test]
+    fn fail_fast_conflicts_do_not_create_waiters() {
+        let temp = tempfile::tempdir().unwrap();
+        let wal = WalWriter::new(temp.path().join("nowait.wal"), Default::default());
+        let manager = AcidTransactionManager::new(wal, Arc::new(LogManager::new()));
+        let left = manager.begin_transaction(IsolationLevel::ReadCommitted).unwrap();
+        let right = manager.begin_transaction(IsolationLevel::ReadCommitted).unwrap();
+        manager.acquire_lock(left, "left", LockMode::Exclusive).unwrap();
+        manager.acquire_lock(right, "right", LockMode::Exclusive).unwrap();
+
+        assert!(manager.acquire_lock(left, "right", LockMode::Exclusive).is_err());
+        let opposite = manager.acquire_lock(right, "left", LockMode::Exclusive);
+        assert!(matches!(opposite, Err(OxidbError::LockConflict { .. })), "{opposite:?}");
+        let retry = manager.acquire_lock(left, "right", LockMode::Exclusive);
+        assert!(matches!(retry, Err(OxidbError::LockConflict { .. })), "{retry:?}");
+        assert!(manager.can_read(left, "left"));
+        assert!(manager.can_read(right, "right"));
+    }
+
+    #[test]
+    fn fail_fast_grants_cannot_outlive_commit_or_abort() {
+        let temp = tempfile::tempdir().unwrap();
+        let wal = WalWriter::new(temp.path().join("finish.wal"), Default::default());
+        let manager = AcidTransactionManager::new(wal, Arc::new(LogManager::new()));
+        assert!(matches!(
+            manager.acquire_lock(TransactionId(u64::MAX), "row", LockMode::Exclusive),
+            Err(OxidbError::TransactionNotFound(_))
+        ));
+
+        for commit in [true, false] {
+            let owner = manager.begin_transaction(IsolationLevel::ReadCommitted).unwrap();
+            // Concurrent calls need not acquire the mutex in either particular order.
+            // The owner may win a grant, but that grant cannot survive transaction finish.
+            let barrier = std::sync::Barrier::new(2);
+            std::thread::scope(|scope| {
+                let grant = scope.spawn(|| {
+                    barrier.wait();
+                    manager.acquire_lock(owner, "row", LockMode::Exclusive)
+                });
+                barrier.wait();
+                let finish = if commit {
+                    manager.commit_transaction(owner)
+                } else {
+                    manager.abort_transaction(owner)
+                };
+                finish.unwrap();
+                let result = grant.join().unwrap();
+                assert!(
+                    matches!(result, Ok(()) | Err(OxidbError::TransactionNotFound(_))),
+                    "{result:?}"
+                );
+            });
+
+            assert!(matches!(
+                manager.acquire_lock(owner, "row", LockMode::Exclusive),
+                Err(OxidbError::TransactionNotFound(_))
+            ));
+            let next = manager.begin_transaction(IsolationLevel::ReadCommitted).unwrap();
+            manager.acquire_lock(next, "row", LockMode::Exclusive).unwrap();
+            manager.abort_transaction(next).unwrap();
+        }
     }
 }

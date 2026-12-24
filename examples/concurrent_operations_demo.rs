@@ -1,4 +1,4 @@
-use oxidb::{Connection, OxidbError, QueryResult};
+use kleio::{Connection, OxidbError, QueryResult};
 use std::thread;
 use std::time::Duration;
 

@@ -9,7 +9,7 @@
 //! - Product recommendations using vector similarity
 
 use chrono::{DateTime, Utc};
-use oxidb::{Connection, OxidbError, Row, Value};
+use kleio::{Connection, OxidbError, Row, Value};
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -180,7 +180,7 @@ impl EcommerceDB {
     fn get_product(&mut self, product_id: &str) -> Result<Option<Product>, OxidbError> {
         let sql = format!("SELECT * FROM products WHERE id = '{}'", product_id);
         let result = self.db.execute(&sql)?;
-        if let oxidb::QueryResult::Data(ds) = result {
+        if let kleio::QueryResult::Data(ds) = result {
             if let Some(row) = ds.rows.first() {
                 Ok(Some(self.row_to_product(row)?))
             } else {
@@ -195,7 +195,7 @@ impl EcommerceDB {
         let sql = format!("SELECT * FROM products WHERE category = '{}'", category);
         let result = self.db.execute(&sql)?;
         match result {
-            oxidb::QueryResult::Data(ds) => {
+            kleio::QueryResult::Data(ds) => {
                 ds.rows.iter().map(|row| self.row_to_product(row)).collect()
             }
             _ => Ok(Vec::new()),
@@ -230,7 +230,7 @@ impl EcommerceDB {
 
             let result = self.db.execute(&sql)?;
             match result {
-                oxidb::QueryResult::Data(ds) => {
+                kleio::QueryResult::Data(ds) => {
                     ds.rows.iter().map(|row| self.row_to_product(row)).collect()
                 }
                 _ => Ok(Vec::new()),
@@ -269,7 +269,7 @@ impl EcommerceDB {
     fn get_user_by_email(&mut self, email: &str) -> Result<Option<User>, OxidbError> {
         let sql = format!("SELECT * FROM users WHERE email = '{}'", email);
         let result = self.db.execute(&sql)?;
-        if let oxidb::QueryResult::Data(ds) = result {
+        if let kleio::QueryResult::Data(ds) = result {
             if let Some(row) = ds.rows.first() {
                 Ok(Some(self.row_to_user(row)?))
             } else {
@@ -311,7 +311,7 @@ impl EcommerceDB {
         let sql = format!("SELECT * FROM orders WHERE user_id = '{}'", user_id);
         let result = self.db.execute(&sql)?;
         match result {
-            oxidb::QueryResult::Data(ds) => {
+            kleio::QueryResult::Data(ds) => {
                 ds.rows.iter().map(|row| self.row_to_order(row)).collect()
             }
             _ => Ok(Vec::new()),
@@ -338,7 +338,7 @@ impl EcommerceDB {
     fn get_cart(&mut self, user_id: &str) -> Result<Option<ShoppingCart>, OxidbError> {
         let sql = format!("SELECT * FROM shopping_carts WHERE user_id = '{}'", user_id);
         let result = self.db.execute(&sql)?;
-        if let oxidb::QueryResult::Data(ds) = result {
+        if let kleio::QueryResult::Data(ds) = result {
             if let Some(row) = ds.rows.first() {
                 Ok(Some(self.row_to_cart(row)?))
             } else {

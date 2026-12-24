@@ -65,6 +65,15 @@ impl IndexManager {
         Ok(manager)
     }
 
+    pub(crate) fn create_empty_hash_index(&mut self, name: String) -> Result<(), OxidbError> {
+        if self.indexes.contains_key(&name) {
+            return Err(OxidbError::Index(format!("Index with name '{name}' already exists.")));
+        }
+        let index: SharedIndex =
+            Arc::new(RwLock::new(HashIndex::new_empty(name.clone(), &self.base_path)));
+        self.indexes.insert(name, index);
+        Ok(())
+    }
     pub fn create_index(&mut self, index_name: String, index_type: &str) -> Result<(), OxidbError> {
         if self.indexes.contains_key(&index_name) {
             return Err(OxidbError::Index(format!(
@@ -118,7 +127,7 @@ impl IndexManager {
 
             // Try deleting .btree (btree)
             let btree_path = self.base_path.join(format!("{index_name}.btree"));
-             if btree_path.exists() {
+            if btree_path.exists() {
                 std::fs::remove_file(&btree_path).map_err(OxidbError::Io)?;
             }
 

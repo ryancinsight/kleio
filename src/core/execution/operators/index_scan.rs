@@ -1,9 +1,11 @@
+use super::sql_row;
 use crate::core::common::serialization::deserialize_data_type;
 use crate::core::common::OxidbError;
 use crate::core::execution::{ExecutionOperator, Tuple};
 use crate::core::indexing::manager::IndexManager;
 use crate::core::query::commands::Key;
 use crate::core::storage::engine::traits::KeyValueStore;
+use crate::core::types::schema::Schema;
 use crate::core::types::DataType; // Import JsonSafeMap
 use std::collections::HashSet;
 use std::sync::{Arc, RwLock}; // Added RwLock
@@ -23,6 +25,7 @@ pub struct IndexScanOperator<S: KeyValueStore<Key, Vec<u8>>> {
     committed_ids: Arc<HashSet<u64>>,
     /// Flag to ensure the operator is executed only once.
     executed: bool,
+    sql_schema: Option<(Arc<Schema>, String, crate::core::optimizer::SimplePredicate, bool)>,
 }
 
 impl<S: KeyValueStore<Key, Vec<u8>>> IndexScanOperator<S> {
@@ -42,7 +45,19 @@ impl<S: KeyValueStore<Key, Vec<u8>>> IndexScanOperator<S> {
             snapshot_id,
             committed_ids,
             executed: false,
+            sql_schema: None,
         }
+    }
+
+    pub(crate) fn with_sql_schema(
+        mut self,
+        schema: Arc<Schema>,
+        table: String,
+        predicate: crate::core::optimizer::SimplePredicate,
+        emit_sql_row: bool,
+    ) -> Self {
+        self.sql_schema = Some((schema, table, predicate, emit_sql_row));
+        self
     }
 }
 
@@ -80,6 +95,7 @@ impl<S: KeyValueStore<Key, Vec<u8>> + 'static> ExecutionOperator for IndexScanOp
         let snapshot_id = self.snapshot_id; // Copy, as u64 is Copy
         let committed_ids_clone = Arc::clone(&self.committed_ids);
 
+        let sql_schema = self.sql_schema.clone();
         let iterator = primary_keys.into_iter().filter_map(move |pk| {
             // Acquire read lock for each get operation
             let store_guard = match store_arc_clone.read() {
@@ -91,23 +107,33 @@ impl<S: KeyValueStore<Key, Vec<u8>> + 'static> ExecutionOperator for IndexScanOp
                 }
             };
             match store_guard.get(&pk, snapshot_id, &committed_ids_clone) {
+                Ok(Some(value_bytes)) if sql_schema.is_some() => {
+                    sql_schema.as_ref().map(|(schema, table, predicate, emit_sql_row)| {
+                        let DataType::Map(row) = deserialize_data_type(&value_bytes)? else {
+                            return Err(OxidbError::Storage("Indexed SQL row is not a map".into()));
+                        };
+                        let primary =
+                            schema.columns.iter().find(|col| col.is_primary_key).ok_or_else(
+                                || OxidbError::Storage("Indexed SQL row has no primary key".into()),
+                            )?;
+                        crate::core::query::executor::utils::checked_indexed_update_key(
+                            table,
+                            primary,
+                            predicate,
+                            pk.clone(),
+                            &row,
+                        )?;
+                        if *emit_sql_row {
+                            sql_row::hydrate(&pk, &value_bytes, schema)
+                        } else {
+                            Ok(vec![DataType::RawBytes(pk), DataType::Map(row)])
+                        }
+                    })
+                }
                 Ok(Some(value_bytes)) => match deserialize_data_type(&value_bytes) {
                     Ok(row_data_type) => {
-                        // row_data_type is likely a DataType::Map
-                        // Prepend the actual KV store key (pk) to the tuple
-                        let key_data_type = DataType::RawBytes(pk.clone()); // Use RawBytes for keys
-
-                        // The tuple for projection should be [key, col1, col2, ...] if original row was a map
-                        // Or [key, single_value_if_not_map]
-                        // For UPDATEs/DELETEs, the projection expects just the key.
-                        // However, a general IndexScan might be used by SELECT.
-                        // The current ProjectOperator for UPDATE specifically asks for index "0".
-                        // So, the first element *must* be the key.
-                        // If row_data_type is a Map, we might want its fields too for SELECT *.
-                        // Let's form a tuple: [key_as_RawBytes, actual_row_map_or_value]
-                        // This matches TableScanOperator's output structure.
-                        let tuple = vec![key_data_type, row_data_type];
-                        Some(Ok(tuple))
+                        // Mutation plans consume [raw storage key, decoded row].
+                        Some(Ok(vec![DataType::RawBytes(pk), row_data_type]))
                     }
                     Err(e) => Some(Err(OxidbError::Deserialization(format!(
                         "Failed to deserialize row data for key {:?}: {}",
@@ -115,6 +141,9 @@ impl<S: KeyValueStore<Key, Vec<u8>> + 'static> ExecutionOperator for IndexScanOp
                         e
                     )))),
                 },
+                Ok(None) if sql_schema.is_some() => Some(Err(OxidbError::Storage(
+                    "Indexed SQL locator does not resolve to a visible row".into(),
+                ))),
                 Ok(None) => None, // Row pointed to by index key not found or not visible
                 Err(e) => Some(Err(e)),
             }

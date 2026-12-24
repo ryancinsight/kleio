@@ -61,11 +61,9 @@ fn is_always_true(expr: &Expression) -> bool {
         // Check for "OR" expressions where at least one side is always true
         Expression::BinaryOp { left, op, right } if op == "OR" => {
             is_always_true(left) || is_always_true(right)
-        },
+        }
         // Check for "NOT" expressions where the inner expression is always false
-        Expression::UnaryOp { op, expr } if op == "NOT" => {
-            is_always_false(expr)
-        },
+        Expression::UnaryOp { op, expr } if op == "NOT" => is_always_false(expr),
         _ => false,
     }
 }
@@ -83,15 +81,13 @@ fn is_always_false(expr: &Expression) -> bool {
         // Check for "AND" expressions where at least one side is always false
         Expression::BinaryOp { left, op, right } if op == "AND" => {
             is_always_false(left) || is_always_false(right)
-        },
+        }
         // Check for "OR" expressions where both sides are always false
         Expression::BinaryOp { left, op, right } if op == "OR" => {
             is_always_false(left) && is_always_false(right)
-        },
+        }
         // Check for "NOT" expressions where the inner expression is always true
-        Expression::UnaryOp { op, expr } if op == "NOT" => {
-            is_always_true(expr)
-        },
+        Expression::UnaryOp { op, expr } if op == "NOT" => is_always_true(expr),
         _ => false,
     }
 }

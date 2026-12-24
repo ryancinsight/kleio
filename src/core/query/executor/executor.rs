@@ -38,45 +38,115 @@ pub struct QueryExecutor<S: KeyValueStore<Vec<u8>, Vec<u8>>> {
     pub(crate) log_manager: Arc<LogManager>,
     /// Tracks the next auto-increment value for each table.column combination
     pub(crate) auto_increment_state: HashMap<String, i64>,
+    pub(crate) poisoned: bool,
+    pub(crate) physical_authority: bool,
+    pub(crate) decimal_profile: bool,
+    pub(crate) decimal_catalog_mode: bool,
+    pub(crate) decimal_catalog: Option<super::decimal_catalog::DecimalCatalog>,
+    // Identity of this one leased executor, not a persisted index field.
+    decimal_catalog_owner: Option<Arc<()>>,
 }
 
 impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
-    /// Create a new QueryExecutor instance
+    /// Create a legacy QueryExecutor instance.
     pub fn new(
         store: S,
         index_base_path: PathBuf,
         wal_writer: WalWriter,
         log_manager: Arc<LogManager>,
     ) -> Result<Self, OxidbError> {
-        let mut index_manager = IndexManager::new(index_base_path)?;
+        let mut manager = TransactionManager::new(wal_writer, log_manager.clone());
+        let (committed, next) = store.recovered_transactions();
+        manager.initialize_physical_epoch(committed, next);
+        manager.add_committed_tx_id(TransactionId(0));
+        Self::construct(store, index_base_path, manager, log_manager, false, false, false)
+    }
 
+    pub(crate) fn new_external(
+        store: S,
+        index_base_path: PathBuf,
+        log_manager: Arc<LogManager>,
+        decimal_profile: bool,
+        decimal_catalog_mode: bool,
+    ) -> Result<Self, OxidbError> {
+        let mut manager = TransactionManager::new_external(log_manager.clone());
+        let (committed, next) = store.recovered_transactions();
+        manager.initialize_physical_epoch(committed, next);
+        Self::construct(
+            store,
+            index_base_path,
+            manager,
+            log_manager,
+            true,
+            decimal_profile,
+            decimal_catalog_mode,
+        )
+    }
+
+    fn construct(
+        mut store: S,
+        index_base_path: PathBuf,
+        transaction_manager: TransactionManager,
+        log_manager: Arc<LogManager>,
+        physical_authority: bool,
+        decimal_profile: bool,
+        decimal_catalog_mode: bool,
+    ) -> Result<Self, OxidbError> {
+        let recovered = if !physical_authority && store.supports_physical_decisions() {
+            let committed = transaction_manager
+                .get_committed_tx_ids_snapshot()
+                .into_iter()
+                .map(|id| id.0)
+                .collect();
+            match super::legacy_indexes::recover(&store, index_base_path.clone(), &committed) {
+                Ok(indexes) => indexes,
+                Err(error) => {
+                    store.preserve_original_on_failed_open();
+                    return Err(error);
+                }
+            }
+        } else {
+            None
+        };
+        let mut index_manager = match recovered {
+            Some(indexes) => indexes,
+            None => IndexManager::new_with_auto_discovery(index_base_path, !physical_authority)?,
+        };
         if index_manager.get_index(DEFAULT_VALUE_INDEX_NAME).is_none() {
-            index_manager.create_index(DEFAULT_VALUE_INDEX_NAME.to_string(), "hash").map_err(
-                |e| {
-                    OxidbError::Index(format!("Failed to create {}: {e}", DEFAULT_VALUE_INDEX_NAME))
-                },
-            )?;
+            if physical_authority {
+                index_manager.create_empty_hash_index(DEFAULT_VALUE_INDEX_NAME.into())?;
+            } else {
+                index_manager.create_index(DEFAULT_VALUE_INDEX_NAME.into(), "hash")?;
+            }
         }
-
-        // Pass a clone of log_manager to TransactionManager, store original in self
-        let mut transaction_manager = TransactionManager::new(wal_writer, log_manager.clone());
-        transaction_manager.add_committed_tx_id(TransactionId(0));
-        let index_manager_arc = Arc::new(RwLock::new(index_manager));
-
         let mut executor = Self {
             store: Arc::new(RwLock::new(store)),
             transaction_manager,
             lock_manager: LockManager::new(),
             optimizer: Optimizer::new(),
-            index_manager: index_manager_arc,
+            index_manager: Arc::new(RwLock::new(index_manager)),
             log_manager,
             auto_increment_state: HashMap::new(),
+            poisoned: false,
+            physical_authority,
+            decimal_profile,
+            decimal_catalog_mode,
+            decimal_catalog: None,
+            decimal_catalog_owner: decimal_catalog_mode.then(|| Arc::new(())),
         };
-
-        // Load auto-increment state from existing data
         executor.load_auto_increment_state()?;
-
+        if physical_authority {
+            executor.rebuild_primary_indexes()?;
+            if decimal_catalog_mode {
+                executor.decimal_catalog = executor.prepare_decimal_catalog(0)?;
+            }
+        }
         Ok(executor)
+    }
+    pub(super) fn decimal_catalog_owner(&self) -> Result<&Arc<()>, OxidbError> {
+        self.decimal_catalog_owner.as_ref().ok_or_else(|| {
+            OxidbError::Storage("Decimal catalog lease identity is unavailable".into())
+        })
     }
 
     /// Load auto-increment state from storage
@@ -128,8 +198,10 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
 
     /// Persist all data and indexes to disk
     pub fn persist(&mut self) -> Result<(), OxidbError> {
-        // Persist store data
         self.persist_store()?;
+        if self.physical_authority {
+            return Ok(());
+        }
 
         // Persist indexes
         self.index_manager
@@ -205,26 +277,104 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
             .into_iter()
             .map(|id| id.0)
             .collect();
-        store.get(key, 0, &committed_tx_ids)
+        let snapshot =
+            self.transaction_manager.current_active_transaction_id().map_or(0, |id| id.0);
+        store.get(key, snapshot, &committed_tx_ids)
     }
 
     /// Simple wrapper for key-value storage with current transaction context  
     pub fn set(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<(), OxidbError> {
-        let tx = crate::core::transaction::Transaction::new(TransactionId(0));
-        let lsn: crate::core::common::types::Lsn = 0;
-
-        let mut store = self.store.write().map_err(|e| {
-            OxidbError::LockTimeout(format!("Failed to acquire write lock on store: {e}"))
-        })?;
-
-        store.put(key, value, &tx, lsn)
+        let tx = self.transaction_manager.get_active_transaction().map_or_else(
+            || crate::core::transaction::Transaction::new(TransactionId(0)),
+            crate::core::transaction::Transaction::clone_for_store,
+        );
+        if self.physical_authority && tx.id.0 == 0 {
+            return Err(OxidbError::NoActiveTransaction);
+        }
+        // Preserve the legacy tx0 data-record contract, but explicit writes
+        // must be associated with the transaction that can commit/abort them.
+        let lsn = if tx.id.0 == 0 { 0 } else { self.log_manager.allocate_physical::<false>()? };
+        self.store
+            .write()
+            .map_err(|e| OxidbError::LockTimeout(format!("store write: {e}")))?
+            .put(key, value, &tx, lsn)
     }
-
+    /// Reconstruct indexes from canonical profile schema/PK rows
+    /// are admitted, and no stale on-disk index contents are trusted.
+    pub(crate) fn rebuild_primary_indexes(&mut self) -> Result<(), OxidbError> {
+        use super::profile_rows::{collect_profile_schemas_mode, decode_profile_row};
+        use crate::core::common::serialization::serialize_data_type;
+        use crate::core::types::DataType;
+        let committed = self
+            .transaction_manager
+            .get_committed_tx_ids_snapshot()
+            .into_iter()
+            .map(|id| id.0)
+            .collect();
+        let rows = self
+            .store
+            .read()
+            .map_err(|e| OxidbError::LockTimeout(format!("store read: {e}")))?
+            .scan_visible(0, &committed)?;
+        let path = self.index_base_path()?;
+        let mut indexes = IndexManager::new_with_auto_discovery(path, false)?;
+        indexes.create_empty_hash_index(DEFAULT_VALUE_INDEX_NAME.into())?;
+        let schemas = collect_profile_schemas_mode(&rows, self.decimal_profile)?;
+        for (table, schema) in &schemas {
+            let col = schema
+                .columns
+                .iter()
+                .find(|col| col.is_primary_key)
+                .ok_or_else(|| OxidbError::Storage("missing primary key schema".into()))?;
+            indexes.create_empty_hash_index(format!("idx_{}_{}", table, col.name))?;
+        }
+        for (key, bytes) in &rows {
+            if key.starts_with(b"schema:")
+                || (self.decimal_catalog_mode && key == super::decimal_catalog::CATALOG_KEY)
+            {
+                continue;
+            }
+            let (table, pk, _) = decode_profile_row(key, bytes, &schemas)?;
+            let col = schemas
+                .get(table)
+                .and_then(|schema| schema.columns.iter().find(|col| col.is_primary_key))
+                .ok_or_else(|| OxidbError::Storage("missing primary key schema".into()))?;
+            indexes.insert_into_index(
+                &format!("idx_{}_{}", table, col.name),
+                &serialize_data_type(&DataType::Integer(pk))?,
+                key,
+            )?;
+        }
+        *self
+            .index_manager
+            .write()
+            .map_err(|e| OxidbError::LockTimeout(format!("index write: {e}")))? = indexes;
+        Ok(())
+    }
     /// Persist data to disk - wrapper for store persistence
     pub fn persist_store(&self) -> Result<(), OxidbError> {
-        // For file-based stores, persistence might be automatic
-        // This is a placeholder for explicit persistence if needed
-        Ok(())
+        if self.poisoned {
+            return Err(OxidbError::Storage("authority outcome uncertain; reopen".into()));
+        }
+        if self
+            .transaction_manager
+            .current_active_transaction_id()
+            .is_some_and(|id| self.physical_authority || id.0 != 0)
+        {
+            return Err(OxidbError::Transaction("Cannot persist an active transaction".into()));
+        }
+        // Serialise publication with mutations and other checkpoint attempts.
+        self.store
+            .try_write()
+            .map_err(|error| match error {
+                std::sync::TryLockError::WouldBlock => {
+                    OxidbError::LockConflict { message: "Store busy during checkpoint".into() }
+                }
+                std::sync::TryLockError::Poisoned(_) => {
+                    OxidbError::Lock("Checkpoint store poisoned".into())
+                }
+            })?
+            .checkpoint()
     }
 
     /// Store row data in the key-value store
@@ -244,33 +394,123 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         table_name: String,
         condition: Option<crate::core::query::commands::SqlConditionTree>,
     ) -> Result<crate::core::query::executor::types::ExecutionResult, OxidbError> {
-        // Delegate to the specific DELETE handler in delete_execution.rs
-        // This keeps executor.rs clean and follows separation of concerns
-        self.handle_delete(table_name, condition)
+        // Public SQL entry points must run admission and own exactly one
+        // transaction boundary. The private dispatcher calls handle_delete.
+        self.execute_command(crate::core::query::commands::Command::SqlDelete {
+            table_name,
+            condition,
+        })
     }
 
-    /// Execute parameterized SQL statement
+    /// Parse and bind a SQL statement, then execute the resulting typed command.
     pub fn execute_parameterized_statement(
         &mut self,
-        _statement: &str,
-        _parameters: &[crate::core::types::DataType],
+        statement: &str,
+        parameters: &[crate::core::types::DataType],
     ) -> Result<crate::core::query::executor::types::ExecutionResult, OxidbError> {
-        // Implementation placeholder for parameterized queries
-        // Would involve parsing statement, binding parameters, and executing
-        use crate::core::query::executor::types::ExecutionResult;
-        Ok(ExecutionResult::Updated { count: 0 })
+        let command = if self.decimal_profile {
+            let mut ast =
+                crate::core::query::parser::parse_decimal_statement(statement, parameters.len())?;
+            self.bind_decimal_literals(&mut ast)?;
+            crate::core::query::sql::translator::translate_bound_ast_mode(ast, parameters, true)?
+        } else if self.physical_authority {
+            crate::core::query::parser::parse_query_with_params_transactional(
+                statement, parameters,
+            )?
+        } else {
+            crate::core::query::parser::parse_query_with_params(statement, parameters)?
+        };
+        self.execute_command(command)
     }
 
-    /// Check uniqueness constraint for column values
+    /// Check constraints against visible row data, never against possibly stale
+    /// derived index files. Canonical integer locators are checked directly;
+    /// secondary uniqueness uses the exact table namespace.
     pub fn check_uniqueness(
         &mut self,
-        _table_name: &str,
-        _column_name: &str,
-        _value: &crate::core::types::DataType,
-        _exclude_key: Option<&Vec<u8>>,
+        table_name: &str,
+        column_name: &str,
+        value: &crate::core::types::DataType,
+        exclude_key: Option<&Vec<u8>>,
     ) -> Result<bool, OxidbError> {
-        // Implementation placeholder for uniqueness checking
-        // Would scan existing data to verify no duplicates exist
+        use crate::core::common::types::ColumnType;
+        use crate::core::types::DataType;
+        let schema = self
+            .get_table_schema(table_name)?
+            .ok_or_else(|| OxidbError::TableNotFound(table_name.into()))?;
+        let column = schema
+            .columns
+            .iter()
+            .find(|c| c.name == column_name)
+            .ok_or_else(|| OxidbError::ConstraintViolation("Unknown UNIQUE column".into()))?;
+        let Some(primary) = schema.columns.iter().find(|c| c.is_primary_key) else {
+            return Err(OxidbError::NotImplemented {
+                feature: "UNIQUE requires a recoverable primary row locator".into(),
+            });
+        };
+        let violation = || {
+            OxidbError::ConstraintViolation(format!(
+                "UNIQUE constraint failed: {table_name}.{column_name}"
+            ))
+        };
+        if !super::utils::unambiguous_legacy_namespace(table_name, &primary.name) {
+            return Err(OxidbError::NotImplemented {
+                feature: "Ambiguous legacy SQL namespace; use a reviewed migration".into(),
+            });
+        }
+        if column.is_primary_key {
+            if !super::profile_rows::profile_value_matches(&column.data_type, value)
+                || value == &DataType::Null
+            {
+                return Err(violation());
+            }
+            // Text keys may collide under the historical codec; never overwrite
+            // an occupied locator, even if its stored type/value differs.
+            let key = super::utils::legacy_sql_primary_key(table_name, column_name, value);
+            super::utils::validate_primary_locator(table_name, primary, value, &key)?;
+            if exclude_key != Some(&key) && self.get(&key)?.is_some() {
+                return Err(violation());
+            }
+            return Ok(true);
+        }
+        if value == &DataType::Null {
+            return Ok(true);
+        }
+        if primary.data_type != ColumnType::Integer
+            || !super::profile_rows::profile_value_matches(&column.data_type, value)
+            || schema
+                .columns
+                .iter()
+                .any(|col| !matches!(col.data_type, ColumnType::Integer | ColumnType::Text))
+        {
+            return Err(OxidbError::NotImplemented {
+                feature: "Secondary UNIQUE requires a canonical integer primary key; migrate the legacy database".into(),
+            });
+        }
+        let snapshot =
+            self.transaction_manager.current_active_transaction_id().map_or(0, |id| id.0);
+        let committed = self
+            .transaction_manager
+            .get_committed_tx_ids_snapshot()
+            .into_iter()
+            .map(|id| id.0)
+            .collect();
+        let prefix = format!("{table_name}_pk_");
+        let store =
+            self.store.read().map_err(|e| OxidbError::LockTimeout(format!("store read: {e}")))?;
+        let schemas =
+            std::collections::BTreeMap::from([(table_name.to_owned(), schema.as_ref().clone())]);
+        let column_index =
+            schema.columns.iter().position(|col| col.name == column_name).ok_or_else(violation)?;
+        for (key, bytes) in store.scan_visible(snapshot, &committed)? {
+            if !key.starts_with(prefix.as_bytes()) {
+                continue;
+            }
+            let (_, _, values) = super::profile_rows::decode_profile_row(&key, &bytes, &schemas)?;
+            if exclude_key != Some(&key) && values.get(column_index) == Some(value) {
+                return Err(violation());
+            }
+        }
         Ok(true)
     }
 }
@@ -296,6 +536,140 @@ mod tests {
         (executor, temp_dir)
     }
 
+    #[test]
+    fn foreign_or_missing_index_locator_cannot_update_or_delete_another_row() {
+        use crate::core::common::serialization::serialize_data_type;
+        use crate::core::types::DataType;
+        let (mut exec, _dir) = create_test_executor();
+        for sql in [
+            "CREATE TABLE a (id INTEGER PRIMARY KEY,name TEXT)",
+            "CREATE TABLE ab (id INTEGER PRIMARY KEY,name TEXT)",
+            "INSERT INTO a VALUES (1,'source')",
+            "INSERT INTO ab VALUES (1,'other')",
+        ] {
+            exec.execute_command(crate::core::query::parser::parse_query(sql).unwrap()).unwrap();
+        }
+        let index_key = serialize_data_type(&DataType::Integer(1)).unwrap();
+        let foreign =
+            super::super::utils::legacy_sql_primary_key("ab", "id", &DataType::Integer(1));
+        exec.index_manager
+            .read()
+            .unwrap()
+            .insert_into_index("idx_a_id", &index_key, &foreign)
+            .unwrap();
+        for sql in ["UPDATE a SET name='wrong' WHERE id=1", "DELETE FROM a WHERE id=1"] {
+            assert!(exec
+                .execute_command(crate::core::query::parser::parse_query(sql).unwrap())
+                .is_err());
+        }
+        assert!(exec.get(&foreign).unwrap().is_some());
+        let bytes = exec
+            .get(&super::super::utils::legacy_sql_primary_key("a", "id", &DataType::Integer(1)))
+            .unwrap()
+            .unwrap();
+        let DataType::Map(row) =
+            crate::core::common::serialization::deserialize_data_type(&bytes).unwrap()
+        else {
+            unreachable!()
+        };
+        assert_eq!(row.0.get(b"name".as_slice()), Some(&DataType::String("source".into())));
+        exec.index_manager
+            .read()
+            .unwrap()
+            .delete_from_index("idx_a_id", &index_key, Some(&foreign))
+            .unwrap();
+        let missing = super::super::utils::legacy_sql_primary_key("a", "id", &DataType::Integer(2));
+        let missing_value = serialize_data_type(&DataType::Integer(2)).unwrap();
+        exec.index_manager
+            .read()
+            .unwrap()
+            .insert_into_index("idx_a_id", &missing_value, &missing)
+            .unwrap();
+        assert!(exec
+            .execute_command(
+                crate::core::query::parser::parse_query("DELETE FROM a WHERE id=2").unwrap()
+            )
+            .is_err());
+    }
+    #[test]
+    fn public_sql_delete_cannot_bypass_admission_or_transaction() {
+        use crate::core::common::types::Decimal;
+        use crate::core::query::commands::{ConditionValue, SqlConditionTree, SqlSimpleCondition};
+        use crate::core::types::DataType;
+        let (mut executor, _dir) = create_test_executor();
+        for sql in [
+            "CREATE TABLE safe (id INTEGER PRIMARY KEY, amount INTEGER)",
+            "INSERT INTO safe VALUES (1,10)",
+        ] {
+            executor
+                .execute_command(crate::core::query::parser::parse_query(sql).unwrap())
+                .unwrap();
+        }
+        let key = super::super::utils::legacy_sql_primary_key("safe", "id", &DataType::Integer(1));
+        let before = executor.get(&key).unwrap().unwrap();
+        let predicate = |value| {
+            Some(SqlConditionTree::Comparison(SqlSimpleCondition {
+                column: "id".into(),
+                operator: "=".into(),
+                value: ConditionValue::Literal(value),
+            }))
+        };
+        assert!(executor
+            .handle_sql_delete(
+                "safe".into(),
+                predicate(DataType::Decimal(Decimal::parse_literal("1.0").unwrap()))
+            )
+            .is_err());
+        assert_eq!(executor.get(&key).unwrap(), Some(before.clone()));
+        executor.execute_command(crate::core::query::commands::Command::BeginTransaction).unwrap();
+        executor.handle_sql_delete("safe".into(), predicate(DataType::Integer(1))).unwrap();
+        assert!(executor.get(&key).unwrap().is_none());
+        executor
+            .execute_command(crate::core::query::commands::Command::RollbackTransaction)
+            .unwrap();
+        assert_eq!(executor.get(&key).unwrap(), Some(before));
+        executor.handle_sql_delete("safe".into(), predicate(DataType::Integer(1))).unwrap();
+        assert!(executor.get(&key).unwrap().is_none());
+        drop(executor);
+    }
+    #[test]
+    fn public_command_processor_cannot_bypass_decimal_admission() {
+        use crate::core::common::types::{ColumnDef, ColumnType, DecimalType};
+        use crate::core::query::commands::Command;
+        use crate::core::query::executor::processors::CommandProcessor;
+        use crate::core::types::DataType;
+        let (mut executor, _dir) = create_test_executor();
+        let spec = DecimalType::new(20, 4).unwrap();
+        let command = Command::CreateTable {
+            table_name: "unsafeDecimal".into(),
+            columns: vec![
+                ColumnDef::primary_key("id".into(), ColumnType::Integer),
+                ColumnDef::new("amount".into(), ColumnType::Decimal(spec), false),
+            ],
+        };
+        assert!(command.process(&mut executor).is_err());
+        assert!(executor.get_table_schema("unsafeDecimal").unwrap().is_none());
+        let create = crate::core::query::parser::parse_query(
+            "CREATE TABLE safe (id INTEGER PRIMARY KEY, amount INTEGER)",
+        )
+        .unwrap();
+        create.process(&mut executor).unwrap();
+        let insert = Command::SqlInsert {
+            table_name: "safe".into(),
+            columns: None,
+            values: vec![vec![
+                DataType::Integer(1),
+                DataType::Decimal(spec.parse_exact("1.0000").unwrap()),
+            ]],
+        };
+        assert!(insert.process(&mut executor).is_err());
+        assert!(executor
+            .get(&super::super::utils::legacy_sql_primary_key("safe", "id", &DataType::Integer(1)))
+            .unwrap()
+            .is_none());
+        drop(executor);
+        drop(_dir);
+    }
     #[test]
     fn test_executor_creation() {
         let (_executor, _temp_dir) = create_test_executor();

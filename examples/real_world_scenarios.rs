@@ -1,4 +1,4 @@
-use oxidb::{Connection, OxidbError};
+use kleio::{Connection, OxidbError};
 use serde::{Deserialize, Serialize};
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -137,24 +137,24 @@ impl UserRepository for DatabaseRepository {
             // Assuming columns: id, username, email, created_at, is_active
             Ok(Some(User {
                 id: match row.get(0) {
-                    Some(oxidb::Value::Integer(i)) => *i as u64,
+                    Some(kleio::Value::Integer(i)) => *i as u64,
                     _ => 0,
                 },
                 username: match row.get(1) {
-                    Some(oxidb::Value::Text(s)) => s.clone(),
+                    Some(kleio::Value::Text(s)) => s.clone(),
                     _ => String::new(),
                 },
                 email: match row.get(2) {
-                    Some(oxidb::Value::Text(s)) => s.clone(),
+                    Some(kleio::Value::Text(s)) => s.clone(),
                     _ => String::new(),
                 },
                 created_at: match row.get(3) {
-                    Some(oxidb::Value::Text(s)) => s.clone(),
+                    Some(kleio::Value::Text(s)) => s.clone(),
                     _ => String::new(),
                 },
                 is_active: match row.get(4) {
-                    Some(oxidb::Value::Boolean(b)) => *b,
-                    Some(oxidb::Value::Integer(i)) => *i != 0,
+                    Some(kleio::Value::Boolean(b)) => *b,
+                    Some(kleio::Value::Integer(i)) => *i != 0,
                     _ => true,
                 },
             }))
@@ -191,28 +191,28 @@ impl ProductRepository for DatabaseRepository {
             // Assuming columns: id, name, price, category, stock_quantity, description
             products.push(Product {
                 id: match row.get(0) {
-                    Some(oxidb::Value::Integer(i)) => *i as u64,
+                    Some(kleio::Value::Integer(i)) => *i as u64,
                     _ => 0,
                 },
                 name: match row.get(1) {
-                    Some(oxidb::Value::Text(s)) => s.clone(),
+                    Some(kleio::Value::Text(s)) => s.clone(),
                     _ => String::new(),
                 },
                 price: match row.get(2) {
-                    Some(oxidb::Value::Float(f)) => *f,
-                    Some(oxidb::Value::Integer(i)) => *i as f64,
+                    Some(kleio::Value::Float(f)) => *f,
+                    Some(kleio::Value::Integer(i)) => *i as f64,
                     _ => 0.0,
                 },
                 category: match row.get(3) {
-                    Some(oxidb::Value::Text(s)) => s.clone(),
+                    Some(kleio::Value::Text(s)) => s.clone(),
                     _ => String::new(),
                 },
                 stock_quantity: match row.get(4) {
-                    Some(oxidb::Value::Integer(i)) => *i as i32,
+                    Some(kleio::Value::Integer(i)) => *i as i32,
                     _ => 0,
                 },
                 description: match row.get(5) {
-                    Some(oxidb::Value::Text(s)) => s.clone(),
+                    Some(kleio::Value::Text(s)) => s.clone(),
                     _ => String::new(),
                 },
             });
@@ -250,32 +250,32 @@ impl OrderRepository for DatabaseRepository {
         for row in result {
             // Assuming columns: id, user_id, product_ids, total_amount, status, created_at
             let product_ids_str = match row.get(2) {
-                Some(oxidb::Value::Text(s)) => s.clone(),
+                Some(kleio::Value::Text(s)) => s.clone(),
                 _ => "[]".to_string(),
             };
             let product_ids: Vec<u64> = serde_json::from_str(&product_ids_str).unwrap_or_default();
 
             orders.push(Order {
                 id: match row.get(0) {
-                    Some(oxidb::Value::Integer(i)) => *i as u64,
+                    Some(kleio::Value::Integer(i)) => *i as u64,
                     _ => 0,
                 },
                 user_id: match row.get(1) {
-                    Some(oxidb::Value::Integer(i)) => *i as u64,
+                    Some(kleio::Value::Integer(i)) => *i as u64,
                     _ => 0,
                 },
                 product_ids,
                 total_amount: match row.get(3) {
-                    Some(oxidb::Value::Float(f)) => *f,
-                    Some(oxidb::Value::Integer(i)) => *i as f64,
+                    Some(kleio::Value::Float(f)) => *f,
+                    Some(kleio::Value::Integer(i)) => *i as f64,
                     _ => 0.0,
                 },
                 status: match row.get(4) {
-                    Some(oxidb::Value::Text(s)) => s.clone(),
+                    Some(kleio::Value::Text(s)) => s.clone(),
                     _ => String::new(),
                 },
                 created_at: match row.get(5) {
-                    Some(oxidb::Value::Text(s)) => s.clone(),
+                    Some(kleio::Value::Text(s)) => s.clone(),
                     _ => String::new(),
                 },
             });

@@ -183,3 +183,29 @@
 5. **Performance**: Implement batching, lazy evaluation, and proper limits
 6. **Memory Safety**: Use RAII patterns, avoid excessive cloning, consider string interning
 
+
+### Selected buffer frame admission (#93)
+
+A buffer miss or new-page allocation first selects the FIFO-eligible frame without
+removing it from the queue. The first selected frame must admit an exclusive
+data guard immediately; contention returns `LockConflict` without changing
+the queues, mappings, resident bytes, dirty/pin metadata, or file allocation.
+A poisoned lock returns a distinct `Lock` error, not a retryable Busy.
+An older busy victim is not silently skipped in favor of a later FIFO entry.
+The same exclusive guard spans dirty writeback and publication. A dirty
+single-page flush similarly tries a compatible read guard and holds it through
+clean-status publication. A clean page requires no flush; compatible readers
+do not block dirty writeback.
+
+New-page admission occurs before disk allocation; failed initialization does
+not consume its page ID, and successful initialization uses a fixed-size
+zero page. A failed incoming read (including a partially filled scratch
+buffer) publishes no victim or queue changes and does not write back an
+unrelated dirty page. A failed write preserves the in-memory mapping, bytes,
+pin/dirty metadata and queue position. This is not transactional disk I/O:
+an arbitrary partial OS write or successful dirty writeback followed by
+a failed allocation may already have changed file bytes. Multi-page flushes
+retain earlier successful flushes. Synchronous disk mutex and filesystem
+operations can still block; this is scoped fail-fast *page guard* admission,
+not a nonblocking I/O engine. The raw Arc page-data API and ownership of
+references retained after unpin remain a separate unresolved lifetime contract.

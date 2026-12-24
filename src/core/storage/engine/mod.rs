@@ -2,6 +2,7 @@ pub mod buffer_pool_manager;
 pub mod disk_manager;
 pub mod heap;
 pub mod implementations;
+pub(crate) mod lease;
 pub mod page;
 pub mod traits;
 pub mod wal;
