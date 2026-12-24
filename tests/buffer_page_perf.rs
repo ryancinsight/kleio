@@ -1,3 +1,5 @@
+#![cfg(not(target_arch = "wasm32"))]
+
 use kleio::core::common::types::PageId;
 use kleio::core::storage::engine::{
     buffer_pool_manager::BufferPoolManager, disk_manager::DiskManager, page::PAGE_SIZE,

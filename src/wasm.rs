@@ -79,6 +79,10 @@ impl WasmDatabase {
                                                     .map(serde_json::Value::Number)
                                                     .unwrap_or(serde_json::Value::Null)
                                             }
+                                            crate::core::common::types::Value::Decimal(d) => {
+                                                // Preserve scale and digits beyond JS integer precision.
+                                                serde_json::Value::String(d.to_string())
+                                            }
                                             crate::core::common::types::Value::Text(s) => {
                                                 serde_json::Value::String(s.clone())
                                             }

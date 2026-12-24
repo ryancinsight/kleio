@@ -692,16 +692,31 @@ mod tests {
     }
 
     #[test]
-    fn failed_return_notifies_every_waiter_that_capacity_is_free() {
+    fn failed_return_disposes_outside_mutex_with_slot_reserved() {
         let pool = test_pool_without_cleanup();
         let mut connection = MockConnection::new();
         connection.reset_fails = true;
+        let dropped = Arc::new(AtomicBool::new(false));
+        let observed = dropped.clone();
         let weak = Arc::downgrade(&pool.inner);
         connection.on_drop = Some(Box::new(move || {
             let owner = weak.upgrade().unwrap();
             let state = owner.try_lock().expect("failed reset disposal must be outside lock");
             assert_eq!((state.available.len(), state.in_use, state.total_connections()), (0, 1, 1));
+            observed.store(true, Ordering::Relaxed);
         }));
+        pool.add_connection(connection).unwrap();
+        let checked = pool.get_connection().unwrap();
+        drop(checked);
+        assert!(dropped.load(Ordering::Relaxed));
+        assert_eq!(pool.stats().unwrap().total, 0);
+    }
+
+    #[test]
+    fn failed_return_notifies_every_waiter_that_capacity_is_free() {
+        let pool = test_pool_without_cleanup();
+        let mut connection = MockConnection::new();
+        connection.reset_fails = true;
         pool.add_connection(connection).unwrap();
         let checked = pool.get_connection().unwrap();
         let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
@@ -726,6 +741,9 @@ mod tests {
             for _ in 0..2 {
                 waiting_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             }
+            // Each observer signals under the mutex. Reacquire it after both signals
+            // so the last observer has entered the condition wait before disposal.
+            drop(pool.inner.lock().unwrap());
             drop(checked);
         });
         assert_eq!(pool.stats().unwrap().total, 0);
