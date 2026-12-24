@@ -151,9 +151,9 @@ impl VectorFactory {
             });
         }
 
-        use rand::Rng;
-        let mut rng = rand::thread_rng();
-        let data: Vec<f32> = (0..dimension).map(|_| rng.gen_range(-1.0..1.0)).collect();
+        use rand::RngExt;
+        let mut rng = rand::rng();
+        let data: Vec<f32> = (0..dimension).map(|_| rng.random_range(-1.0..1.0)).collect();
 
         Self::create_normalized_vector(dimension, data)
     }

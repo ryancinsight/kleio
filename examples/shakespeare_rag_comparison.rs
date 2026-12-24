@@ -28,7 +28,6 @@ use std::time::Duration;
 #[derive(Debug, Clone)]
 struct ShakespeareWork {
     title: String,
-    url: String,
     filename: String,
     genre: String,
 }
@@ -70,23 +69,20 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("🎭 Enhanced Shakespeare RAG vs GraphRAG Comparison");
     println!("==================================================");
 
-    // Step 1: Setup and download Shakespeare works
-    let download_dir = "shakespeare_texts";
-    setup_download_directory(download_dir)?;
-
-    println!("\n📚 Downloading Shakespeare works...");
+    // Step 1: Read the committed Shakespeare works
+    println!("\n📚 Reading Shakespeare works...");
     let works = get_shakespeare_works();
     let mut raw_documents = Vec::new();
 
     for work in &works {
-        match download_shakespeare_work(work, download_dir).await {
+        match read_shakespeare_work(work) {
             Ok(content) => {
                 let processed_docs = process_shakespeare_text(&work.title, &content, &work.genre);
                 raw_documents.extend(processed_docs);
-                println!("✅ Downloaded and processed: {}", work.title);
+                println!("✅ Read and processed: {}", work.title);
             }
             Err(e) => {
-                println!("⚠️  Failed to download {}: {}", work.title, e);
+                println!("⚠️  Failed to read {}: {}", work.title, e);
                 let sample_docs = create_sample_shakespeare_content(&work.title, &work.genre);
                 raw_documents.extend(sample_docs);
             }
@@ -193,63 +189,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-/// Setup download directory
-fn setup_download_directory(dir: &str) -> Result<(), Box<dyn std::error::Error>> {
-    if !Path::new(dir).exists() {
-        fs::create_dir_all(dir)?;
-    }
-    Ok(())
-}
-
-/// Get Shakespeare works to download
+/// The committed Project Gutenberg texts this comparison reads
 fn get_shakespeare_works() -> Vec<ShakespeareWork> {
     vec![
         ShakespeareWork {
             title: "Romeo and Juliet".to_string(),
-            url: "https://www.gutenberg.org/files/1513/1513-0.txt".to_string(),
             filename: "romeo_juliet.txt".to_string(),
             genre: "Tragedy".to_string(),
         },
         ShakespeareWork {
             title: "Hamlet".to_string(),
-            url: "https://www.gutenberg.org/files/1524/1524-0.txt".to_string(),
             filename: "hamlet.txt".to_string(),
             genre: "Tragedy".to_string(),
         },
         ShakespeareWork {
             title: "Macbeth".to_string(),
-            url: "https://www.gutenberg.org/files/1533/1533-0.txt".to_string(),
             filename: "macbeth.txt".to_string(),
             genre: "Tragedy".to_string(),
         },
         ShakespeareWork {
             title: "A Midsummer Night's Dream".to_string(),
-            url: "https://www.gutenberg.org/files/1514/1514-0.txt".to_string(),
             filename: "midsummer.txt".to_string(),
             genre: "Comedy".to_string(),
         },
     ]
 }
 
-/// Download Shakespeare work
-async fn download_shakespeare_work(
-    work: &ShakespeareWork,
-    download_dir: &str,
-) -> Result<String, Box<dyn std::error::Error>> {
-    let file_path = Path::new(download_dir).join(&work.filename);
-
-    if file_path.exists() {
-        return Ok(fs::read_to_string(file_path)?);
-    }
-
-    // Use reqwest for HTTP downloads
-    let client = reqwest::Client::builder().timeout(Duration::from_secs(30)).build()?;
-
-    let response = client.get(&work.url).send().await?;
-    let content = response.text().await?;
-
-    fs::write(&file_path, &content)?;
-    Ok(content)
+/// Read one committed text
+fn read_shakespeare_work(work: &ShakespeareWork) -> std::io::Result<String> {
+    let texts = Path::new(env!("CARGO_MANIFEST_DIR")).join("shakespeare_texts");
+    fs::read_to_string(texts.join(&work.filename))
 }
 
 /// Process Shakespeare text into documents

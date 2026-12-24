@@ -1,30 +1,26 @@
 //! ACID Transaction Manager
 //!
-//! This module provides a comprehensive transaction manager that ensures
-//! ACID properties while following SOLID design principles.
+//! Combines transaction decisions with a lock table and a per-transaction
+//! list of modifications. It holds no rows and writes no row images: the
+//! storage owner logs its own changes and undoes the ones an abort returns.
+//! `Connection` does not use this manager.
 
-use crate::core::common::types::ids::{PageId, SlotId};
 use crate::core::common::OxidbError;
 use crate::core::transaction::lock_manager::{LockManager, LockMode};
 use crate::core::transaction::manager::TransactionManager;
 use crate::core::types::TransactionId;
 use crate::core::wal::log_manager::LogManager;
-use crate::core::wal::log_record::LogRecord;
 use crate::core::wal::writer::WalWriter;
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, RwLock};
 
-/// ACID Transaction Manager
-/// Follows SOLID's Single Responsibility Principle - manages ACID properties
+/// Transaction decisions, locks and undo lists for a separate storage owner
 pub struct AcidTransactionManager {
     /// Core transaction manager
     transaction_manager: Arc<Mutex<TransactionManager>>,
 
     /// Lock manager for isolation
     lock_manager: Arc<Mutex<LockManager>>,
-
-    /// Log manager for durability
-    log_manager: Arc<LogManager>,
 
     /// Active transactions with their metadata
     active_transactions: Arc<RwLock<HashMap<TransactionId, TransactionMetadata>>>,
@@ -38,8 +34,7 @@ struct TransactionMetadata {
 }
 
 /// Types of modifications for rollback
-#[derive(Debug, Clone)]
-#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Modification {
     Insert { table: String, key: Vec<u8>, value: Vec<u8> },
     Update { table: String, key: Vec<u8>, old_value: Vec<u8>, new_value: Vec<u8> },
@@ -60,12 +55,11 @@ impl AcidTransactionManager {
     #[must_use]
     pub fn new(wal_writer: WalWriter, log_manager: Arc<LogManager>) -> Self {
         let transaction_manager =
-            Arc::new(Mutex::new(TransactionManager::new(wal_writer, log_manager.clone())));
+            Arc::new(Mutex::new(TransactionManager::new(wal_writer, log_manager)));
 
         Self {
             transaction_manager,
             lock_manager: Arc::new(Mutex::new(LockManager::new())),
-            log_manager,
             active_transactions: Arc::new(RwLock::new(HashMap::new())),
         }
     }
@@ -86,13 +80,6 @@ impl AcidTransactionManager {
         let metadata = TransactionMetadata { modifications: Vec::new(), isolation_level };
 
         self.active_transactions.write().unwrap().insert(tx_id, metadata);
-
-        // Log begin transaction
-        let lsn = self.log_manager.next_lsn();
-        let _begin_record = LogRecord::BeginTransaction { lsn, tx_id };
-
-        // Note: In a real implementation, we would write to WAL here
-        // For now, we'll skip the actual WAL writing to avoid compilation issues
 
         Ok(tx_id)
     }
@@ -116,52 +103,32 @@ impl AcidTransactionManager {
         lock_manager.acquire_lock(tx_id.0, &resource.as_bytes().to_vec(), lock_mode)
     }
 
-    /// Record a modification for potential rollback
+    /// Remember a change so that an abort can return it. Nothing is written to
+    /// the log here.
     pub fn record_modification(
         &self,
         tx_id: TransactionId,
         modification: Modification,
     ) -> Result<(), OxidbError> {
-        if let Ok(mut active_txs) = self.active_transactions.write() {
-            if let Some(metadata) = active_txs.get_mut(&tx_id) {
-                metadata.modifications.push(modification);
-
-                // Log the modification for durability
-                let lsn = self.log_manager.next_lsn();
-                let _log_record = LogRecord::UpdateRecord {
-                    lsn,
-                    tx_id,
-                    page_id: PageId(0), // Would be actual page ID
-                    slot_id: SlotId(0),
-                    old_record_data: vec![], // Would be actual old data
-                    new_record_data: vec![], // Would be actual new data
-                    prev_lsn: lsn - 1,       // Would be actual previous LSN
-                };
-
-                // Note: In a real implementation, we would write to WAL here
-                return Ok(());
-            }
-        }
-
-        Err(OxidbError::TransactionNotFound(format!("Transaction {tx_id:?} not found")))
+        self.active_transactions
+            .write()
+            .unwrap()
+            .get_mut(&tx_id)
+            .ok_or_else(|| {
+                OxidbError::TransactionNotFound(format!("Transaction {tx_id:?} not found"))
+            })?
+            .modifications
+            .push(modification);
+        Ok(())
     }
 
-    /// Commit a transaction (ACID Consistency and Durability)
+    /// Commit a transaction through the write-ahead log and release its locks
     pub fn commit_transaction(&self, tx_id: TransactionId) -> Result<(), OxidbError> {
-        // Ensure all modifications are logged (Durability)
-        let _modifications = {
-            let active_txs = self.active_transactions.read().unwrap();
-            active_txs
-                .get(&tx_id)
-                .ok_or_else(|| {
-                    OxidbError::TransactionNotFound(format!("Transaction {tx_id:?} not found"))
-                })?
-                .modifications
-                .clone()
-        };
-
-        // Force WAL to disk before commit (Durability)
-        // Note: In a real implementation, we would force WAL flush here
+        if !self.active_transactions.read().unwrap().contains_key(&tx_id) {
+            return Err(OxidbError::TransactionNotFound(format!(
+                "Transaction {tx_id:?} not found"
+            )));
+        }
 
         // Commit the transaction
         let mut tx_manager = self.transaction_manager.lock().unwrap();
@@ -174,84 +141,34 @@ impl AcidTransactionManager {
         Ok(())
     }
 
-    /// Abort a transaction (ACID Atomicity)
-    pub fn abort_transaction(&self, tx_id: TransactionId) -> Result<(), OxidbError> {
-        // Get modifications to undo
-        let modifications = {
-            let active_txs = self.active_transactions.read().unwrap();
-            active_txs
-                .get(&tx_id)
-                .ok_or_else(|| {
-                    OxidbError::TransactionNotFound(format!("Transaction {tx_id:?} not found"))
-                })?
-                .modifications
-                .clone()
-        };
-
-        // Undo modifications in reverse order (Atomicity)
-        for modification in modifications.iter().rev() {
-            self.undo_modification(tx_id, modification)?;
+    /// Abort a transaction and return its modifications, newest first.
+    ///
+    /// This manager holds no rows. The storage owner must undo each returned
+    /// modification in order, or the aborted changes stay visible.
+    pub fn abort_transaction(&self, tx_id: TransactionId) -> Result<Vec<Modification>, OxidbError> {
+        if !self.active_transactions.read().unwrap().contains_key(&tx_id) {
+            return Err(OxidbError::TransactionNotFound(format!(
+                "Transaction {tx_id:?} not found"
+            )));
         }
 
-        // Abort the transaction
         let mut tx_manager = self.transaction_manager.lock().unwrap();
         tx_manager
             .abort_transaction_by_id(tx_id)
             .map_err(|e| OxidbError::Transaction(format!("Failed to abort transaction: {e}")))?;
 
-        self.finish_lock_ownership(tx_id);
-
-        Ok(())
+        let metadata = self.finish_lock_ownership(tx_id);
+        let mut modifications = metadata.map_or_else(Vec::new, |metadata| metadata.modifications);
+        modifications.reverse();
+        Ok(modifications)
     }
 
-    fn finish_lock_ownership(&self, tx_id: TransactionId) {
+    fn finish_lock_ownership(&self, tx_id: TransactionId) -> Option<TransactionMetadata> {
         // Match acquire_lock and can_read: lock manager before active metadata.
         let mut lock_manager = self.lock_manager.lock().unwrap();
-        self.active_transactions.write().unwrap().remove(&tx_id);
+        let metadata = self.active_transactions.write().unwrap().remove(&tx_id);
         lock_manager.release_locks(tx_id.0);
-    }
-
-    /// Undo a specific modification during transaction rollback
-    /// This is critical for maintaining ACID Atomicity guarantees
-    fn undo_modification(
-        &self,
-        _tx_id: TransactionId,
-        modification: &Modification,
-    ) -> Result<(), OxidbError> {
-        // Note: In a production implementation, this would need access to the storage engine
-        // to perform actual rollback operations. For now, we simulate the operations.
-
-        match modification {
-            Modification::Insert { table, key, value: _ } => {
-                // Undo insert by deleting the record
-                eprintln!("ROLLBACK: Deleting inserted record - table: {table}, key: {key:?}");
-
-                // In a real implementation, we would:
-                // self.storage_engine.delete(table, key)?;
-
-                // For now, we log the operation that would be performed
-                // This maintains the interface contract while acknowledging the limitation
-                Ok(())
-            }
-            Modification::Update { table, key, old_value, new_value: _ } => {
-                // Undo update by restoring old value
-                eprintln!("ROLLBACK: Restoring old value - table: {table}, key: {key:?}, old_value: {old_value:?}");
-
-                // In a real implementation, we would:
-                // self.storage_engine.update(table, key, old_value.clone())?;
-
-                Ok(())
-            }
-            Modification::Delete { table, key, old_value } => {
-                // Undo delete by reinserting the record
-                eprintln!("ROLLBACK: Reinserting deleted record - table: {table}, key: {key:?}, value: {old_value:?}");
-
-                // In a real implementation, we would:
-                // self.storage_engine.insert(table, key, old_value.clone())?;
-
-                Ok(())
-            }
-        }
+        metadata
     }
 
     /// Check read-lock eligibility for an active transaction.
@@ -292,6 +209,27 @@ mod tests {
 
         // Should be able to create the manager
         assert!(acid_manager.active_transactions.read().unwrap().is_empty());
+    }
+
+    #[test]
+    fn abort_returns_modifications_newest_first_and_commit_drops_them() {
+        let temp_file = NamedTempFile::new().unwrap();
+        let wal_writer = WalWriter::new(temp_file.path().to_path_buf(), Default::default());
+        let manager = AcidTransactionManager::new(wal_writer, Arc::new(LogManager::new()));
+        let insert =
+            |key: u8| Modification::Insert { table: "t".into(), key: vec![key], value: vec![key] };
+
+        let aborted = manager.begin_transaction(IsolationLevel::ReadCommitted).unwrap();
+        manager.record_modification(aborted, insert(1)).unwrap();
+        manager.record_modification(aborted, insert(2)).unwrap();
+        assert_eq!(manager.abort_transaction(aborted).unwrap(), [insert(2), insert(1)]);
+        assert!(manager.abort_transaction(aborted).is_err());
+        assert!(manager.record_modification(aborted, insert(3)).is_err());
+
+        let committed = manager.begin_transaction(IsolationLevel::ReadCommitted).unwrap();
+        manager.record_modification(committed, insert(4)).unwrap();
+        manager.commit_transaction(committed).unwrap();
+        assert!(manager.abort_transaction(committed).is_err());
     }
 
     #[test]
@@ -422,7 +360,7 @@ mod tests {
                 let finish = if commit {
                     manager.commit_transaction(owner)
                 } else {
-                    manager.abort_transaction(owner)
+                    manager.abort_transaction(owner).map(drop)
                 };
                 finish.unwrap();
                 let result = grant.join().unwrap();

@@ -96,19 +96,6 @@ impl WalWriter {
         };
 
         if should_flush {
-            let flush_reason = if matches!(record, LogRecord::CommitTransaction { .. }) {
-                "Commit transaction"
-            } else if self.buffer.len() >= self.config.max_buffer_size {
-                "Buffer size limit reached"
-            } else if self.is_periodic_flush_due() {
-                "Periodic flush interval"
-            } else {
-                "Unknown"
-            };
-
-            eprintln!(
-                "[core::wal::writer::WalWriter::add_record] Triggering flush: {flush_reason}"
-            );
             self.flush()?;
         }
 
@@ -135,7 +122,6 @@ impl WalWriter {
         let mut file = if self.wal_file_path.exists() {
             OpenOptions::new().create(true).append(true).open(&self.wal_file_path).map_err(|e| {
                 let error_msg = format!("Failed to open existing WAL file: {e}");
-                eprintln!("[core::wal::writer::WalWriter::flush] {error_msg}");
                 IoError::other(error_msg)
             })?
         } else {
@@ -143,14 +129,12 @@ impl WalWriter {
             if let Some(parent) = self.wal_file_path.parent() {
                 std::fs::create_dir_all(parent).map_err(|e| {
                     let error_msg = format!("Failed to create WAL parent directory: {e}");
-                    eprintln!("[core::wal::writer::WalWriter::flush] {error_msg}");
                     IoError::other(error_msg)
                 })?;
             }
 
             std::fs::File::create(&self.wal_file_path).map_err(|e| {
                 let error_msg = format!("Failed to create WAL file: {e}");
-                eprintln!("[core::wal::writer::WalWriter::flush] {error_msg}");
                 IoError::other(error_msg)
             })?
         };

@@ -115,9 +115,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
                 };
                 match result {
                     // Acquire write lock
-                    Ok(()) => {
-                        eprintln!("[Executor::handle_create_table] Successfully created index '{}' for table '{}', column '{}'.", index_name, table_name, col_def.name);
-                    }
+                    Ok(()) => {}
                     Err(OxidbError::Index(msg)) if msg.contains("already exists") => {
                         // This case might occur if an index with the same name somehow exists.
                         // For CREATE TABLE, this should ideally not happen if table names are unique

@@ -3,8 +3,9 @@
 //! This benchmark suite measures raw database performance using parameterized queries
 //! to avoid string allocation overhead that would skew results.
 
-use criterion::{black_box, criterion_group, criterion_main, Criterion, Throughput};
+use criterion::{criterion_group, criterion_main, Criterion, Throughput};
 use kleio::{Connection, Value};
+use std::hint::black_box;
 use std::time::Duration;
 
 /// Benchmark INSERT operations using parameterized queries
@@ -137,7 +138,7 @@ fn bench_select_operations(c: &mut Criterion) {
         );
     });
 
-    group.bench_function("parameterized_filtered_select", |b| {
+    group.bench_function("filtered_select", |b| {
         b.iter_batched(
             || {
                 // Setup: Create and populate table
@@ -159,10 +160,9 @@ fn bench_select_operations(c: &mut Criterion) {
                 conn
             },
             |mut conn| {
-                // Measured operation: Filtered select using parameterized query (simple comparison)
-                let select_sql = "SELECT * FROM bench_filtered_select WHERE age > ?";
-                let params = [Value::Integer(25)];
-                black_box(conn.execute_with_params(select_sql, &params).unwrap());
+                // Bound parameters support equality only, so the comparison is a literal.
+                let select_sql = "SELECT * FROM bench_filtered_select WHERE age > 25";
+                black_box(conn.execute(select_sql).unwrap());
             },
             criterion::BatchSize::SmallInput,
         );

@@ -4,7 +4,7 @@
 //! to identify bottlenecks and apply optimizations using elite programming practices.
 
 use kleio::{Connection, OxidbError};
-use rand::Rng;
+use rand::RngExt;
 use std::time::{Duration, Instant};
 
 /// Demonstrates performance optimization techniques
@@ -94,12 +94,12 @@ fn setup_test_schema(conn: &mut Connection) -> Result<(), OxidbError> {
     )?;
 
     // Insert test data using efficient batch operations
-    let mut rng = rand::thread_rng();
+    let mut rng = rand::rng();
 
     // Insert users with vectors for similarity search
     for i in 1..=1000 {
         let vector_str =
-            (0..128).map(|_| rng.gen_range(0.0..1.0).to_string()).collect::<Vec<_>>().join(", ");
+            (0..128).map(|_| rng.random_range(0.0..1.0).to_string()).collect::<Vec<_>>().join(", ");
 
         conn.execute(&format!(
             "INSERT INTO users (id, username, email, created_at, profile_vector) 
@@ -114,7 +114,7 @@ fn setup_test_schema(conn: &mut Connection) -> Result<(), OxidbError> {
 
     // Insert posts
     for i in 1..=5000 {
-        let user_id = rng.gen_range(1..=1000);
+        let user_id = rng.random_range(1..=1000);
         conn.execute(&format!(
             "INSERT INTO posts (id, user_id, title, content, created_at, tags) 
              VALUES ({}, {}, 'Post {}', 'Content for post {}', {}, 'tag{}')",
@@ -129,8 +129,8 @@ fn setup_test_schema(conn: &mut Connection) -> Result<(), OxidbError> {
 
     // Insert comments
     for i in 1..=10000 {
-        let post_id = rng.gen_range(1..=5000);
-        let user_id = rng.gen_range(1..=1000);
+        let post_id = rng.random_range(1..=5000);
+        let user_id = rng.random_range(1..=1000);
         conn.execute(&format!(
             "INSERT INTO comments (id, post_id, user_id, content, created_at) 
              VALUES ({}, {}, {}, 'Comment {}', {})",
