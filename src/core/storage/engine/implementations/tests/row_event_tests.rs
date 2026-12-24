@@ -463,7 +463,7 @@ fn active_gc_sparse_inline_cutoff_and_spill_keep_exact_authority() {
     // inline cutoff, first spill and later spilled duplicates (including
     // pending and omitted creators). Two spilling rows reuse scratch.
     let ids: Vec<_> =
-        (0_u64..32).map(|i| if i % 2 == 0 { u64::MAX - i * 128 } else { 127 + i * 128 }).collect();
+        (0_u64..33).map(|i| if i % 2 == 0 { u64::MAX - i * 128 } else { 127 + i * 128 }).collect();
     let pending = ids[0];
     let omitted = ids[1];
 
