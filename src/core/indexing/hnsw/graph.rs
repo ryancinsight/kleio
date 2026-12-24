@@ -1,4 +1,4 @@
-use rand::Rng;
+use rand::RngExt;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
 
@@ -111,8 +111,8 @@ impl HnswGraph {
 
     /// Generate random layer for a new node
     pub fn random_layer(&self) -> usize {
-        let mut rng = rand::thread_rng();
-        let level = (-rng.gen::<f64>().ln() * self.ml).floor() as usize;
+        let mut rng = rand::rng();
+        let level = (-rng.random::<f64>().ln() * self.ml).floor() as usize;
         level.min(16) // Cap at reasonable maximum
     }
 

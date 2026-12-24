@@ -294,11 +294,11 @@ struct RandomProjection {
 
 impl RandomProjection {
     fn new(dimension: usize) -> Result<Self, OxidbError> {
-        use rand::Rng;
+        use rand::RngExt;
         
-        let mut rng = rand::thread_rng();
+        let mut rng = rand::rng();
         let projection_vector: Vec<f32> = (0..dimension)
-            .map(|_| rng.gen_range(-1.0..1.0))
+            .map(|_| rng.random_range(-1.0..1.0))
             .collect();
 
         Ok(Self { projection_vector })

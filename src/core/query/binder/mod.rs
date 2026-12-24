@@ -53,7 +53,6 @@ impl Binder {
             // If AstStatement is non_exhaustive or has other variants, _ might be needed.
             // Assuming for now all variants are covered or it's okay for this to be exhaustive.
         };
-        eprintln!("[Binder] Attempting to bind statement: {stmt_type:?}");
         Err(BindError::NotImplemented { statement_type: stmt_type.to_string() })
     }
 }

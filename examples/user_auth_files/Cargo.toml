@@ -19,7 +19,3 @@ chrono = { version = "0.4", features = ["serde"] } # For potential timestamping,
 # Basic hashing - replace with a proper crypto library for real applications
 sha2 = "0.10"
 hex = "0.4"
-
-[[bin]]
-name = "user_auth_files"
-path = "main.rs"

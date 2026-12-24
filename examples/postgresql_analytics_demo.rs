@@ -278,8 +278,8 @@ fn generate_sample_data(db: &mut Oxidb) -> Result<(), OxidbError> {
             (rand::random::<f64>() * 100.0) + 10.0,
             (rand::random::<f64>() * 500.0) + 50.0,
             rand::random::<f64>() * 20.0,
-            channels[rand::random::<usize>() % channels.len()],
-            regions[rand::random::<usize>() % regions.len()],
+            channels[rand::random_range(0..channels.len())],
+            regions[rand::random_range(0..regions.len())],
             (rand::random::<u32>() % 10) + 1
         );
         db.execute_query_str(&sql)?;
@@ -312,8 +312,8 @@ fn generate_sample_data(db: &mut Oxidb) -> Result<(), OxidbError> {
             if rand::random::<bool>() { "purchase" } else { "refund" },
             if rand::random::<bool>() { "credit_card" } else { "paypal" },
             rand::random::<bool>(),
-            segments[rand::random::<usize>() % segments.len()],
-            channels[rand::random::<usize>() % channels.len()]
+            segments[rand::random_range(0..segments.len())],
+            channels[rand::random_range(0..channels.len())]
         );
         db.execute_query_str(&sql)?;
     }
@@ -351,9 +351,9 @@ fn generate_sample_data(db: &mut Oxidb) -> Result<(), OxidbError> {
             rand::random::<bool>(),
             rand::random::<f64>() < 0.1, // 10% conversion rate
             if rand::random::<f64>() < 0.1 { rand::random::<f64>() * 200.0 } else { 0.0 },
-            traffic_sources[rand::random::<usize>() % traffic_sources.len()],
-            devices[rand::random::<usize>() % devices.len()],
-            countries[rand::random::<usize>() % countries.len()]
+            traffic_sources[rand::random_range(0..traffic_sources.len())],
+            devices[rand::random_range(0..devices.len())],
+            countries[rand::random_range(0..countries.len())]
         );
         db.execute_query_str(&sql)?;
     }
