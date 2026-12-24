@@ -74,7 +74,8 @@ impl PendingDecisions {
 pub struct SimpleFileKvStore {
     pub(super) file_path: PathBuf, // Made pub(super) for access from persistence/recovery
     pub(super) cache: HashMap<Vec<u8>, Vec<RowEvent<Vec<u8>>>>, // pub(super)
-    pub(super) wal_writer: WalWriter, // pub(super)
+    // Keep the writer private: append_wal must observe every synced record.
+    wal_writer: WalWriter,
     committed: HashSet<u64>,
     retired_uncommitted: HashSet<u64>,
     pending: PendingDecisions,
