@@ -121,7 +121,10 @@ does not restrict arbitrary valid read subsets. A DELETE of retained
 history appends a tombstone even when the current row is absent. If there
 is no retained history, a tombstone need not be materialized: there is no
 earlier eligible value to mask, and any later PUT comes after the DELETE.
-The physical DELETE record is still appended. After a quiescent collection,
+The physical DELETE record is still appended. An unresolved no-history
+DELETE has no retained row event; legacy checkpoint admission still does
+not account for every outstanding transaction with no row events.
+After a quiescent collection,
 earlier live views are no longer eligible; WAL-only recovery may reconstruct
 coherent older views until the next collection. These are low-level
 visibility rules, not general concurrent legacy SQL isolation or a

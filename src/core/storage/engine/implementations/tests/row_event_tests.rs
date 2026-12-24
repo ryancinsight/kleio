@@ -334,3 +334,58 @@ fn active_gc_removes_same_creator_tombstone_predecessors_without_hiding_older_vi
     assert_eq!(memory.data[&key], expected);
     println!("ROW_EVENT_LAYOUT,vec_u8_bytes={}", std::mem::size_of::<RowEvent<Vec<u8>>>());
 }
+
+#[test]
+fn pending_foreign_tombstone_conflicts_and_interleaved_creator_reclaims_by_id() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("tombstone-conflicts.db");
+    let mut file = SimpleFileKvStore::new(&path).unwrap();
+    let mut memory = InMemoryKvStore::new();
+    let key = b"row";
+    fn drive<S: KeyValueStore<Vec<u8>, Vec<u8>>>(store: &mut S, key: &[u8]) -> Oracle {
+        let mut model = Oracle::default();
+        put(store, &mut model, key, 0, 1, b"A");
+        delete(store, &mut model, key, 1, 2);
+        let forged = HashSet::from([1]);
+        assert!(matches!(
+            store.delete(&key.to_vec(), &tx(2), 3, &forged),
+            Err(OxidbError::LockConflict { .. })
+        ));
+        assert!(matches!(
+            store.delete(&key.to_vec(), &tx(0), 3, &forged),
+            Err(OxidbError::LockConflict { .. })
+        ));
+        assert!(matches!(
+            store.put(key.to_vec(), b"bad".to_vec(), &tx(0), 3),
+            Err(OxidbError::LockConflict { .. })
+        ));
+        assert_eq!(store.get(&key.to_vec(), 1, &HashSet::new()).unwrap(), None);
+        assert_eq!(store.get(&key.to_vec(), 0, &HashSet::new()).unwrap(), Some(b"A".to_vec()));
+        // Overlapping PUT remains admitted. Append order is A, tombstone
+        // from 1, value from 2, then another value from 1.
+        put(store, &mut model, key, 2, 1, b"B");
+        put(store, &mut model, key, 1, 1, b"C");
+        commit(store, &mut model, 1, 4);
+        commit(store, &mut model, 2, 3);
+        model.qualify(store, 0);
+        store.gc(GcHorizon::ReadersMayBeActive, &model.committed).unwrap();
+        model.qualify(store, 0);
+        model
+    }
+    let model = drive(&mut file, key);
+    drive(&mut memory, key);
+    let expected = [
+        RowEvent::put(0, b"A".to_vec()),
+        RowEvent::put(2, b"B".to_vec()),
+        RowEvent::put(1, b"C".to_vec()),
+    ];
+    assert_eq!(file.get_cache_entry_for_test(&key.to_vec()).unwrap(), &expected);
+    assert_eq!(memory.data[&key.to_vec()], expected);
+    let crash = dir.path().join("tombstone-crash.db");
+    std::fs::copy(path.with_extension("db.wal"), crash.with_extension("db.wal")).unwrap();
+    let mut recovered = SimpleFileKvStore::new(&crash).unwrap();
+    model.qualify(&recovered, 0);
+    recovered.gc(GcHorizon::ReadersMayBeActive, &model.committed).unwrap();
+    model.qualify(&recovered, 0);
+    assert_eq!(recovered.get_cache_entry_for_test(&key.to_vec()).unwrap(), &expected);
+}
