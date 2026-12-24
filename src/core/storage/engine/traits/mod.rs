@@ -173,8 +173,9 @@ pub(crate) fn reclaim_obsolete_events<K, V>(
         result
     };
     // The usual append order has nondecreasing IDs. Interleaved nearby IDs
-    // can reuse one register; sparse IDs use a lazily allocated scratch set.
-    let mut sparse_seen = None;
+    // can reuse one register; small sparse cohorts use bounded inline storage.
+    // Only larger sparse cohorts need a lazily allocated scratch set.
+    let mut sparse_seen: Option<HashSet<u64>> = None;
     rows.retain(|_, events| {
         if events.is_empty() {
             return false;
@@ -232,10 +233,34 @@ pub(crate) fn reclaim_obsolete_events<K, V>(
                     newest
                 });
             } else {
-                let seen = sparse_seen.get_or_insert_with(HashSet::new);
-                seen.clear();
+                // Sparse IDs need exact identity comparisons, not just a
+                // modulo bitmap. Keep common small cohorts on the stack;
+                // linear search is bounded by 32 IDs, regardless of history
+                // length. Spill once to reusable per-collection scratch.
+                const INLINE_IDS: usize = 32;
+                let mut inline = [0_u64; INLINE_IDS];
+                let mut count = 0;
+                let mut spilled = false;
                 events.retain(|event| {
-                    !settled(event.transaction_id) || seen.insert(event.transaction_id)
+                    let id = event.transaction_id;
+                    let newest = if spilled {
+                        sparse_seen.as_mut().expect("initialized on spill").insert(id)
+                    } else if inline[..count].contains(&id) {
+                        false
+                    } else if count < INLINE_IDS {
+                        inline[count] = id;
+                        count += 1;
+                        true
+                    } else {
+                        let seen = sparse_seen.get_or_insert_with(HashSet::new);
+                        seen.clear();
+                        seen.extend(inline);
+                        spilled = true;
+                        seen.insert(id)
+                    };
+                    // Only duplicates need an authoritative decision lookup;
+                    // the newest event always remains, even when pending.
+                    newest || !settled(id)
                 });
             }
             events.reverse();

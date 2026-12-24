@@ -450,3 +450,85 @@ fn active_gc_bitmap_boundary_and_sparse_maximum_ids_match_powerset() {
     assert_eq!(recovered.get_cache_entry_for_test(&bitmap.to_vec()).unwrap(), &bitmap_expected);
     assert_eq!(recovered.get_cache_entry_for_test(&sparse.to_vec()).unwrap(), &sparse_expected);
 }
+
+#[test]
+fn active_gc_sparse_inline_cutoff_and_spill_keep_exact_authority() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("sparse-cutoff.db");
+    let mut file = SimpleFileKvStore::new(&path).unwrap();
+    let mut memory = InMemoryKvStore::new();
+
+    // These IDs have identical low bits, but alternate between distant
+    // regions including the upper u64 boundary. Two rows sit on either
+    // side of the 32-creator inline cutoff (including transaction zero).
+    let ids: Vec<_> =
+        (0_u64..32).map(|i| if i % 2 == 0 { u64::MAX - i * 128 } else { 127 + i * 128 }).collect();
+    let pending = ids[0];
+    let omitted = ids[1];
+
+    fn drive<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
+        store: &mut S,
+        ids: &[u64],
+        pending: u64,
+        omitted: u64,
+    ) -> Oracle {
+        let keys = [b"inline".as_slice(), b"spill".as_slice(), b"inline-after".as_slice()];
+        let mut model = Oracle::default();
+        for (i, key) in keys.into_iter().enumerate() {
+            put(store, &mut model, key, 0, 0, b"seed");
+            let count = if i == 1 { 32 } else { 31 };
+            for round in 0_u8..3 {
+                for (j, &id) in ids[..count].iter().enumerate() {
+                    put(store, &mut model, key, id, j as u64, &[round, j as u8]);
+                }
+            }
+        }
+        for (i, &id) in ids.iter().enumerate() {
+            if id != pending {
+                commit(store, &mut model, id, i as u64);
+            }
+        }
+        // A forged supplied commit cannot authorize removing a pending
+        // creator, and an actual commit omitted from supplied authority
+        // also cannot authorize removal.
+        let mut supplied = model.committed.clone();
+        supplied.remove(&omitted);
+        supplied.insert(pending);
+        store.gc(GcHorizon::ReadersMayBeActive, &supplied).unwrap();
+        store.gc(GcHorizon::ReadersMayBeActive, &supplied).unwrap();
+        for key in keys {
+            for own in [0, pending] {
+                let mut views = vec![HashSet::new(), model.committed.clone(), supplied.clone()];
+                views.extend(ids.iter().map(|&id| HashSet::from([id])));
+                views.extend(ids.windows(2).map(|pair| HashSet::from([pair[0], pair[1]])));
+                for view in views {
+                    assert_eq!(
+                        store.get(&key.to_vec(), own, &view).unwrap(),
+                        model.get(key, own, &view)
+                    );
+                }
+            }
+        }
+        model
+    }
+
+    let model = drive(&mut file, &ids, pending, omitted);
+    drive(&mut memory, &ids, pending, omitted);
+    for (key, n) in
+        [(b"inline".as_slice(), 32), (b"spill".as_slice(), 33), (b"inline-after".as_slice(), 32)]
+    {
+        let expected: Vec<_> = model.events[key]
+            .iter()
+            .enumerate()
+            .filter(|(i, (id, _))| {
+                *id == pending
+                    || *id == omitted
+                    || !model.events[key][i + 1..].iter().any(|(later, _)| later == id)
+            })
+            .map(|(_, (id, value))| RowEvent::put(*id, value.clone().unwrap()))
+            .collect();
+        assert_eq!(expected.len(), n + 4);
+        assert_eq!(file.get_cache_entry_for_test(&key.to_vec()).unwrap(), &expected);
+        assert_eq!(memory.data[key], expected);
+    }
+}
