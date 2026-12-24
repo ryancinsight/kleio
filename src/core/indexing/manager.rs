@@ -41,7 +41,7 @@ impl IndexManager {
                     e.kind(),
                     format!(
                         "Failed to create index base directory {:?}. Underlying error: {} (kind: {:?})",
-                        &base_path, e, e.kind()
+                        base_path, e, e.kind()
                     ),
                 ))
             })?;
@@ -50,7 +50,7 @@ impl IndexManager {
                 std::io::ErrorKind::InvalidInput,
                 format!(
                     "Index base path {:?} exists but is not a directory. Please ensure the path points to a valid directory.",
-                    &base_path
+                    base_path
                 ),
             )));
         }
@@ -372,7 +372,7 @@ mod tests {
         if let Err(OxidbError::Io(io_err)) = result {
             assert_eq!(io_err.kind(), std::io::ErrorKind::InvalidInput);
         } else {
-            assert!(false, "Expected OxidbError::Io for base_path being a file, got {:?}", result);
+            panic!("Expected OxidbError::Io for base_path being a file, got {:?}", result);
         }
         Ok(())
     }

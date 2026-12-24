@@ -62,12 +62,8 @@ fn compute_aggregates_no_group(
     for agg in aggregates {
         let value = match agg.function {
             AggregateFunction::Count => {
-                if agg.column_index.is_none() {
-                    // COUNT(*)
-                    DataType::Integer(rows.len() as i64)
-                } else {
+                if let Some(col_idx) = agg.column_index {
                     // COUNT(column) - count non-null values
-                    let col_idx = agg.column_index.unwrap();
                     let count = rows
                         .iter()
                         .filter(|row| {
@@ -75,6 +71,9 @@ fn compute_aggregates_no_group(
                         })
                         .count();
                     DataType::Integer(count as i64)
+                } else {
+                    // COUNT(*)
+                    DataType::Integer(rows.len() as i64)
                 }
             }
             AggregateFunction::Sum => {

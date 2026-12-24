@@ -11,11 +11,13 @@ fn tx(id: u64) -> Transaction {
     Transaction::new(TransactionId(id))
 }
 
+type Event = (u64, Option<Vec<u8>>);
+
 // Independent forward-fold oracle; it intentionally stores even no-op
 // tombstones and does not perform the engine's GC or reversed lookup.
 #[derive(Clone, Default)]
 struct Oracle {
-    events: BTreeMap<Vec<u8>, Vec<(u64, Option<Vec<u8>>)>>,
+    events: BTreeMap<Vec<u8>, Vec<Event>>,
     committed: HashSet<u64>,
 }
 

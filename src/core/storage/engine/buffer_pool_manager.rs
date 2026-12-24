@@ -4,6 +4,9 @@ use crate::core::common::types::PageId as CommonPageId; // Using alias to avoid 
 use crate::core::common::OxidbError;
 use std::collections::{HashMap, VecDeque};
 use std::sync::{Arc, Mutex, MutexGuard, RwLock, TryLockError};
+
+/// A page that stays in its frame until it is unpinned.
+type PinnedPage = (CommonPageId, Arc<RwLock<[u8; PAGE_SIZE]>>);
 // Removed use std::usize; as it's implicitly available
 
 #[derive(Debug)]
@@ -219,10 +222,7 @@ impl BufferPoolManager {
     /// Admit a victim's exclusive data guard before touching disk or
     /// publishing any map/queue changes. The same guard persists across
     /// dirty writeback and replacement: no read-to-write gap.
-    fn install_page(
-        &mut self,
-        request: PageRequest,
-    ) -> Result<(CommonPageId, Arc<RwLock<[u8; PAGE_SIZE]>>), OxidbError> {
+    fn install_page(&mut self, request: PageRequest) -> Result<PinnedPage, OxidbError> {
         let (frame_idx, source, mut frame) =
             Self::find_victim_frame(&self.frames, &self.free_list, &self.replacer_queue)?;
         let Frame { page_id, data, pin_count, is_dirty } = &mut *frame;
@@ -362,6 +362,7 @@ impl BufferPoolManager {
     /// Returns `OxidbError::BufferPool` if:
     /// - Page ID in frame doesn't match expected page ID
     /// - Disk write operation fails
+    ///
     /// A dirty page held by a writer returns LockConflict without clearing
     /// its dirty bit; a poisoned page lock is a distinct Lock error.
     pub fn flush_page(&mut self, page_id: CommonPageId) -> Result<(), OxidbError> {
@@ -402,9 +403,10 @@ impl BufferPoolManager {
     /// Returns `OxidbError` if:
     /// - Page allocation in disk manager fails
     /// - Buffer admission fails (including busy/poison before disk allocation)
+    ///
     /// Successful dirty writeback followed by an allocation I/O failure may
     /// still have reached disk; pool publication itself is failure-atomic.
-    pub fn new_page(&mut self) -> Result<(CommonPageId, Arc<RwLock<[u8; PAGE_SIZE]>>), OxidbError> {
+    pub fn new_page(&mut self) -> Result<PinnedPage, OxidbError> {
         self.install_page(PageRequest::New)
     }
 
@@ -641,7 +643,7 @@ mod tests {
         if let Err(OxidbError::BufferPool(msg)) = result {
             assert!(msg.contains("No free or unpinned frames available"));
         } else {
-            assert!(false, "Expected BufferPool error");
+            panic!("Expected BufferPool error");
         }
     }
 
@@ -662,7 +664,7 @@ mod tests {
         if let Err(OxidbError::BufferPool(msg)) = result {
             assert!(msg.contains("pin count is already zero"));
         } else {
-            assert!(false, "Expected BufferPool error");
+            panic!("Expected BufferPool error");
         }
     }
 }

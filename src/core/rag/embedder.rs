@@ -424,7 +424,10 @@ mod tests {
         );
 
         assert_eq!(features.len(), 6);
-        assert!(features.iter().all(|&x| x >= 0.0 && x <= 1.0), "Features should be normalized");
+        assert!(
+            features.iter().all(|&x| (0.0..=1.0).contains(&x)),
+            "Features should be normalized"
+        );
     }
 
     #[tokio::test]

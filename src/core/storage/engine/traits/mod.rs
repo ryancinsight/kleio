@@ -5,6 +5,9 @@ use crate::core::common::OxidbError;
 use crate::core::transaction::Transaction;
 use std::collections::HashSet;
 
+/// The keys and values of a store scan.
+pub(crate) type RawRows = Vec<(Vec<u8>, Vec<u8>)>;
+
 /// One row mutation in physical append order. A delete is not a special
 /// value: an empty value remains a present row.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -354,10 +357,6 @@ pub trait KeyValueStore<K, V>: Send + Sync + 'static {
     /// select `ReadersMayBeActive`. Following `Quiescent`, reading with a
     /// pre-reclamation committed set is outside the snapshot contract.
     fn gc(&mut self, horizon: GcHorizon, committed_ids: &HashSet<u64>) -> Result<(), OxidbError>;
-
-    // Other potential methods:
-    // fn scan(&self, key_prefix: &K) -> Result<Vec<(K, V)>, OxidbError>;
-    // fn clear(&mut self) -> Result<(), DbError>;
 
     /// Scans all key-value pairs in the store.
     ///

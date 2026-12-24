@@ -495,10 +495,10 @@ mod tests {
         let (temp_file, expected_records) = create_test_wal_file();
         let reader = WalReader::with_defaults(temp_file.path());
 
-        let mut iterator = reader.iter_records().expect("Failed to create iterator");
+        let iterator = reader.iter_records().expect("Failed to create iterator");
         let mut collected_records = Vec::new();
 
-        while let Some(record_result) = iterator.next() {
+        for record_result in iterator {
             let record = record_result.expect("Failed to read record");
             collected_records.push(record);
         }
@@ -529,7 +529,7 @@ mod tests {
                 LogRecord::CommitTransaction { tx_id, .. } => {
                     assert_eq!(*tx_id, TransactionId(100))
                 }
-                _ => assert!(false, "Unexpected record type"),
+                _ => panic!("Unexpected record type"),
             }
         }
     }

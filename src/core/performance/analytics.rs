@@ -270,42 +270,6 @@ pub enum BottleneckSeverity {
     Critical,
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::core::performance::metrics::PerformanceMetrics;
-
-    #[test]
-    fn test_performance_analyzer() {
-        let analyzer = PerformanceAnalyzer::new();
-        let mut metrics = PerformanceMetrics::new();
-
-        // Add some test data
-        metrics.record_query("SELECT * FROM users", Duration::from_millis(100), 5);
-        metrics.record_transaction(Duration::from_millis(200), 3);
-
-        let report = analyzer.analyze(&metrics);
-
-        assert_eq!(report.query_analysis.total_queries, 1);
-        assert_eq!(report.transaction_analysis.total_transactions, 1);
-        assert!(!report.recommendations.is_empty());
-    }
-
-    #[test]
-    fn test_slow_query_detection() {
-        let analyzer = PerformanceAnalyzer::with_threshold(Duration::from_millis(50));
-        let mut metrics = PerformanceMetrics::new();
-
-        // Add a slow query
-        metrics.record_query("SELECT * FROM large_table", Duration::from_millis(100), 1000);
-
-        let report = analyzer.analyze(&metrics);
-
-        assert!(report.query_analysis.slow_queries_detected);
-        assert!(report.bottlenecks.severity >= BottleneckSeverity::High);
-    }
-}
-
 impl fmt::Display for PerformanceReport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         writeln!(f, "=== Performance Report ===")?;
@@ -376,4 +340,40 @@ fn format_bytes(bytes: u64) -> String {
     }
 
     format!("{:.2} {}", size, UNITS[unit_index])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::performance::metrics::PerformanceMetrics;
+
+    #[test]
+    fn test_performance_analyzer() {
+        let analyzer = PerformanceAnalyzer::new();
+        let mut metrics = PerformanceMetrics::new();
+
+        // Add some test data
+        metrics.record_query("SELECT * FROM users", Duration::from_millis(100), 5);
+        metrics.record_transaction(Duration::from_millis(200), 3);
+
+        let report = analyzer.analyze(&metrics);
+
+        assert_eq!(report.query_analysis.total_queries, 1);
+        assert_eq!(report.transaction_analysis.total_transactions, 1);
+        assert!(!report.recommendations.is_empty());
+    }
+
+    #[test]
+    fn test_slow_query_detection() {
+        let analyzer = PerformanceAnalyzer::with_threshold(Duration::from_millis(50));
+        let mut metrics = PerformanceMetrics::new();
+
+        // Add a slow query
+        metrics.record_query("SELECT * FROM large_table", Duration::from_millis(100), 1000);
+
+        let report = analyzer.analyze(&metrics);
+
+        assert!(report.query_analysis.slow_queries_detected);
+        assert!(report.bottlenecks.severity >= BottleneckSeverity::High);
+    }
 }

@@ -402,18 +402,16 @@ impl SqlParser {
         let mut joins = Vec::new();
         // Loop to parse JOIN clauses
         loop {
-            let current_join_type: ast::JoinType;
-
-            match self.peek().cloned() {
+            let current_join_type: ast::JoinType = match self.peek().cloned() {
                 // Cloned to allow further peeking/consuming inside match arms or after
                 Some(Token::Join) => {
                     self.consume(Token::Join)?;
-                    current_join_type = ast::JoinType::Inner;
+                    ast::JoinType::Inner
                 }
                 Some(Token::Inner) => {
                     self.consume(Token::Inner)?;
                     self.consume(Token::Join)?;
-                    current_join_type = ast::JoinType::Inner;
+                    ast::JoinType::Inner
                 }
                 Some(Token::Left) => {
                     self.consume(Token::Left)?;
@@ -421,7 +419,7 @@ impl SqlParser {
                         self.consume(Token::Outer)?;
                     }
                     self.consume(Token::Join)?;
-                    current_join_type = ast::JoinType::LeftOuter;
+                    ast::JoinType::LeftOuter
                 }
                 Some(Token::Right) => {
                     self.consume(Token::Right)?;
@@ -429,7 +427,7 @@ impl SqlParser {
                         self.consume(Token::Outer)?;
                     }
                     self.consume(Token::Join)?;
-                    current_join_type = ast::JoinType::RightOuter;
+                    ast::JoinType::RightOuter
                 }
                 Some(Token::Full) => {
                     self.consume(Token::Full)?;
@@ -437,17 +435,17 @@ impl SqlParser {
                         self.consume(Token::Outer)?;
                     }
                     self.consume(Token::Join)?;
-                    current_join_type = ast::JoinType::FullOuter;
+                    ast::JoinType::FullOuter
                 }
                 Some(Token::Cross) => {
                     self.consume(Token::Cross)?;
                     self.consume(Token::Join)?;
-                    current_join_type = ast::JoinType::Cross;
+                    ast::JoinType::Cross
                 }
                 _ => {
                     break;
                 } // Not a JOIN keyword
-            }
+            };
 
             let right_table_name =
                 self.expect_identifier("Expected table name after JOIN clause")?;

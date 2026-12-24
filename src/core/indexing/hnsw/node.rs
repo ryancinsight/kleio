@@ -182,7 +182,7 @@ mod tests {
         let vec3 = vec![1.0, 0.0, 0.0]; // Same as vec1
 
         // Euclidean distance
-        assert!((euclidean_distance(&vec1, &vec2) - 1.414_214).abs() < 0.001);
+        assert!((euclidean_distance(&vec1, &vec2) - std::f32::consts::SQRT_2).abs() < 0.001);
         assert!(euclidean_distance(&vec1, &vec3) < 0.001);
 
         // Cosine similarity
@@ -198,7 +198,7 @@ mod tests {
 
         let node = HnswNode::new(0, vector1, pk, 0);
 
-        assert!((node.distance_to(&vector2) - 1.414_214).abs() < 0.001);
+        assert!((node.distance_to(&vector2) - std::f32::consts::SQRT_2).abs() < 0.001);
         assert!(node.cosine_similarity_to(&vector2).abs() < 0.001);
     }
 
@@ -210,7 +210,7 @@ mod tests {
         let euclidean = DistanceFunction::Euclidean;
         let cosine = DistanceFunction::Cosine;
 
-        assert!((euclidean.calculate(&vec1, &vec2) - 1.414_214).abs() < 0.001);
+        assert!((euclidean.calculate(&vec1, &vec2) - std::f32::consts::SQRT_2).abs() < 0.001);
         assert!((cosine.calculate(&vec1, &vec2) - 1.0).abs() < 0.001); // 1 - 0 (orthogonal)
     }
 }

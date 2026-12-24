@@ -403,13 +403,6 @@ impl Config {
     }
 }
 
-// Add this to src/core/mod.rs
-// pub mod config;
-
-// Add this to src/core/common/error.rs
-// #[error("Configuration error: {0}")]
-// Configuration(String),
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -564,7 +557,7 @@ mod tests {
             // Changed
             assert!(msg.contains("Failed to parse config file"));
         } else {
-            assert!(false, "Expected OxidbError::Configuration, got {:?}", result);
+            panic!("Expected OxidbError::Configuration, got {:?}", result);
             // Changed
         }
     }

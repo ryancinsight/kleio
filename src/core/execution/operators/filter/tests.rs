@@ -3,7 +3,7 @@ use crate::core::common::OxidbError;
 use crate::core::execution::operators::filter::FilterOperator; // Import the FilterOperator
 use crate::core::execution::{ExecutionOperator, Tuple};
 use crate::core::optimizer::Expression;
-use crate::core::types::DataType;
+use crate::core::types::{DataType, OrderedFloat};
 use std::sync::{Arc, Mutex};
 
 // Mock ExecutionOperator for testing purposes
@@ -274,7 +274,7 @@ fn test_filter_unsupported_operator_in_compare() -> Result<(), OxidbError> {
         OxidbError::NotImplemented { feature } => {
             assert!(feature.contains("Operator 'IS DISTINCT FROM' not implemented in CompareOp."))
         }
-        e => assert!(false, "Expected NotImplemented error, got {:?}", e),
+        e => panic!("Expected NotImplemented error, got {:?}", e),
     }
     Ok(())
 }
@@ -291,7 +291,7 @@ fn test_filter_unsupported_operator_in_binary() -> Result<(), OxidbError> {
         OxidbError::NotImplemented { feature } => {
             assert!(feature.contains("Logical operator 'XOR' not implemented in BinaryOp."))
         }
-        e => assert!(false, "Expected NotImplemented error, got {:?}", e),
+        e => panic!("Expected NotImplemented error, got {:?}", e),
     }
     Ok(())
 }
@@ -308,7 +308,24 @@ fn test_filter_unsupported_expression_type() -> Result<(), OxidbError> {
         OxidbError::NotImplemented { feature } => {
             assert!(feature.contains("not supported as a predicate yet"))
         }
-        e => assert!(false, "Expected NotImplemented error, got {:?}", e),
+        e => panic!("Expected NotImplemented error, got {:?}", e),
+    }
+    Ok(())
+}
+
+#[test]
+fn a_nan_sorts_after_every_number_in_a_filter() -> Result<(), OxidbError> {
+    let rows = [1.0, 3.0, f64::NAN].map(|v| vec![DataType::Float(OrderedFloat(v))]);
+    // An integer bound and a float bound keep the same rows.
+    for bound in [DataType::Integer(2), DataType::Float(OrderedFloat(2.0))] {
+        for (op, kept) in [("<", vec![0]), ("<=", vec![0]), (">", vec![1, 2]), (">=", vec![1, 2])] {
+            let predicate = compare_op(column(0), op, literal(bound.clone()));
+            let input = Box::new(MockInputOperator::new(rows.to_vec()));
+            let found =
+                FilterOperator::new(input, predicate).execute()?.collect::<Result<Vec<_>, _>>()?;
+            let expected: Vec<Tuple> = kept.into_iter().map(|i: usize| rows[i].clone()).collect();
+            assert_eq!(found, expected, "{op} {bound:?}");
+        }
     }
     Ok(())
 }

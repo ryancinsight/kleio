@@ -158,7 +158,7 @@ fn poisoned_page_rejected_without_remap_or_disk_write() {
     let victim = Arc::clone(&data);
     let poison = std::thread::spawn(move || {
         let _guard = victim.write().unwrap();
-        assert!(false, "synthetic page lock poison");
+        panic!("synthetic page lock poison");
     });
     assert!(poison.join().is_err());
     let before = snapshot(&pool);
@@ -256,7 +256,7 @@ fn poisoned_clean_flush_is_noop_and_busy_capacity_does_not_allocate() {
     let victim = Arc::clone(&data);
     assert!(std::thread::spawn(move || {
         let _guard = victim.write().unwrap();
-        assert!(false, "synthetic clean page poison");
+        panic!("synthetic clean page poison");
     })
     .join()
     .is_err());

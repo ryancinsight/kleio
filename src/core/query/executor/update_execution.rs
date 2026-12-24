@@ -524,9 +524,6 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
                 updated_count += 1;
             }
             // Auto-commit logic is now handled by QueryExecutor::execute_command
-            // if is_auto_commit {
-            //     self.lock_manager.release_locks(current_op_tx_id.0);
-            // }
         }
         // If it was an auto-commit, QueryExecutor::execute_command will release locks.
         // If it was part of a larger transaction, locks are held until COMMIT/ROLLBACK.

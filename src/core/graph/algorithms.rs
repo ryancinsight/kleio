@@ -480,20 +480,16 @@ impl GraphMetrics {
 
         // Optimize by checking each neighbor's connections only once
         // and using HashSet for O(1) lookups
-        for i in 0..neighbors.len() {
-            let neighbor_i = neighbors[i];
-
+        for (i, &neighbor_i) in neighbors.iter().enumerate() {
             // Get neighbors of neighbor_i and convert to HashSet for O(1) lookups
             let neighbors_of_i = get_neighbors(neighbor_i)?;
             let neighbors_set: std::collections::HashSet<NodeId> =
                 neighbors_of_i.into_iter().collect();
 
             // Check connections to remaining neighbors (j > i to avoid double counting)
-            for j in (i + 1)..neighbors.len() {
-                let neighbor_j = neighbors[j];
-
+            for neighbor_j in &neighbors[i + 1..] {
                 // O(1) lookup instead of O(k) contains() on Vec
-                if neighbors_set.contains(&neighbor_j) {
+                if neighbors_set.contains(neighbor_j) {
                     edges_between_neighbors += 1;
                 }
             }
@@ -599,7 +595,7 @@ mod tests {
         let get_neighbors = |node: NodeId| -> Result<Vec<NodeId>, OxidbError> {
             match node {
                 1 => Ok((2..=10).collect()), // Center node connected to nodes 2-10
-                n if n >= 2 && n <= 10 => Ok(vec![1]), // Outer nodes only connected to center
+                n if (2..=10).contains(&n) => Ok(vec![1]), // Outer nodes only connected to center
                 _ => Ok(vec![]),
             }
         };

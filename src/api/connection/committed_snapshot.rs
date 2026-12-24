@@ -115,7 +115,7 @@ fn canonical_profile(path: &Path, version: ProfileVersion) -> Result<PathBuf, Ox
         }
     }
     let path = path.canonicalize()?;
-    if path.to_str().map_or(true, |p| p.len() > PATH_LIMIT) {
+    if path.to_str().is_none_or(|p| p.len() > PATH_LIMIT) {
         return Err(rejected("profile path outside receipt format"));
     }
     if !profile_admission::validate_profile_entries(&path, version.manifest())?

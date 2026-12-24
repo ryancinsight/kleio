@@ -98,7 +98,7 @@ fn decode_text(text: &str) -> Result<String, OxidbError> {
         _ => None,
     };
     let mut bytes = Vec::with_capacity(hex.len() / 2);
-    for pair in hex.chunks_exact(2) {
+    for pair in hex.as_chunks::<2>().0 {
         let a = digit(pair[0]).ok_or_else(|| reject("Expected uppercase hexadecimal text"))?;
         let b = digit(pair[1]).ok_or_else(|| reject("Expected uppercase hexadecimal text"))?;
         bytes.push((a << 4) | b);

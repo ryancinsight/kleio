@@ -307,7 +307,7 @@ mod tests {
         if let Err(OxidbError::Deserialization(msg)) = result {
             assert!(msg.contains("Invalid PageType value"));
         } else {
-            assert!(false, "Expected Deserialization error for invalid page type");
+            panic!("Expected Deserialization error for invalid page type");
         }
     }
 
@@ -376,7 +376,7 @@ mod tests {
         if let Err(OxidbError::Deserialization(msg)) = result {
             assert!(msg.contains("does not match configured PAGE_SIZE"));
         } else {
-            assert!(false, "Expected Deserialization error for small buffer");
+            panic!("Expected Deserialization error for small buffer");
         }
     }
 
@@ -388,7 +388,7 @@ mod tests {
         if let Err(OxidbError::Deserialization(msg)) = result {
             assert!(msg.contains("does not match configured PAGE_SIZE"));
         } else {
-            assert!(false, "Expected Deserialization error for large buffer");
+            panic!("Expected Deserialization error for large buffer");
         }
     }
 

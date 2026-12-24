@@ -1,8 +1,9 @@
 use crate::core::common::OxidbError;
 use crate::core::execution::{ExecutionOperator, Tuple};
 use crate::core::optimizer::Expression;
-use crate::core::types::{schema::Schema, DataType};
+use crate::core::types::{schema::Schema, DataType, OrderedFloat};
 use std::borrow::Cow;
+use std::cmp::Ordering;
 use std::sync::Arc;
 
 pub struct FilterOperator {
@@ -12,6 +13,19 @@ pub struct FilterOperator {
     predicate: Expression,
     /// The schema of the input tuples, used to resolve column names to indices
     schema: Option<Arc<Schema>>,
+}
+
+/// Order two values that the comparison `op` can take.
+fn order(left: &DataType, right: &DataType, op: &str) -> Result<Ordering, OxidbError> {
+    match (left, right) {
+        (DataType::Integer(a), DataType::Integer(b)) => Ok(a.cmp(b)),
+        (DataType::Decimal(a), DataType::Decimal(b)) => Ok(a.cmp(b)),
+        (DataType::Float(a), DataType::Float(b)) => Ok(a.cmp(b)),
+        (DataType::String(a), DataType::String(b)) => Ok(a.cmp(b)),
+        (DataType::Float(a), DataType::Integer(b)) => Ok(a.cmp(&OrderedFloat(*b as f64))),
+        (DataType::Integer(a), DataType::Float(b)) => Ok(OrderedFloat(*a as f64).cmp(b)),
+        _ => Err(OxidbError::Type(format!("Type mismatch for '{op}' operator"))),
+    }
 }
 
 impl FilterOperator {
@@ -78,46 +92,10 @@ impl FilterOperator {
                 match op.as_str() {
                     "=" => Ok(left_val == right_val),
                     "!=" => Ok(left_val != right_val),
-                    ">" => match (left_val, right_val) {
-                        (DataType::Integer(a), DataType::Integer(b)) => Ok(a > b),
-                        (DataType::Decimal(a), DataType::Decimal(b)) => Ok(a > b),
-                        (DataType::Float(a), DataType::Float(b)) => Ok(a > b),
-                        (DataType::String(a), DataType::String(b)) => Ok(a > b),
-                        // Handle mixed numeric types
-                        (DataType::Float(a), DataType::Integer(b)) => Ok(a.0 > *b as f64),
-                        (DataType::Integer(a), DataType::Float(b)) => Ok(*a as f64 > b.0),
-                        _ => Err(OxidbError::Type("Type mismatch for '>' operator".into())),
-                    },
-                    "<" => match (left_val, right_val) {
-                        (DataType::Integer(a), DataType::Integer(b)) => Ok(a < b),
-                        (DataType::Decimal(a), DataType::Decimal(b)) => Ok(a < b),
-                        (DataType::Float(a), DataType::Float(b)) => Ok(a < b),
-                        (DataType::String(a), DataType::String(b)) => Ok(a < b),
-                        // Handle mixed numeric types
-                        (DataType::Float(a), DataType::Integer(b)) => Ok(a.0 < *b as f64),
-                        (DataType::Integer(a), DataType::Float(b)) => Ok((*a as f64) < b.0),
-                        _ => Err(OxidbError::Type("Type mismatch for '<' operator".into())),
-                    },
-                    ">=" => match (left_val, right_val) {
-                        (DataType::Integer(a), DataType::Integer(b)) => Ok(a >= b),
-                        (DataType::Decimal(a), DataType::Decimal(b)) => Ok(a >= b),
-                        (DataType::Float(a), DataType::Float(b)) => Ok(a >= b),
-                        (DataType::String(a), DataType::String(b)) => Ok(a >= b),
-                        // Handle mixed numeric types
-                        (DataType::Float(a), DataType::Integer(b)) => Ok(a.0 >= *b as f64),
-                        (DataType::Integer(a), DataType::Float(b)) => Ok(*a as f64 >= b.0),
-                        _ => Err(OxidbError::Type("Type mismatch for '>=' operator".into())),
-                    },
-                    "<=" => match (left_val, right_val) {
-                        (DataType::Integer(a), DataType::Integer(b)) => Ok(a <= b),
-                        (DataType::Decimal(a), DataType::Decimal(b)) => Ok(a <= b),
-                        (DataType::Float(a), DataType::Float(b)) => Ok(a <= b),
-                        (DataType::String(a), DataType::String(b)) => Ok(a <= b),
-                        // Handle mixed numeric types
-                        (DataType::Float(a), DataType::Integer(b)) => Ok(a.0 <= *b as f64),
-                        (DataType::Integer(a), DataType::Float(b)) => Ok(*a as f64 <= b.0),
-                        _ => Err(OxidbError::Type("Type mismatch for '<=' operator".into())),
-                    },
+                    ">" => Ok(order(left_val, right_val, op)?.is_gt()),
+                    "<" => Ok(order(left_val, right_val, op)?.is_lt()),
+                    ">=" => Ok(order(left_val, right_val, op)?.is_ge()),
+                    "<=" => Ok(order(left_val, right_val, op)?.is_le()),
                     _ => Err(OxidbError::NotImplemented {
                         feature: format!("Operator '{op}' not implemented in CompareOp."),
                     }),

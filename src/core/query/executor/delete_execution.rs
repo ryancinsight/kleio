@@ -5,7 +5,6 @@ use crate::core::common::types::TransactionId;
 use crate::core::common::OxidbError;
 use crate::core::execution::operators::delete::DeleteOperator;
 use crate::core::execution::ExecutionOperator;
-// use crate::core::query::commands::Key; // Unused import
 use crate::core::storage::engine::traits::KeyValueStore;
 use crate::core::transaction::UndoOperation;
 use crate::core::types::DataType;

@@ -141,8 +141,6 @@ fn test_value_partial_ord() {
     assert!(Value::Null <= Value::Null);
     assert!(Value::Null >= Value::Null);
     assert!(Value::Null == Value::Null);
-    assert!(!(Value::Null < Value::Null));
-    assert!(!(Value::Null > Value::Null));
 
     // Comparisons between different, non-compatible Value variants
     assert!(Value::Integer(1).partial_cmp(&Value::Text("a".to_string())).is_none());

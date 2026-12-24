@@ -15,7 +15,4 @@ pub trait Index<K, P> {
 
     /// Deletes an entry from the index.
     fn delete_entry(&mut self, key: &K) -> Result<Option<P>, OxidbError>; // Changed
-
-    // (Optional) Returns all entries, e.g., for rebuilding or iteration.
-    // fn get_all_entries(&self) -> Result<Vec<(K, P)>, OxidbError>; // Changed
 }

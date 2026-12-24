@@ -437,7 +437,7 @@ mod tests {
             assert_eq!(s, "value1");
         } else {
             // This is a test assertion, so we can use assert! for clarity
-            assert!(false, "Expected string value");
+            panic!("Expected string value");
         }
     }
 

@@ -205,7 +205,7 @@ mod tests {
                 assert!(message.contains("transaction 2"));
                 assert!(message.contains("transaction 1"));
             }
-            res => assert!(false, "Expected LockConflict, got {:?}", res),
+            res => panic!("Expected LockConflict, got {:?}", res),
         }
     }
 
@@ -221,7 +221,7 @@ mod tests {
                 assert!(message.contains("transaction 2"));
                 assert!(message.contains("transaction 1"));
             }
-            res => assert!(false, "Expected LockConflict, got {:?}", res),
+            res => panic!("Expected LockConflict, got {:?}", res),
         }
     }
 
@@ -265,7 +265,7 @@ mod tests {
                 assert!(message.contains("transaction 3"));
                 assert!(message.contains("transaction 1") || message.contains("transaction 2"));
             }
-            res => assert!(false, "Expected LockConflict, got {:?}", res),
+            res => panic!("Expected LockConflict, got {:?}", res),
         }
     }
 
@@ -300,7 +300,7 @@ mod tests {
                 assert!(message.contains("transaction 1"));
                 assert!(message.contains("transaction 2"));
             }
-            res => assert!(false, "Expected LockConflict, got {:?}", res),
+            res => panic!("Expected LockConflict, got {:?}", res),
         }
         // Check state: TX1 should still hold its original Shared lock, TX2 also holds Shared
         let locks_on_key1 = manager.lock_table.get(&key1).unwrap();
@@ -351,11 +351,11 @@ mod tests {
         manager.release_locks(1);
 
         assert!(
-            manager.transaction_locks.get(&1).is_none(),
+            !manager.transaction_locks.contains_key(&1),
             "TX1 should have no locks in transaction_locks"
         );
         assert!(
-            manager.lock_table.get(&key2).is_none(),
+            !manager.lock_table.contains_key(&key2),
             "Key2 should be removed from lock_table as TX1 was the only one holding its lock"
         );
 
@@ -379,7 +379,7 @@ mod tests {
         manager.release_locks(99); // TX 99 holds no locks
 
         assert_eq!(manager.lock_table.get(&key1).map_or(0, |v| v.len()), 1); // TX1's lock should remain
-        assert!(manager.transaction_locks.get(&1).is_some());
+        assert!(manager.transaction_locks.contains_key(&1));
     }
 
     #[test]
@@ -391,10 +391,10 @@ mod tests {
         manager.release_locks(1);
 
         assert!(
-            manager.lock_table.get(&key1).is_none(),
+            !manager.lock_table.contains_key(&key1),
             "Key1 entry should be removed from lock_table"
         );
-        assert!(manager.transaction_locks.get(&1).is_none());
+        assert!(!manager.transaction_locks.contains_key(&1));
     }
 
     #[test]
@@ -425,8 +425,8 @@ mod tests {
         assert_eq!(manager.transaction_locks.get(&1).unwrap().len(), 2);
 
         manager.release_locks(1);
-        assert!(manager.transaction_locks.get(&1).is_none());
-        assert!(manager.lock_table.get(&key1).is_none());
-        assert!(manager.lock_table.get(&key2).is_none());
+        assert!(!manager.transaction_locks.contains_key(&1));
+        assert!(!manager.lock_table.contains_key(&key1));
+        assert!(!manager.lock_table.contains_key(&key2));
     }
 }

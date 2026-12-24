@@ -213,8 +213,15 @@ impl Connection {
     ///
     /// # Errors
     /// Returns `OxidbError` if the temporary directory or storage engine
-    /// cannot be initialized.
+    /// cannot be initialized. A browser has no file system, so there it always
+    /// returns `OxidbError::NotImplemented`.
     pub fn open_in_memory() -> Result<Self, OxidbError> {
+        // Asking a browser for its temporary directory aborts the module.
+        if cfg!(all(target_arch = "wasm32", target_os = "unknown")) {
+            return Err(OxidbError::NotImplemented {
+                feature: "a database without a file system".into(),
+            });
+        }
         let mut builder = tempfile::Builder::new();
         builder.prefix("kleio-ephemeral-");
         #[cfg(unix)]

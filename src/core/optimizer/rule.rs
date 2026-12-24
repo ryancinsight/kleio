@@ -43,7 +43,7 @@ impl RuleManager {
     pub fn add_rule(&mut self, rule: Box<dyn OptimizationRule>) {
         self.rules.push(rule);
         // Sort by priority (highest first)
-        self.rules.sort_by(|a, b| b.priority().cmp(&a.priority()));
+        self.rules.sort_by_key(|rule| std::cmp::Reverse(rule.priority()));
     }
 
     /// Apply all applicable rules to a condition tree

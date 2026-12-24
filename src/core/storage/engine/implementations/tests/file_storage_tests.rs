@@ -25,14 +25,14 @@ fn create_db_file_with_kv_data(path: &Path, data: &[(Vec<u8>, Vec<u8>)]) -> Resu
         .create(true)
         .truncate(true)
         .open(path)
-        .map_err(|e| OxidbError::Io(e))?;
+        .map_err(OxidbError::Io)?;
     let mut writer = BufWriter::new(file);
     for (key, value) in data {
         <Vec<u8> as DataSerializer<Vec<u8>>>::serialize(key, &mut writer)?;
         <Vec<u8> as DataSerializer<Vec<u8>>>::serialize(value, &mut writer)?;
     }
-    writer.flush().map_err(|e| OxidbError::Io(e))?;
-    writer.get_ref().sync_all().map_err(|e| OxidbError::Io(e))?;
+    writer.flush().map_err(OxidbError::Io)?;
+    writer.get_ref().sync_all().map_err(OxidbError::Io)?;
     Ok(())
 }
 
@@ -53,7 +53,7 @@ fn derive_wal_path(db_path: &Path) -> PathBuf {
 // Helper to read all entries from a WAL file
 fn read_all_wal_entries(wal_path: &Path) -> Result<Vec<WalEntry>, OxidbError> {
     // Changed
-    let file = StdFile::open(wal_path).map_err(|e| OxidbError::Io(e))?;
+    let file = StdFile::open(wal_path).map_err(OxidbError::Io)?;
     let mut reader = BufReader::new(file);
     let mut entries = Vec::new();
     loop {
@@ -371,7 +371,7 @@ fn test_load_from_malformed_file_key_eof() {
                     || msg.contains("Io(Error { kind: UnexpectedEof")
             );
         }
-        e => assert!(false, "Unexpected error type for malformed key (EOF): {:?}", e),
+        e => panic!("Unexpected error type for malformed key (EOF): {:?}", e),
     }
 }
 
@@ -398,7 +398,7 @@ fn test_load_from_malformed_file_value_eof() {
                     || msg.contains("Io(Error { kind: UnexpectedEof")
             );
         }
-        e => assert!(false, "Unexpected error type for malformed value (EOF): {:?}", e),
+        e => panic!("Unexpected error type for malformed value (EOF): {:?}", e),
     }
 }
 
@@ -433,7 +433,7 @@ fn test_put_writes_to_wal_and_cache() {
             assert_eq!(k, &key);
             assert_eq!(v, &value);
         }
-        _ => assert!(false, "Expected Put entry"),
+        _ => panic!("Expected Put entry"),
     }
 }
 
@@ -475,7 +475,7 @@ fn test_delete_writes_to_wal_and_cache() {
             assert_eq!(k, &key);
             assert_eq!(v, &value);
         }
-        _ => assert!(false, "Expected Put entry as first entry"),
+        _ => panic!("Expected Put entry as first entry"),
     }
     match &entries[1] {
         WalEntry::Delete { lsn, transaction_id, key: k } => {
@@ -484,7 +484,7 @@ fn test_delete_writes_to_wal_and_cache() {
             assert_eq!(*transaction_id, tx_delete.id.0); // Compare with u64
             assert_eq!(k, &key);
         }
-        _ => assert!(false, "Expected Delete entry as second entry"),
+        _ => panic!("Expected Delete entry as second entry"),
     }
 }
 
@@ -983,7 +983,7 @@ fn test_put_atomicity_wal_failure() {
     assert!(result.is_err());
     match result.unwrap_err() {
         OxidbError::Io(_) => {}
-        other_err => assert!(false, "Expected OxidbError::Io, got {:?}", other_err),
+        other_err => panic!("Expected OxidbError::Io, got {:?}", other_err),
     }
     assert!(store.get_cache_entry_for_test(&key).is_none());
     let _ = std::fs::remove_dir_all(&wal_path);
@@ -1008,17 +1008,10 @@ fn test_delete_atomicity_wal_failure() {
     }
 
     assert!(!wal_path.exists());
-    // Create a file at the WAL path to simulate a permission/access issue
-    // instead of a directory, which would cause file open failures
-    std::fs::write(&wal_path, b"").unwrap();
-    // Make the file read-only to simulate a write permission failure
-    let mut perms = std::fs::metadata(&wal_path).unwrap().permissions();
-    perms.set_readonly(true);
-    std::fs::set_permissions(&wal_path, perms).unwrap();
-    assert!(wal_path.is_file());
-
     {
         let mut store = SimpleFileKvStore::new(&db_path).unwrap();
+        // A directory at the WAL path makes the append fail, for root as well.
+        std::fs::create_dir(&wal_path).unwrap();
         assert!(store.get_cache_entry_for_test(&key).is_some());
 
         let mut delete_committed_ids = HashSet::new();
@@ -1027,7 +1020,7 @@ fn test_delete_atomicity_wal_failure() {
         assert!(result.is_err());
         match result.unwrap_err() {
             OxidbError::Io(_) => {}
-            other_err => assert!(false, "Expected OxidbError::Io, got {:?}", other_err),
+            other_err => panic!("Expected OxidbError::Io, got {:?}", other_err),
         }
         assert!(store.get_cache_entry_for_test(&key).is_some());
         assert_eq!(
@@ -1036,17 +1029,6 @@ fn test_delete_atomicity_wal_failure() {
                 .and_then(|v| v.last().and_then(|vv| vv.value().cloned())),
             Some(value.clone())
         );
-    } // Ensure store is dropped before cleanup
-
-    // Clean up the WAL file if it exists
-    if wal_path.exists() {
-        // Remove read-only permission before deletion
-        if let Ok(metadata) = std::fs::metadata(&wal_path) {
-            let mut perms = metadata.permissions();
-            perms.set_readonly(false);
-            let _ = std::fs::set_permissions(&wal_path, perms);
-        }
-        let _ = std::fs::remove_file(&wal_path);
     }
 }
 

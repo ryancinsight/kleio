@@ -196,7 +196,6 @@ mod tests {
         {
             let file = OpenOptions::new()
                 .write(true)
-                .create(true)
                 .open(&db_path)
                 .expect("Failed to open for pre-population");
             file.set_len((PAGE_SIZE * 3) as u64).expect("Failed to set file length");
@@ -283,7 +282,7 @@ mod tests {
                 "Error message should indicate out of bounds"
             );
         } else {
-            assert!(false, "Expected IO error for out of bounds read, got {:?}", result);
+            panic!("Expected IO error for out of bounds read, got {:?}", result);
         }
 
         // Allocate a page
@@ -301,8 +300,7 @@ mod tests {
                 "Error message for next_page_id read should indicate out of bounds"
             );
         } else {
-            assert!(
-                false,
+            panic!(
                 "Expected IO error for out of bounds read of next_page_id, got {:?}",
                 result_next
             );
@@ -334,7 +332,7 @@ mod tests {
                 "Error message should indicate length mismatch"
             );
         } else {
-            assert!(false, "Expected IO error for short data write, got {:?}", result);
+            panic!("Expected IO error for short data write, got {:?}", result);
         }
         std::fs::remove_file(db_path)
             .expect("Failed to clean up test_write_page_invalid_data_length file");
@@ -363,7 +361,7 @@ mod tests {
                 "Error message should indicate buffer length mismatch"
             );
         } else {
-            assert!(false, "Expected IO error for short data read buffer, got {:?}", result);
+            panic!("Expected IO error for short data read buffer, got {:?}", result);
         }
         std::fs::remove_file(db_path)
             .expect("Failed to clean up test_read_page_invalid_buffer_length file");

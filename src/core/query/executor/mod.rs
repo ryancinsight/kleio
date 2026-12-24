@@ -15,6 +15,10 @@ pub mod ddl_handlers;
 pub(crate) mod decimal_catalog;
 pub(crate) mod decimal_read;
 pub mod delete_execution; // Added delete_execution
+#[expect(
+    clippy::module_inception,
+    reason = "holds the QueryExecutor that this module is named for"
+)]
 pub mod executor;
 mod legacy_indexes;
 pub mod planner;
