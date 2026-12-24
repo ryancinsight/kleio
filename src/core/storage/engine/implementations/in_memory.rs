@@ -2,9 +2,9 @@
 use crate::core::common::types::Lsn; // Added Lsn import
 use crate::core::common::OxidbError;
 use crate::core::storage::engine::traits::{
-    check_autocommit_barrier, check_delete_conflicts, discard_aborted_versions,
-    expire_visible_versions, reclaim_obsolete_versions, visible_version, GcHorizon, KeyValueStore,
-    VersionedValue,
+    append_delete, append_put, check_autocommit_barrier, check_delete_conflicts,
+    discard_aborted_events, reclaim_obsolete_events, visible_value, GcHorizon, KeyValueStore,
+    RowEvent,
 };
 use crate::core::storage::engine::wal::WalEntry;
 use crate::core::transaction::Transaction;
@@ -12,7 +12,7 @@ use std::collections::{HashMap, HashSet}; // Added HashSet
 
 #[derive(Debug, Default)] // Added Default
 pub struct InMemoryKvStore {
-    pub(super) data: HashMap<Vec<u8>, Vec<VersionedValue<Vec<u8>>>>, // Made pub(super) for GC tests
+    pub(super) data: HashMap<Vec<u8>, Vec<RowEvent<Vec<u8>>>>, // Made pub(super) for GC tests
     committed: HashSet<u64>,
     retired_uncommitted: HashSet<u64>,
 }
@@ -27,7 +27,7 @@ impl InMemoryKvStore {
     pub(crate) fn get_cache_entry_for_test(
         &self,
         key: &[u8],
-    ) -> Option<&Vec<VersionedValue<Vec<u8>>>> {
+    ) -> Option<&Vec<RowEvent<Vec<u8>>>> {
         self.data.get(key)
     }
 }
@@ -40,9 +40,7 @@ impl InMemoryKvStore {
         snapshot_id: u64,
         committed_ids: &HashSet<u64>,
     ) -> Option<&Vec<u8>> {
-        self.data
-            .get(key)
-            .and_then(|versions| visible_version(versions, snapshot_id, committed_ids))
+        self.data.get(key).and_then(|versions| visible_value(versions, snapshot_id, committed_ids))
     }
 
     fn check_transaction(&self, id: u64) -> Result<(), OxidbError> {
@@ -63,24 +61,11 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for InMemoryKvStore {
     ) -> Result<(), OxidbError> {
         let id = transaction.id.0;
         self.check_transaction(id)?;
-        let versions = self.data.entry(key).or_default();
+        let events = self.data.entry(key).or_default();
         if id == 0 {
-            // Vacant rows cannot conflict; occupied rows remain unmodified
-            // until their physical decisions have all been verified.
-            check_autocommit_barrier(versions, &self.committed)?;
-            versions.clear();
-        } else {
-            for version in versions.iter_mut().rev() {
-                if version.expired_tx_id.is_none() {
-                    version.expired_tx_id = Some(id);
-                    break;
-                }
-            }
+            check_autocommit_barrier(events, &self.committed)?;
         }
-
-        let new_version =
-            VersionedValue { value, created_tx_id: transaction.id.0, expired_tx_id: None }; // Use .0
-        versions.push(new_version);
+        append_put(events, id, value);
         Ok(())
     }
 
@@ -102,17 +87,18 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for InMemoryKvStore {
     ) -> Result<bool, OxidbError> {
         let id = transaction.id.0;
         self.check_transaction(id)?;
-        let Some(versions) = self.data.get_mut(key) else {
+        let Some(events) = self.data.get(key) else {
             return Ok(false);
         };
-        if id == 0 {
-            check_autocommit_barrier(versions, &self.committed)?;
-            let was_present = visible_version(versions, 0, &self.committed).is_some();
-            self.data.remove(key);
-            return Ok(was_present);
-        }
-        check_delete_conflicts(versions, id, committed_ids)?;
-        Ok(expire_visible_versions(versions, id, committed_ids))
+        let was_present = if id == 0 {
+            check_autocommit_barrier(events, &self.committed)?;
+            visible_value(events, 0, &self.committed).is_some()
+        } else {
+            check_delete_conflicts(events, id, committed_ids, &self.committed)?;
+            visible_value(events, id, committed_ids).is_some()
+        };
+        append_delete(&mut self.data, key, id);
+        Ok(was_present)
     }
 
     #[inline]
@@ -149,7 +135,7 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for InMemoryKvStore {
         self.check_transaction(id)?;
         if aborted {
             self.retired_uncommitted.insert(id);
-            discard_aborted_versions(&mut self.data, id);
+            discard_aborted_events(&mut self.data, id);
         } else {
             self.committed.insert(id);
         }
@@ -158,33 +144,20 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for InMemoryKvStore {
 
     fn gc(&mut self, horizon: GcHorizon, committed_ids: &HashSet<u64>) -> Result<(), OxidbError> {
         let committed = &self.committed;
-        reclaim_obsolete_versions(&mut self.data, horizon, |id| {
+        reclaim_obsolete_events(&mut self.data, horizon, |id| {
             committed.contains(&id) && committed_ids.contains(&id)
         });
         Ok(())
     }
 
     fn scan(&self) -> Result<Vec<(Vec<u8>, Vec<u8>)>, OxidbError> {
-        // Changed
-        let mut results = Vec::new();
-        for (key, version_vec) in &self.data {
-            if let Some(_latest_version) = version_vec.last() {
-                let mut best_candidate: Option<&VersionedValue<Vec<u8>>> = None;
-                for version in version_vec.iter().rev() {
-                    if version.expired_tx_id.is_none() {
-                        best_candidate = Some(version);
-                        break;
-                    }
-                }
-                if best_candidate.is_none() && !version_vec.is_empty() {
-                    // No action if all expired for now
-                }
-                if let Some(visible_version) = best_candidate {
-                    results.push((key.clone(), visible_version.value.clone()));
-                }
-            }
-        }
-        Ok(results)
+        Ok(self
+            .data
+            .iter()
+            .filter_map(|(key, events)| {
+                events.last().and_then(RowEvent::value).map(|value| (key.clone(), value.clone()))
+            })
+            .collect())
     }
 
     fn scan_visible(
@@ -192,13 +165,34 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for InMemoryKvStore {
         snapshot_id: u64,
         committed_ids: &HashSet<u64>,
     ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, OxidbError> {
-        let mut results = Vec::new();
-        for key in self.data.keys() {
-            if let Some(value) = self.get(key, snapshot_id, committed_ids)? {
-                results.push((key.clone(), value));
-            }
-        }
-        Ok(results)
+        Ok(self
+            .borrowed_visible_rows(snapshot_id, committed_ids)?
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect())
+    }
+
+    #[inline]
+    fn borrowed_visible_value(
+        &self,
+        key: &Vec<u8>,
+        snapshot_id: u64,
+        committed_ids: &HashSet<u64>,
+    ) -> Result<Option<&Vec<u8>>, OxidbError> {
+        Ok(self.visible_value(key, snapshot_id, committed_ids))
+    }
+
+    fn borrowed_visible_rows<'a>(
+        &'a self,
+        snapshot_id: u64,
+        committed_ids: &'a HashSet<u64>,
+    ) -> Result<impl Iterator<Item = (&'a Vec<u8>, &'a Vec<u8>)> + Clone + 'a, OxidbError>
+    where
+        Self: Sized,
+        Vec<u8>: 'a,
+    {
+        Ok(self.data.iter().filter_map(move |(key, events)| {
+            visible_value(events, snapshot_id, committed_ids).map(|value| (key, value))
+        }))
     }
 
     fn get_schema(

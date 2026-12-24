@@ -123,11 +123,9 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
                         }
                         // old_value is used for index, not directly here for store
                         let lsn = self.log_manager.next_lsn();
-                        // This delete operation finds the version created by temp_transaction_for_undo (the transaction being rolled back)
-                        // and marks its expired_tx_id to its own transaction ID.
-                        // This correctly invalidates the version created by the transaction being rolled back.
-                        // The previously existing version (which was expired by this transaction) will become visible again
-                        // because its expirer_tx_id points to a non-committed transaction.
+                        // Explicit nonzero rollback is handled by its physical
+                        // marker above. This is the existing legacy tx0 undo path,
+                        // not a general transactional recovery guarantee.
                         self.store
                             .write()
                             .map_err(|e| OxidbError::LockTimeout(format!("Failed to acquire write lock on store for rollback (revert update): {e}")))?

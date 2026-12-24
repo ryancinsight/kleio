@@ -1267,23 +1267,31 @@ fn named_select_fails_closed_if_authoritative_selected_point_is_missing_or_misma
     check_mutation(&mut db);
     let mut corrupt = original.clone();
     let row = corrupt.last_mut().unwrap();
-    let DataType::Map(mut map) = deserialize_data_type(&row.value).unwrap() else {
+    let crate::core::storage::engine::traits::RowMutation::Put(value) = &mut row.mutation else {
+        assert!(false, "expected value event");
+        return;
+    };
+    let DataType::Map(mut map) = deserialize_data_type(value).unwrap() else {
         assert!(false, "row not map");
         return;
     };
     map.0.insert(b"amount".to_vec(), DataType::Decimal(exact("2.0000")));
-    row.value = serialize_data_type(&DataType::Map(map)).unwrap();
+    *value = serialize_data_type(&DataType::Map(map)).unwrap();
     db.executor.store.write().unwrap().replace_cache_entry_for_test(key.clone(), corrupt);
     assert!(db.query_all("SELECT id FROM Samples WHERE amount=9999999999999999.9999").is_err());
     check_mutation(&mut db);
     let mut wrong_owner = original.clone();
     let row = wrong_owner.last_mut().unwrap();
-    let DataType::Map(mut map) = deserialize_data_type(&row.value).unwrap() else {
+    let crate::core::storage::engine::traits::RowMutation::Put(value) = &mut row.mutation else {
+        assert!(false, "expected value event");
+        return;
+    };
+    let DataType::Map(mut map) = deserialize_data_type(value).unwrap() else {
         assert!(false, "row not map");
         return;
     };
     map.0.insert(b"id".to_vec(), DataType::Integer(333));
-    row.value = serialize_data_type(&DataType::Map(map)).unwrap();
+    *value = serialize_data_type(&DataType::Map(map)).unwrap();
     db.executor.store.write().unwrap().replace_cache_entry_for_test(key.clone(), wrong_owner);
     assert!(db.query_all("SELECT id FROM Samples WHERE amount=9999999999999999.9999").is_err());
     check_mutation(&mut db);

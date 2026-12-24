@@ -1,3 +1,4 @@
+use crate::core::storage::engine::traits::RowEvent;
 use super::*;
 use crate::core::common::types::TransactionId;
 use crate::core::query::commands::Command;
@@ -102,7 +103,7 @@ fn retained(db: &Connection, key: &[u8]) -> usize {
         .unwrap()
         .get_cache_for_test()
         .get(key)
-        .map_or(0, |versions| versions.iter().map(|v| v.value.capacity()).sum())
+        .map_or(0, |versions| versions.iter().filter_map(RowEvent::value).map(Vec::capacity).sum())
 }
 
 #[test]
@@ -256,7 +257,7 @@ fn volatile_executor_vacuum_reclaims_explicit_expiration_without_log_records() {
         .get_cache_entry_for_test(key)
         .unwrap()
         .iter()
-        .map(|v| v.value.capacity())
+        .filter_map(RowEvent::value).map(Vec::capacity)
         .sum::<usize>();
     assert!(retained_before > 0);
     let before = file_snapshot(dir.path());
