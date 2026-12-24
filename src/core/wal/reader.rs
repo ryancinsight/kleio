@@ -282,29 +282,20 @@ impl WalReader {
     /// - Record parsing fails
     /// - I/O errors occur during file operations
     pub fn find_last_checkpoint(&self) -> Result<Option<(LogRecord, LogRecord)>, WalReaderError> {
-        let mut last_checkpoint_begin: Option<LogRecord> = None;
-        let mut last_checkpoint_end: Option<LogRecord> = None;
-        let mut iterator = self.iter_records()?;
-
-        while let Some(record) = iterator.next_record()? {
-            match &record {
-                LogRecord::CheckpointBegin { .. } => {
-                    last_checkpoint_begin = Some(record);
-                    last_checkpoint_end = None; // Reset end until we find the matching end
-                }
-                LogRecord::CheckpointEnd { .. } => {
-                    if last_checkpoint_begin.is_some() {
-                        last_checkpoint_end = Some(record);
+        let mut pending = None;
+        let mut complete = None;
+        for item in self.iter_records()? {
+            match item? {
+                begin @ LogRecord::CheckpointBegin { .. } => pending = Some(begin),
+                end @ LogRecord::CheckpointEnd { .. } => {
+                    if let Some(begin) = pending.take() {
+                        complete = Some((begin, end));
                     }
                 }
                 _ => {}
             }
         }
-
-        match (last_checkpoint_begin, last_checkpoint_end) {
-            (Some(begin), Some(end)) => Ok(Some((begin, end))),
-            _ => Ok(None),
-        }
+        Ok(complete)
     }
 
     /// Get comprehensive statistics about the WAL file.

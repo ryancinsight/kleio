@@ -126,4 +126,106 @@ mod tests {
         let recovery_manager = RecoveryManager::from_wal_file(temp_file.path());
         assert!(recovery_manager.is_ok());
     }
+
+    #[tokio::test]
+    async fn restart_after_durable_compensation_preserves_winner_and_finishes_loser_once() {
+        use crate::core::common::types::{ids::SlotId, TransactionId};
+        use crate::core::storage::engine::heap::table_page::TablePage;
+        use crate::core::storage::engine::{DiskManager, Page, PageType, PAGE_SIZE};
+        use crate::core::wal::{
+            log_record::LogRecord,
+            writer::{WalWriter, WalWriterConfig},
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let wal = root.path().join("recovery.log");
+        let mut disk = DiskManager::open(root.path().join("pages")).unwrap();
+        let page_id = disk.allocate_page().unwrap();
+        let mut page = Page::new(page_id, PageType::Data);
+        TablePage::init(&mut page.data).unwrap();
+        disk.write_page(page_id, &page.serialize().unwrap()).unwrap();
+        let disk = Arc::new(Mutex::new(disk));
+        let winner = TransactionId(5);
+        let loser = TransactionId(8);
+        let mut writer = WalWriter::new(wal.clone(), WalWriterConfig::default());
+        for rec in [
+            LogRecord::BeginTransaction { lsn: 1, tx_id: winner },
+            LogRecord::InsertRecord {
+                lsn: 2,
+                tx_id: winner,
+                page_id,
+                slot_id: SlotId(0),
+                record_data: b"winner".to_vec(),
+                prev_lsn: 1,
+            },
+            LogRecord::CommitTransaction { lsn: 3, tx_id: winner, prev_lsn: 2 },
+            LogRecord::BeginTransaction { lsn: 4, tx_id: loser },
+            LogRecord::InsertRecord {
+                lsn: 5,
+                tx_id: loser,
+                page_id,
+                slot_id: SlotId(1),
+                record_data: b"loser".to_vec(),
+                prev_lsn: 4,
+            },
+            LogRecord::UpdateRecord {
+                lsn: 6,
+                tx_id: loser,
+                page_id,
+                slot_id: SlotId(0),
+                old_record_data: b"winner".to_vec(),
+                new_record_data: b"change".to_vec(),
+                prev_lsn: 5,
+            },
+            LogRecord::CompensationLogRecord {
+                lsn: 7,
+                tx_id: loser,
+                page_id,
+                slot_id: Some(SlotId(0)),
+                undone_lsn: 6,
+                data_for_redo_of_undo: b"winner".to_vec(),
+                prev_lsn: 6,
+                next_undo_lsn: Some(5),
+            },
+        ] {
+            writer.add_record(&rec).unwrap();
+        }
+        writer.flush().unwrap();
+        drop(writer);
+        // First crash after CLR #7. Second crash loses every dirty page after
+        // the final abort. The third pass starts with a fully persisted page.
+        for pass in 0..3 {
+            let pool = Arc::new(Mutex::new(BufferPoolManager::new(1, disk.clone())));
+            let mut manager = RecoveryManager::from_wal_file(&wal).unwrap();
+            manager.set_buffer_pool(pool.clone());
+            manager.recover().await.unwrap();
+            let records = WalReader::with_defaults(&wal).read_all_records().unwrap();
+            assert_eq!(records.len(), 9);
+            assert!(matches!(
+                records[7],
+                LogRecord::CompensationLogRecord {
+                    lsn: 8,
+                    undone_lsn: 5,
+                    prev_lsn: 7,
+                    next_undo_lsn: Some(4),
+                    ..
+                }
+            ));
+            assert_eq!(
+                records[8],
+                LogRecord::AbortTransaction { lsn: 9, tx_id: loser, prev_lsn: 8 }
+            );
+            assert!(pool.lock().unwrap().unpin_page(page_id, false).is_err());
+            if pass == 0 {
+                continue;
+            }
+            pool.lock().unwrap().flush_all_pages().unwrap();
+            let mut bytes = [0; PAGE_SIZE];
+            disk.lock().unwrap().read_page(page_id, &mut bytes).unwrap();
+            let actual = Page::deserialize(&bytes).unwrap();
+            assert_eq!(actual.get_lsn(), 8);
+            assert_eq!(TablePage::get_record(&actual.data, SlotId(0)).unwrap().unwrap(), b"winner");
+            assert_eq!(TablePage::get_record(&actual.data, SlotId(1)).unwrap(), None);
+        }
+    }
 }
