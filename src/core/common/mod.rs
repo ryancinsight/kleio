@@ -17,6 +17,4 @@ pub use result_utils::{retry_with_backoff, IntoOxidbError, ResultExt};
 pub use result_utils::TestResultExt;
 
 #[cfg(test)]
-mod tests {
-    mod error_tests;
-}
+mod error_tests;
