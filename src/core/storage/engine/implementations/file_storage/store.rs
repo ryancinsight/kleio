@@ -1,6 +1,6 @@
 use crate::core::storage::engine::traits::{
-    check_delete_conflicts, discard_aborted_versions, expire_visible_versions,
-    reclaim_expired_versions, visible_version, GcHorizon,
+    check_autocommit_barrier, check_delete_conflicts, discard_aborted_versions,
+    expire_visible_versions, reclaim_expired_versions, visible_version, GcHorizon,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -322,40 +322,33 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
         transaction: &Transaction,
         lsn: Lsn, // Added lsn parameter
     ) -> Result<(), OxidbError> {
+        let id = transaction.id.0;
+        if id == 0 {
+            if let Some(versions) = self.cache.get(&key) {
+                check_autocommit_barrier(versions, &self.committed)?;
+            }
+        }
         let wal_entry = crate::core::storage::engine::wal::WalEntry::Put {
             lsn,
-            transaction_id: transaction.id.0, // Ensure .0 is used for u64 WalEntry field
+            transaction_id: id,
             key: key.clone(),
             value: value.clone(),
         };
-        self.append_wal(&wal_entry)?; // Reverted to log_entry
+        self.append_wal(&wal_entry)?;
 
-        let versions = self.cache.entry(key.clone()).or_default(); // ensure key is cloned for cache entry
-                                                                   // Correctly iterate and update existing versions if necessary, then add new one.
-                                                                   // This simplified logic just adds; proper MVCC put would mark previous version of this tx expired.
-                                                                   // For the purpose of this store, let's assume QueryExecutor handles versioning logic before calling put,
-                                                                   // or that put is for new keys / overwriting is fine for some interpretation.
-                                                                   // However, typical MVCC store.put would handle version chain updates.
-                                                                   // The provided code snippet for put seems to be an attempt at this.
-                                                                   // Let's refine it based on typical MVCC: mark latest version by this tx as expired, then add new.
-                                                                   // Or, if it's a new value for a key, ensure old values by *other* txs are handled by QueryExecutor's get logic.
-                                                                   // The current test failure is about WAL count, so focusing on removing any auto-commit WAL logic from here.
-
-        // Preserving the existing MVCC cache logic from the file, assuming it's intended:
-        for version in versions.iter_mut().rev() {
-            if version.created_tx_id == transaction.id.0 && version.expired_tx_id.is_none() {
-                // Found unexpired version from same tx
-                version.expired_tx_id = Some(transaction.id.0); // Expire it
-                break;
+        let versions = self.cache.entry(key.clone()).or_default();
+        if id == 0 {
+            // Every snapshot sees the replacement; the old payloads can go.
+            versions.clear();
+        } else {
+            for version in versions.iter_mut().rev() {
+                if version.created_tx_id == id && version.expired_tx_id.is_none() {
+                    version.expired_tx_id = Some(id);
+                    break;
+                }
             }
         }
-        // Add the new version
-        let new_version =
-            VersionedValue { value, created_tx_id: transaction.id.0, expired_tx_id: None };
-        versions.push(new_version);
-
-        // Removed the TransactionCommit logging for auto-commit from here.
-        // That should be handled by QueryExecutor/TransactionManager.
+        versions.push(VersionedValue { value, created_tx_id: id, expired_tx_id: None });
 
         Ok(())
     }
@@ -389,19 +382,32 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
         lsn: Lsn,
         committed_ids: &HashSet<u64>, // Added committed_ids
     ) -> Result<bool, OxidbError> {
+        let id = transaction.id.0;
+        let mut was_present = false;
         if let Some(versions) = self.cache.get(key) {
-            check_delete_conflicts(versions, transaction.id.0, committed_ids)?;
+            if id == 0 {
+                check_autocommit_barrier(versions, &self.committed)?;
+                was_present = visible_version(versions, 0, &self.committed).is_some();
+            } else {
+                check_delete_conflicts(versions, id, committed_ids)?;
+            }
         }
         let wal_entry = crate::core::storage::engine::wal::WalEntry::Delete {
             lsn,
-            transaction_id: transaction.id.0,
+            transaction_id: id,
             key: key.clone(),
         };
         self.append_wal(&wal_entry)?;
 
-        Ok(self.cache.get_mut(key).is_some_and(|versions| {
-            expire_visible_versions(versions, transaction.id.0, committed_ids)
-        }))
+        if id == 0 {
+            // Even an already-absent row can contain versions seen by old readers.
+            self.cache.remove(key);
+            return Ok(was_present);
+        }
+        Ok(self
+            .cache
+            .get_mut(key)
+            .is_some_and(|versions| expire_visible_versions(versions, id, committed_ids)))
     }
 
     #[inline]

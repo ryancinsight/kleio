@@ -297,3 +297,40 @@ fn duplicate_checkpoint_keys_fail_admission_without_rewriting_original() {
     assert!(Connection::open(&path).is_err());
     assert_eq!(std::fs::read(&path).unwrap(), duplicate);
 }
+
+#[test]
+fn autocommit_barrier_preserves_indexed_update_and_delete_across_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("barrier.db");
+    let mut db = Connection::open(&path).unwrap();
+    db.execute("CREATE TABLE records (id INTEGER PRIMARY KEY,name TEXT UNIQUE)").unwrap();
+    db.execute("INSERT INTO records VALUES (1,'seed'),(2,'other')").unwrap();
+    db.execute("BEGIN").unwrap();
+    db.execute("UPDATE records SET name='explicit' WHERE id=1").unwrap();
+    db.execute("COMMIT").unwrap();
+    db.execute("UPDATE records SET name='new' WHERE id=1").unwrap();
+    assert!(db.execute("INSERT INTO records VALUES (3,'new')").is_err());
+    assert!(rows(&mut db, "SELECT id,name FROM records WHERE name='explicit'").is_empty());
+    db.execute("BEGIN").unwrap();
+    db.execute("UPDATE records SET name='rolled' WHERE id=1").unwrap();
+    db.execute("ROLLBACK").unwrap();
+    assert_eq!(
+        rows(&mut db, "SELECT id,name FROM records WHERE name='new'"),
+        vec![vec![Value::Integer(1), Value::Text("new".into())]]
+    );
+    db.execute("DELETE FROM records WHERE id=1").unwrap();
+    db.execute("INSERT INTO records VALUES (1,'reinserted'),(3,'new')").unwrap();
+    let expected = rows(&mut db, "SELECT id,name FROM records");
+    drop(db);
+    let mut reopened = Connection::open(&path).unwrap();
+    assert_eq!(rows(&mut reopened, "SELECT id,name FROM records"), expected);
+    assert_eq!(
+        rows(&mut reopened, "SELECT id,name FROM records WHERE id=1"),
+        vec![vec![Value::Integer(1), Value::Text("reinserted".into())]]
+    );
+    assert_eq!(
+        rows(&mut reopened, "SELECT id,name FROM records WHERE name='new'"),
+        vec![vec![Value::Integer(3), Value::Text("new".into())]]
+    );
+    assert!(reopened.execute("INSERT INTO records VALUES (4,'reinserted')").is_err());
+}
