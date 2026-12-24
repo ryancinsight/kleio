@@ -2,9 +2,12 @@ name: Rust CI
 
 on:
   push:
-    branches: [ "**" ] # Include branch names containing a slash.
+    branches: ["**"]
   pull_request:
-    branches: [ "main" ] # Triggers on pull requests to the main branch
+    branches: [main]
+
+permissions:
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
@@ -12,6 +15,8 @@ env:
 jobs:
   build_and_test:
     name: ${{ matrix.check_name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -22,36 +27,22 @@ jobs:
             check_name: Build and Test (macOS)
           - os: windows-2022
             check_name: Build and Test (Windows)
-    runs-on: ${{ matrix.os }}
     steps:
-      - name: Checkout code
-        uses: actions/checkout@v4
-
-      - name: Install Rust toolchain
-        uses: actions-rs/toolchain@v1
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          profile: minimal
-          toolchain: stable
-          components: rustfmt, clippy
+          persist-credentials: false
 
-      - name: Install cargo-nextest
-        uses: taiki-e/install-action@nextest
+      - name: Install the pinned Rust toolchain
+        run: rustup toolchain install
 
-      - name: Cache Cargo dependencies
-        uses: actions/cache@v4
+      - uses: taiki-e/install-action@a6b2e2dcd845ddd7f509ce4f3ed3d922b80cc5d9 # v2.84.0
         with:
-          path: |
-            ~/.cargo/bin/
-            ~/.cargo/registry/index/
-            ~/.cargo/registry/cache/
-            ~/.cargo/git/db/
-            target/
-          key: ${{ runner.os }}-cargo-${{ hashFiles('**/Cargo.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-cargo-
+          tool: nextest
+
+      - uses: Swatinem/rust-cache@23869a5bd66c73db3c0ac40331f3206eb23791dc # v2.9.1
 
       - name: Check formatting
-        run: cargo fmt -- --check
+        run: cargo fmt --all -- --check
 
       - name: Lint with Clippy
         run: cargo clippy --locked --all-targets --all-features -- -D warnings
