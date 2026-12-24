@@ -229,7 +229,9 @@ impl Connection {
 
     /// Creates a connection with a specific config (internal helper)
     fn new_with_config(config: &Config, lease: WriterLease) -> Result<Self, OxidbError> {
-        profile_admission::reject_legacy_profile_directory(&config.data_dir)?;
+        // `open` already canonicalized this directory. Preserve the post-lock
+        // safety recheck without repeating the lexical alias traversal.
+        profile_admission::reject_canonical_legacy_profile_directory(&config.data_dir)?;
         let store_path = config.database_path();
         let store = SimpleFileKvStore::open_legacy_sql(&store_path)?;
 
