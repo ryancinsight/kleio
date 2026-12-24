@@ -1,6 +1,6 @@
 use crate::core::storage::engine::traits::{
     check_autocommit_barrier, check_delete_conflicts, discard_aborted_versions,
-    expire_visible_versions, reclaim_expired_versions, visible_version, GcHorizon,
+    expire_visible_versions, reclaim_obsolete_versions, visible_version, GcHorizon,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -42,6 +42,7 @@ pub struct SimpleFileKvStore {
     retired_uncommitted: HashSet<u64>,
     wal_healthy: AtomicBool,
     next_recovered_lsn: u64,
+    highest_wal_tx_id: u64,
     lease: Option<WriterLease>,
     preserve_on_drop: bool,
 }
@@ -107,6 +108,13 @@ impl SimpleFileKvStore {
             persistence::load_data_from_disk(&path_buf, wal_file_path, &mut cache)?;
         }
         let recovered = recovery::replay_wal_into_cache(&mut cache, wal_file_path, strict)?;
+        let highest_wal_tx_id = recovered
+            .committed
+            .iter()
+            .chain(&recovered.retired_uncommitted)
+            .copied()
+            .max()
+            .unwrap_or(0);
 
         Ok(Self {
             file_path: path_buf,
@@ -116,6 +124,7 @@ impl SimpleFileKvStore {
             retired_uncommitted: recovered.retired_uncommitted,
             wal_healthy: AtomicBool::new(!recovered.invalid_tail),
             next_recovered_lsn: recovered.next_lsn,
+            highest_wal_tx_id,
             lease: None,
             preserve_on_drop: false,
         })
@@ -285,10 +294,22 @@ impl SimpleFileKvStore {
             self.wal_healthy.store(false, Ordering::Release);
             return Err(error);
         }
+        self.highest_wal_tx_id = self.highest_wal_tx_id.max(transaction_id);
         if self.lease.is_some() {
             self.next_recovered_lsn = lsn + 1;
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn decision_capacity_for_test(&self) -> (usize, usize, usize, usize, u64) {
+        (
+            self.committed.len(),
+            self.committed.capacity(),
+            self.retired_uncommitted.len(),
+            self.retired_uncommitted.capacity(),
+            self.highest_wal_tx_id,
+        )
     }
 
     #[cfg(test)]
@@ -323,6 +344,10 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
         lsn: Lsn, // Added lsn parameter
     ) -> Result<(), OxidbError> {
         let id = transaction.id.0;
+        // An ID above every successful physical WAL event cannot have any
+        // previous version in the cache. Nonmonotonic and interleaved legacy
+        // writers retain the original reverse search.
+        let first_use = id > self.highest_wal_tx_id;
         if id == 0 {
             if let Some(versions) = self.cache.get(&key) {
                 check_autocommit_barrier(versions, &self.committed)?;
@@ -340,7 +365,7 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
         if id == 0 {
             // Every snapshot sees the replacement; the old payloads can go.
             versions.clear();
-        } else {
+        } else if !first_use {
             for version in versions.iter_mut().rev() {
                 if version.created_tx_id == id && version.expired_tx_id.is_none() {
                     version.expired_tx_id = Some(id);
@@ -470,7 +495,7 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
 
     fn gc(&mut self, horizon: GcHorizon, committed_ids: &HashSet<u64>) -> Result<(), OxidbError> {
         let committed = &self.committed;
-        reclaim_expired_versions(&mut self.cache, horizon, |id| {
+        reclaim_obsolete_versions(&mut self.cache, horizon, |id| {
             committed.contains(&id) && committed_ids.contains(&id)
         });
         Ok(())

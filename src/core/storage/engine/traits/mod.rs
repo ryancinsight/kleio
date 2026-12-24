@@ -116,15 +116,18 @@ pub enum GcHorizon {
     /// Reclaim only versions invisible to every such view.
     ReadersMayBeActive,
     /// All earlier readers have finished, and future readers include every
-    /// transaction in the supplied current committed set. The caller must
-    /// establish this under exclusive admission; a numeric transaction ID
+    /// transaction in the supplied current committed set. Superseded row
+    /// history may be reclaimed when physical decisions confirm that set.
+    /// The caller must establish this under exclusive admission; a numeric transaction ID
     /// or an unregistered reader's absence is not evidence of quiescence.
     Quiescent,
 }
 
-/// Reclaim only terminal, universally invisible row versions. An unresolved
+/// Reclaim terminal, universally invisible row versions. While quiescent,
+/// also discard superseded versions of a completely decided row; the current
+/// committed view is then the only eligible starting point. An unresolved
 /// decision can still be committed or rolled back, regardless of its ID.
-pub(crate) fn reclaim_expired_versions<K, V>(
+pub(crate) fn reclaim_obsolete_versions<K, V>(
     rows: &mut std::collections::HashMap<K, Vec<VersionedValue<V>>>,
     horizon: GcHorizon,
     committed: impl Fn(u64) -> bool,
@@ -146,6 +149,37 @@ pub(crate) fn reclaim_expired_versions<K, V>(
         result
     };
     rows.retain(|_, versions| {
+        if horizon == GcHorizon::Quiescent && versions.len() > 1 {
+            // A pending creator or expiration can change the visible row on
+            // commit/rollback. An incomplete supplied decision set likewise
+            // cannot authorize discarding older unexpired versions.
+            let mut latest = None;
+            let all_settled = versions.iter().enumerate().rev().all(|(index, version)| {
+                if !settled(version.created_tx_id)
+                    || version.expired_tx_id.is_some_and(|id| !settled(id))
+                {
+                    return false;
+                }
+                if latest.is_none() && version.expired_tx_id.is_none() {
+                    latest = Some(index);
+                }
+                true
+            });
+            if all_settled {
+                if let Some(index) = latest {
+                    versions.swap(0, index);
+                    versions.truncate(1);
+                    // Keep a small reusable buffer for the next updates, but
+                    // do not retain a history-sized metadata allocation.
+                    const REUSABLE_VERSION_CAPACITY: usize = 4;
+                    if versions.capacity() > REUSABLE_VERSION_CAPACITY {
+                        versions.shrink_to(REUSABLE_VERSION_CAPACITY);
+                    }
+                    return true;
+                }
+                return false;
+            }
+        }
         versions.retain(|version| {
             let Some(expirer) = version.expired_tx_id else {
                 return true;
