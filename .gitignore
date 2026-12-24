@@ -36,3 +36,6 @@ todo_app.db
 user_auth_files.db
 test_*.db
 simple_*.db
+
+# Written by cargo run -p xtask -- database-validation
+docs/database_engineering_report.md

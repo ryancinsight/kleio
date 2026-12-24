@@ -1,24 +1,20 @@
 # Kleio
 
-Kleio is the continuation of OxiDB, an experimental Rust database. The
-repository was renamed in place. The Cargo package is `kleio-db` and the Rust
-import is `kleio`. Legacy public type names and data formats have not migrated. See the [Kleio transition plan](docs/kleio-transition.md) for
-the relational engine scope and Atlas admission gates.
+Kleio is an experimental embedded relational database in Rust, the
+continuation of OxiDB. The Cargo package is `kleio-db` and the Rust import is
+`kleio`. Public type names and data formats still carry the old name.
 
-The sections below describe the legacy prototype. Its SQL coverage, durability
-and performance are not qualified for production or PostgreSQL compatibility.
+- [Transition plan](docs/kleio-transition.md): scope of the relational engine
+  and the Atlas admission gates
+- [Compatibility](docs/kleio-compatibility.md): what Kleio owns, and the
+  versioned profiles
+- [Transactional profile v1](docs/transactional-profile-v1.md): the durable
+  profile, `Connection::open_transactional`, and its limits
+- [SQL support](docs/sql_support.md)
 
-## Overview
-
-oxidb is a learning project to implement a pure Rust database emphasizing safety, Rust-specific features (generics, traits), a deep vertical file tree structure, and minimal dependencies. This project aims to explore database design principles and Rust's capabilities in building performant and safe systems.
-
-## Goals
-
-*   **Safety:** Leverage Rust's ownership and type system to ensure data integrity and prevent common database vulnerabilities.
-*   **Rust Features:** Extensively use generics, traits, and other Rust idioms to create flexible and maintainable code.
-*   **Deep Vertical Hierarchy:** Implement a well-organized file structure with clear separation of concerns (at least 5 levels deep).
-*   **Minimal Dependencies:** Rely on the Rust standard library as much as possible, only introducing external crates when absolutely necessary.
-*   **Learning & Exploration:** Serve as a practical project for understanding database internals and advanced Rust programming.
+Outside the transactional profile, the engine is a legacy prototype. Its SQL
+coverage, durability and performance are not qualified for production or for
+PostgreSQL compatibility.
 
 ## Configuration
 
@@ -35,7 +31,7 @@ Additionally, the following options are placeholders for future enhancements and
 *   `cache_size_mb`: (Default: `64`) Approximate maximum size of the in-memory cache in MB.
 *   `default_isolation_level`: (Default: `"Serializable"`) Default transaction isolation level.
 
-Please refer to the sample `Oxidb.toml` file included in the repository for a detailed example.
+See [examples/Oxidb.toml](examples/Oxidb.toml) for a sample.
 
 ### Instantiating Oxidb
 
@@ -45,31 +41,17 @@ You can create an Oxidb instance in several ways:
 *   `Oxidb::new_from_config_file(config_file_path)`: Loads configuration from the specified TOML file.
 *   `Oxidb::new_with_config(config_struct)`: Allows for programmatic configuration by passing a `Config` struct.
 
-## Contribution Guidelines
+## Development
 
-We welcome contributions to oxidb! Whether you're fixing a bug, adding a new feature, or improving documentation, your help is appreciated. To ensure a smooth process, please follow these guidelines:
+`rust-toolchain.toml` pins the compiler. CI runs these checks on Linux, macOS
+and Windows:
 
-### Workflow
+```bash
+cargo fmt --all -- --check
+cargo clippy --locked --all-targets --all-features -- -D warnings
+cargo nextest run --locked --workspace --all-features --profile ci
+cargo test --locked --doc -p kleio-db
+```
 
-1.  **Fork the Repository:** Start by forking the official `oxidb` repository to your own GitHub account.
-2.  **Create a Branch:** For each new feature or bugfix, create a new branch in your forked repository. Choose a descriptive branch name (e.g., `feature/new-index-type`, `bugfix/query-parser-error`).
-3.  **Make Your Changes:** Implement your changes, adhering to the project's coding standards.
-4.  **Submit a Pull Request (PR):** Once your changes are complete and tested, submit a pull request from your feature branch to the `main` branch of the official `oxidb` repository. Provide a clear description of your changes in the PR.
-
-### Code Style
-
-*   **Formatting:** Please ensure your code adheres to the standard Rust formatting guidelines by running `rustfmt` before committing your changes. Most IDEs can be configured to do this automatically.
-*   **Clippy:** Address any warnings reported by `clippy`. You can run `cargo clippy --all-targets --all-features -- -D warnings` to check your code.
-*   **Documentation:** Add or update documentation for any public-facing APIs, complex logic, or new features.
-
-### Testing
-
-*   **Run Tests:** Before submitting a pull request, make sure all existing tests pass by running `cargo test --all-targets --all-features`.
-*   **Add New Tests:** For new features or bugfixes, please add appropriate unit tests and/or integration tests to cover your changes.
-
-### Issues
-
-*   **Check Existing Issues:** Before starting work on a significant change, please check the issue tracker to see if an issue already exists for it.
-*   **Create an Issue:** For substantial new features or architectural changes, it's a good idea to create an issue first to discuss the proposed changes with the maintainers. This can help ensure your contribution aligns with the project's goals and avoid duplicate effort.
-
-Thank you for contributing to oxidb!
+The library compiles for `wasm32-unknown-unknown`, but it cannot open a
+database in a browser yet, because every store keeps its log in files.

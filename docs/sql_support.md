@@ -8,14 +8,7 @@ Oxidb's SQL engine is under active development, and this document reflects its c
 
 ## General Issues and Observations
 
-### 1. Data Visibility After Writes
-A significant issue observed across multiple tests is that data written using `INSERT` (and potentially `UPDATE`) is often **not immediately visible** in subsequent `SELECT` queries. This occurs even within the same `Oxidb` instance and before any `persist()` and reload cycle.
-*   `SELECT` queries frequently return "No rows returned" for data that was just "successfully" inserted.
-*   This makes it very difficult to verify the state of the database after write operations and impacts the reliability of interactive sessions or complex transactions that might read their own writes.
-*   Data *may* become visible after the database is persisted (via `db.persist()`) and the `Oxidb` instance is restarted (reloading the data from disk), but this is not a guaranteed or consistent behavior for immediate post-insert queries.
-*   Interestingly, a discrepancy was observed during final smoke tests: the `todo_app` example (which has a very simple schema: `id INTEGER PRIMARY KEY AUTOINCREMENT, description TEXT, done BOOLEAN`) *did* show newly added items correctly across separate program invocations. In contrast, the `simple_blog` and `data_type_tests` examples consistently failed to show newly inserted data in `SELECT` queries under similar conditions (both within the same session and across invocations). This suggests that `oxidb`'s data persistence or query processing logic might have inconsistencies or conditional bugs, possibly related to schema complexity (e.g., presence of `UNIQUE` constraints, even if not enforced), the number of columns, or specific data types used more extensively in the affected examples.
-
-### 2. Error Reporting
+### Error Reporting
 *   Error messages from the SQL engine are generally informative enough to indicate the type of problem (e.g., `SqlParsing`, `Execution`).
 *   Parsing errors often provide details about the unexpected token and its position, which is helpful for debugging syntax.
 *   However, some execution errors related to constraints (if they were to be enforced) might be generic or require more specific error codes in the future.
