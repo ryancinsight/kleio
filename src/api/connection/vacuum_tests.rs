@@ -62,12 +62,13 @@ fn bare_vacuum_reclaims_legacy_committed_expiry_on_all_execution_routes() {
     db.execute("CREATE TABLE vacuum (vacuum INTEGER PRIMARY KEY, name TEXT UNIQUE)").unwrap();
     db.execute("INSERT INTO vacuum VALUES (2,'other')").unwrap();
     let key = b"vacuum_pk_vacuum_1";
-    for route in 0..6 {
+    for route in 0..8 {
         db.execute("INSERT INTO vacuum VALUES (1,'gone')").unwrap();
         db.execute("BEGIN").unwrap();
         db.execute("DELETE FROM vacuum WHERE vacuum=1").unwrap();
         db.execute("COMMIT").unwrap();
-        assert!(retained(&db, key) > 0);
+        let retained_before = retained(&db, key);
+        assert!(retained_before > 0);
         let before = authority(&db, dir.path());
         match route {
             0 => assert!(matches!(db.execute("VACUUM").unwrap(), QueryResult::Success)),
@@ -90,10 +91,13 @@ fn bare_vacuum_reclaims_legacy_committed_expiry_on_all_execution_routes() {
                 Command::Vacuum.process(&mut db.executor).unwrap(),
                 ExecutionResult::Success
             )),
+            6 => assert!(matches!(db.query("VACUUM").unwrap(), QueryResult::Success)),
+            7 => assert_eq!(db.execute_update("VACUUM").unwrap(), 0),
             _ => unreachable!(),
         }
         assert_eq!(authority(&db, dir.path()), before);
         assert_eq!(retained(&db, key), 0);
+        println!("VACUUM_RETAINED,file,{route},{retained_before},0");
         assert!(db.query_all("SELECT vacuum FROM vacuum WHERE name='gone'").unwrap().is_empty());
         assert_eq!(
             db.query_all("SELECT vacuum FROM vacuum WHERE name='other'").unwrap()[0].values,
@@ -193,12 +197,22 @@ fn volatile_executor_vacuum_reclaims_explicit_expiration_without_log_records() {
         exec.execute_command(parse_query(sql).unwrap()).unwrap();
     }
     let key = b"records_pk_id_1";
-    assert!(exec.store.read().unwrap().get_cache_entry_for_test(key).is_some());
+    let retained_before = exec
+        .store
+        .read()
+        .unwrap()
+        .get_cache_entry_for_test(key)
+        .unwrap()
+        .iter()
+        .map(|v| v.value.capacity())
+        .sum::<usize>();
+    assert!(retained_before > 0);
     let before = file_snapshot(dir.path());
     let lsn = exec.log_manager.current_lsn();
     let next = exec.transaction_manager.get_next_transaction_id_peek();
     assert!(matches!(Command::Vacuum.process(&mut exec).unwrap(), ExecutionResult::Success));
     assert!(exec.store.read().unwrap().get_cache_entry_for_test(key).is_none());
+    println!("VACUUM_RETAINED,memory,{retained_before},0");
     assert_eq!(exec.log_manager.current_lsn(), lsn);
     assert_eq!(exec.transaction_manager.get_next_transaction_id_peek(), next);
     assert_eq!(file_snapshot(dir.path()), before);
