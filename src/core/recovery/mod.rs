@@ -29,22 +29,30 @@ pub use tables::{DirtyPageTable, TransactionTable};
 pub use types::{RecoveryError, RecoveryState, TransactionState};
 pub use undo::UndoPhase;
 
+use crate::core::storage::engine::BufferPoolManager;
 use crate::core::wal::reader::WalReader;
 use std::path::Path;
+use std::sync::{Arc, Mutex};
 
 /// The main recovery manager that orchestrates the ARIES recovery process.
 ///
 /// This struct coordinates the three phases of recovery and maintains the overall
 /// recovery state.
 pub struct RecoveryManager {
+    buffer_pool: Option<Arc<Mutex<BufferPoolManager>>>,
     wal_reader: WalReader,
     wal_file_path: std::path::PathBuf,
 }
 
 impl RecoveryManager {
+    /// Supply the same exclusively owned page cache to redo and undo.
+    pub fn set_buffer_pool(&mut self, pool: Arc<Mutex<BufferPoolManager>>) {
+        self.buffer_pool = Some(pool);
+    }
+
     /// Creates a new recovery manager with the specified WAL reader.
     pub fn new<P: AsRef<Path>>(wal_reader: WalReader, wal_file_path: P) -> Self {
-        Self { wal_reader, wal_file_path: wal_file_path.as_ref().to_path_buf() }
+        Self { buffer_pool: None, wal_reader, wal_file_path: wal_file_path.as_ref().to_path_buf() }
     }
 
     /// Creates a new recovery manager from a WAL file path.
@@ -81,12 +89,18 @@ impl RecoveryManager {
     /// Runs the Redo phase of recovery.
     fn run_redo_phase(&mut self, analysis_result: &AnalysisResult) -> Result<(), RecoveryError> {
         let mut redo_phase = RedoPhase::new(analysis_result.dirty_page_table.clone());
+        if let Some(pool) = &self.buffer_pool {
+            redo_phase.set_buffer_pool(pool.clone());
+        }
         redo_phase.redo(&self.wal_file_path)
     }
 
     /// Runs the Undo phase of recovery.
     fn run_undo_phase(&mut self, analysis_result: &AnalysisResult) -> Result<(), RecoveryError> {
         let mut undo_phase = UndoPhase::new(analysis_result.transaction_table.clone());
+        if let Some(pool) = &self.buffer_pool {
+            undo_phase.set_buffer_pool(pool.clone());
+        }
         undo_phase.undo(&self.wal_file_path)
     }
 }

@@ -10,7 +10,7 @@
 // [4-byte length (big-endian)][serialized LogRecord][4-byte length][serialized LogRecord]...
 
 use std::fs::File;
-use std::io::{BufReader, Error as IoError, ErrorKind as IoErrorKind, Read};
+use std::io::{BufRead, BufReader, Error as IoError, ErrorKind as IoErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use crate::core::common::types::Lsn;
@@ -120,12 +120,21 @@ impl WalRecordIterator {
     /// - Unexpected end of file during record reading
     pub fn next_record(&mut self) -> Result<Option<LogRecord>, WalReaderError> {
         // Read the 4-byte length prefix
+        // Only a boundary at EOF is clean. Never append compensations
+        // behind a partially persisted length prefix.
+        loop {
+            match self.reader.fill_buf() {
+                Ok([]) => return Ok(None),
+                Ok(_) => break,
+                Err(e) if e.kind() == IoErrorKind::Interrupted => continue,
+                Err(e) => return Err(e.into()),
+            }
+        }
         let mut length_bytes = [0u8; 4];
         match self.reader.read_exact(&mut length_bytes) {
             Ok(()) => {}
             Err(e) if e.kind() == IoErrorKind::UnexpectedEof => {
-                // End of file reached
-                return Ok(None);
+                return Err(WalReaderError::UnexpectedEof);
             }
             Err(e) => return Err(WalReaderError::Io(e)),
         }

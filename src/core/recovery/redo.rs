@@ -54,7 +54,7 @@ impl RedoPhase {
     /// Replays supported slotted-page records into the attached buffer pool.
     ///
     /// The pages must already exist and have valid table-page layouts. Page
-    /// allocation, compensation records and complete ARIES undo are not yet
+    /// allocation and compensation without the original DML record are not
     /// implemented; eligible unsupported records fail rather than being skipped.
     /// The pool retains dirty pages for normal writeback, and this phase owns
     /// no pins after each record. The buffer miss path must be failure-atomic
@@ -86,12 +86,47 @@ impl RedoPhase {
             .map_err(|e| RecoveryError::WalError(format!("Failed to create WAL iterator: {e}")))?;
 
         // Read all records and process those from redo LSN forward
+        // Ordinary replay stays streaming. Build the position index only
+        // when compensation must verify its original row operation.
+        let mut source_records = None;
         for result in iterator {
             let log_record = result
                 .map_err(|e| RecoveryError::WalError(format!("Failed to read WAL record: {e}")))?;
             let record_lsn = self.get_record_lsn(&log_record);
             if record_lsn >= redo_lsn {
-                self.process_log_record(&log_record)?;
+                if let LogRecord::CompensationLogRecord { page_id, undone_lsn, .. } = &log_record {
+                    if !self.requires_redo(*page_id, record_lsn) {
+                        continue;
+                    }
+                    if source_records.is_none() {
+                        let mut records = std::collections::HashMap::new();
+                        for result in reader
+                            .iter_records()
+                            .map_err(|e| RecoveryError::WalError(e.to_string()))?
+                        {
+                            let item =
+                                result.map_err(|e| RecoveryError::WalError(e.to_string()))?;
+                            if records.insert(self.get_record_lsn(&item), item).is_some() {
+                                return Err(RecoveryError::RedoError(
+                                    "Ambiguous compensation history".into(),
+                                ));
+                            }
+                        }
+                        source_records = Some(records);
+                    }
+                    let original =
+                        source_records.as_ref().and_then(|r| r.get(undone_lsn)).ok_or_else(
+                            || RecoveryError::RedoError("Missing compensated operation".into()),
+                        )?;
+                    let pool = self.buffer_pool.as_ref().ok_or_else(|| {
+                        RecoveryError::RedoError(
+                            "Compensation requires the recovered buffer pool".into(),
+                        )
+                    })?;
+                    Self::compensate(pool, original, &log_record, false)?;
+                } else {
+                    self.process_log_record(&log_record)?;
+                }
             }
         }
 
@@ -127,7 +162,7 @@ impl RedoPhase {
             }
             LogRecord::NewPage { lsn, page_id, .. }
             | LogRecord::CompensationLogRecord { lsn, page_id, .. } => {
-                // Allocation and compensation require their own authoritative replay contracts.
+                // Compensation must pass through the source-checked log reader.
                 // Do not report successful recovery until those contracts exist.
                 if self.requires_redo(*page_id, *lsn) {
                     return Err(RecoveryError::RedoError(format!(
@@ -168,6 +203,99 @@ impl RedoPhase {
         )
     }
 
+    // Check the logged operation against the actual page before appending a
+    // compensation record. A retry after a durable CLR reuses its exact LSN.
+    // Callers serialize recovery against writers. No WAL I/O under a page latch.
+    pub(super) fn compensate(
+        pool: &Mutex<BufferPoolManager>,
+        original: &LogRecord,
+        clr: &LogRecord,
+        preflight: bool,
+    ) -> Result<(), RecoveryError> {
+        let invalid = || RecoveryError::RedoError("Invalid compensation record".into());
+        let LogRecord::CompensationLogRecord {
+            lsn,
+            tx_id,
+            page_id,
+            slot_id: Some(slot),
+            undone_lsn,
+            data_for_redo_of_undo,
+            prev_lsn,
+            next_undo_lsn,
+        } = clr
+        else {
+            return Err(invalid());
+        };
+        let (source, owner, page, target, prev, expected, restore) = match original {
+            LogRecord::InsertRecord { lsn, tx_id, page_id, slot_id, prev_lsn, record_data } => {
+                (*lsn, *tx_id, *page_id, *slot_id, *prev_lsn, Some(record_data.as_slice()), None)
+            }
+            LogRecord::DeleteRecord { lsn, tx_id, page_id, slot_id, prev_lsn, old_record_data } => {
+                (
+                    *lsn,
+                    *tx_id,
+                    *page_id,
+                    *slot_id,
+                    *prev_lsn,
+                    None,
+                    Some(old_record_data.as_slice()),
+                )
+            }
+            LogRecord::UpdateRecord {
+                lsn,
+                tx_id,
+                page_id,
+                slot_id,
+                prev_lsn,
+                old_record_data,
+                new_record_data,
+            } => (
+                *lsn,
+                *tx_id,
+                *page_id,
+                *slot_id,
+                *prev_lsn,
+                Some(new_record_data.as_slice()),
+                Some(old_record_data.as_slice()),
+            ),
+            _ => return Err(invalid()),
+        };
+        if source != *undone_lsn
+            || *lsn <= *prev_lsn
+            || source > *prev_lsn
+            || prev >= source
+            || *next_undo_lsn != Some(prev)
+            || owner != *tx_id
+            || page != *page_id
+            || target != *slot
+            || restore.unwrap_or_default() != data_for_redo_of_undo.as_slice()
+            || restore.is_some_and(<[u8]>::is_empty)
+            || expected.is_some_and(<[u8]>::is_empty)
+        {
+            return Err(invalid());
+        }
+        BufferPoolManager::edit_existing(
+            pool,
+            page,
+            |bytes| {
+                let header =
+                    PageHeader::deserialize(&bytes[..PAGE_HEADER_SIZE]).map_err(|_| invalid())?;
+                if header.lsn < source || (preflight && header.lsn >= *lsn) {
+                    return Err(invalid());
+                }
+                let op = RedoOperation::Restore(expected, restore);
+                if preflight {
+                    let mut copy = *bytes;
+                    Self::apply_slot(&mut copy, page, *lsn, target, op)?;
+                    Ok(false)
+                } else {
+                    Self::apply_slot(bytes, page, *lsn, target, op)
+                }
+            },
+            |e| RecoveryError::RedoError(e.to_string()),
+        )
+    }
+
     fn apply_slot(
         bytes: &mut [u8; PAGE_SIZE],
         page_id: PageId,
@@ -191,6 +319,9 @@ impl RedoPhase {
         let data = &mut staged[PAGE_HEADER_SIZE..];
         TablePage::validate_layout(data).map_err(map_error)?;
         match operation {
+            RedoOperation::Restore(expected, restore) => {
+                TablePage::restore_record(data, slot_id, expected, restore).map_err(map_error)?
+            }
             RedoOperation::Insert(record) => {
                 let inserted = TablePage::insert_record(data, record).map_err(map_error)?;
                 if inserted != slot_id {
@@ -296,6 +427,7 @@ enum RedoOperation<'a> {
     Insert(&'a [u8]),
     Delete(&'a [u8]),
     Update(&'a [u8], &'a [u8]),
+    Restore(Option<&'a [u8]>, Option<&'a [u8]>),
 }
 
 /// Statistics about the redo phase execution.

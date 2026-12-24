@@ -343,6 +343,59 @@ impl TablePage {
         Ok(())
     }
 
+    /// Restore one slot to its prior bytes, including a deleted or shortened
+    /// record. Retain every other slot number and compact only the staged page.
+    pub(crate) fn restore_record(
+        data: &mut [u8],
+        target: SlotId,
+        expected: Option<&[u8]>,
+        restore: Option<&[u8]>,
+    ) -> Result<(), OxidbError> {
+        let invalid = || OxidbError::Storage("Invalid compensation slot or row".into());
+        let count = Self::get_num_records(data)?;
+        if target.0 >= count || data.len() > Self::PAGE_DATA_AREA_SIZE {
+            return Err(invalid());
+        }
+        let mut staged = [0u8; Self::PAGE_DATA_AREA_SIZE];
+        Self::set_num_records(&mut staged, count)?;
+        let mut offset = SLOTS_ARRAY_DATA_OFFSET + usize::from(count) * Slot::SERIALIZED_SIZE;
+        for index in 0..count {
+            let id = SlotId(index);
+            let slot = Self::get_slot_info(data, id)?.ok_or_else(invalid)?;
+            let start = usize::from(slot.offset);
+            let mut row = if slot.length == 0 {
+                None
+            } else {
+                Some(data.get(start..start + usize::from(slot.length)).ok_or_else(invalid)?)
+            };
+            if id == target {
+                if row != expected {
+                    return Err(invalid());
+                }
+                row = restore;
+            }
+            if let Some(bytes) = row {
+                let end = offset
+                    .checked_add(bytes.len())
+                    .filter(|&end| end <= data.len())
+                    .ok_or_else(invalid)?;
+                staged[offset..end].copy_from_slice(bytes);
+                Self::set_slot_info(
+                    &mut staged,
+                    id,
+                    Slot {
+                        offset: u16::try_from(offset).map_err(|_| invalid())?,
+                        length: u16::try_from(bytes.len()).map_err(|_| invalid())?,
+                    },
+                )?;
+                offset = end;
+            }
+        }
+        Self::set_free_space_pointer(&mut staged, u16::try_from(offset).map_err(|_| invalid())?)?;
+        data.copy_from_slice(&staged[..data.len()]);
+        Ok(())
+    }
+
     pub fn get_record(page_data: &[u8], slot_id: SlotId) -> Result<Option<Vec<u8>>, OxidbError> {
         match Self::get_slot_info(page_data, slot_id)? {
             Some(slot) if slot.length > 0 => {

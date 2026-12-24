@@ -11,11 +11,11 @@
 //! - Continue until all active transactions are fully undone
 //! - Handle nested transactions and savepoints if supported
 
-use crate::core::common::types::{Lsn, PageId, TransactionId};
+use super::redo::RedoPhase;
+use crate::core::common::types::{Lsn, TransactionId};
 use crate::core::recovery::tables::TransactionTable;
-use crate::core::recovery::types::{RecoveryError, RecoveryState, TransactionInfo};
+use crate::core::recovery::types::{RecoveryError, RecoveryState};
 use crate::core::storage::engine::buffer_pool_manager::BufferPoolManager;
-use crate::core::storage::engine::page::{Page, PageType};
 use crate::core::wal::log_record::LogRecord;
 use crate::core::wal::reader::WalReader;
 use crate::core::wal::writer::{WalWriter, WalWriterConfig};
@@ -65,8 +65,6 @@ pub struct UndoPhase {
     state: RecoveryState,
     /// Statistics collected during undo
     statistics: UndoStatistics,
-    /// WAL writer for generating CLRs
-    wal_writer: Option<WalWriter>,
 }
 
 impl UndoPhase {
@@ -78,7 +76,6 @@ impl UndoPhase {
             buffer_pool: None,
             state: RecoveryState::NotStarted,
             statistics: UndoStatistics::new(),
-            wal_writer: None,
         }
     }
 
@@ -87,436 +84,120 @@ impl UndoPhase {
         self.buffer_pool = Some(buffer_pool);
     }
 
-    /// Performs the Undo phase of recovery.
-    ///
-    /// This method processes all active transactions identified during the Analysis phase,
-    /// undoing their effects by traversing the log backwards and generating CLRs.
+    /// Undo supported slotted-page mutations in descending log order after
+    /// redo, under exclusive recovery ownership. On an I/O error restart
+    /// from analysis and redo, since the durable prefix may have advanced.
     pub fn undo<P: AsRef<Path>>(&mut self, wal_path: P) -> Result<(), RecoveryError> {
         self.state = RecoveryState::Undo;
+        self.statistics = UndoStatistics::new();
         self.statistics.state = RecoveryState::Undo;
-
-        // // info!("Starting undo phase");
-
-        // Initialize WAL writer for CLRs
-        self.initialize_wal_writer(&wal_path)?;
-
-        // Get all active transactions that need to be undone
-        let active_transactions: Vec<TransactionInfo> = self
-            .transaction_table
-            .active_transactions()
-            .map(|(_, tx_info)| tx_info.clone())
-            .collect();
-
-        if active_transactions.is_empty() {
-            // info!("No active transactions found, skipping undo phase");
-            self.state = RecoveryState::Completed;
-            self.statistics.state = RecoveryState::Completed;
-            return Ok(());
+        let mut work = std::collections::BTreeMap::new();
+        let invalid =
+            || RecoveryError::UndoError("Missing, foreign or nondecreasing undo link".into());
+        for (_, tx) in self.transaction_table.active_transactions() {
+            if work.insert(tx.last_lsn, (tx.tx_id, tx.last_lsn)).is_some() {
+                return Err(invalid());
+            }
         }
-
-        // info!("Found {} active transactions to undo", active_transactions.len());
-
-        // Create WAL reader for traversing log backwards
-        let reader = WalReader::with_defaults(wal_path.as_ref());
-
-        // Process each active transaction
-        for tx_info in active_transactions {
-            self.undo_transaction(&reader, &tx_info)?;
-            self.statistics.transactions_undone += 1;
-        }
-
-        // Flush any remaining CLRs
-        if let Some(ref mut writer) = self.wal_writer {
-            writer
-                .flush()
-                .map_err(|e| RecoveryError::UndoError(format!("Failed to flush WAL: {e}")))?;
-        }
-
-        self.state = RecoveryState::Completed;
-        self.statistics.state = RecoveryState::Completed;
-
-        // info!("Undo phase completed successfully. Undone {} transactions, processed {} records, generated {} CLRs",
-        //      self.statistics.transactions_undone,
-        //      self.statistics.records_processed,
-        //      self.statistics.clrs_generated);
-
-        Ok(())
-    }
-
-    /// Undoes a single transaction by traversing its log records backwards.
-    fn undo_transaction(
-        &mut self,
-        reader: &WalReader,
-        tx_info: &TransactionInfo,
-    ) -> Result<(), RecoveryError> {
-        // debug!("Undoing transaction {} starting from LSN {}", tx_info.tx_id.0, tx_info.last_lsn);
-
-        let mut current_lsn = Some(tx_info.last_lsn);
-
-        // Read all records to build a lookup map
-        let all_records = reader
-            .read_all_records()
-            .map_err(|e| RecoveryError::UndoError(format!("Failed to read WAL records: {e}")))?;
-
-        let mut record_map: HashMap<Lsn, LogRecord> = HashMap::new();
-        for record in all_records {
-            let lsn = self.extract_lsn(&record);
-            record_map.insert(lsn, record);
-        }
-
-        // Traverse backwards through the transaction's log records
-        while let Some(lsn) = current_lsn {
-            if let Some(record) = record_map.get(&lsn) {
-                // Only process records for this transaction
-                if self.record_belongs_to_transaction(record, tx_info.tx_id) {
-                    if let LogRecord::CompensationLogRecord { next_undo_lsn, .. } = record {
-                        // Skip CLRs during undo - they don't need to be undone
-                        // debug!("Skipping CLR at LSN {}: {:?}", lsn, record);
-                        current_lsn = *next_undo_lsn;
-                        // debug!("Updated current_lsn to {:?}", current_lsn);
+        if !work.is_empty() {
+            let path = wal_path.as_ref();
+            let reader = WalReader::with_defaults(path);
+            let mut records = HashMap::new();
+            let mut high = 0;
+            for entry in
+                reader.iter_records().map_err(|e| RecoveryError::WalError(e.to_string()))?
+            {
+                let record = entry.map_err(|e| RecoveryError::WalError(e.to_string()))?;
+                high = self.extract_lsn(&record);
+                if records.insert(high, record).is_some() {
+                    return Err(invalid());
+                }
+            }
+            let mut writer = WalWriter::new(path.to_path_buf(), WalWriterConfig::default());
+            let mut append = |record: &LogRecord| -> Result<(), RecoveryError> {
+                writer.add_record(record)?;
+                writer.flush()?;
+                Ok(())
+            };
+            while let Some((cursor, (tx_id, mut head))) = work.pop_last() {
+                let record = records.get(&cursor).ok_or_else(invalid)?;
+                if !self.record_belongs_to_transaction(record, tx_id) {
+                    return Err(invalid());
+                }
+                let next = match record {
+                    LogRecord::BeginTransaction { .. } => {
+                        high = high.checked_add(1).ok_or_else(invalid)?;
+                        append(&LogRecord::AbortTransaction { lsn: high, tx_id, prev_lsn: head })?;
+                        self.statistics.transactions_undone += 1;
                         continue;
                     }
-                    // Process the undo operation
-                    // debug!("Processing undo for record at LSN {}: {:?}", lsn, record);
-                    let undo_next_lsn = self.extract_prev_lsn(record);
-                    let prev_lsn = self.undo_log_record(record, undo_next_lsn)?;
-                    current_lsn = prev_lsn;
-
-                    // Update statistics - only count records that actually need undo operations
-                    match record {
-                        LogRecord::InsertRecord { .. }
-                        | LogRecord::DeleteRecord { .. }
-                        | LogRecord::UpdateRecord { .. } => {
-                            self.statistics.records_processed += 1;
-                        }
-                        _ => {} // Don't count BeginTransaction and other non-undoable records
+                    LogRecord::CompensationLogRecord {
+                        next_undo_lsn: Some(next),
+                        undone_lsn,
+                        ..
+                    } => {
+                        let original = records.get(undone_lsn).ok_or_else(invalid)?;
+                        let pool = self.buffer_pool.as_ref().ok_or_else(invalid)?;
+                        RedoPhase::compensate(pool, original, record, false)?;
+                        *next
                     }
-
-                    // debug!("Undo operation completed for LSN {}", lsn);
-                    // debug!("New current_lsn: {:?}", current_lsn);
-                    // debug!("CLRs generated so far: {}", self.statistics.clrs_generated);
-                } else {
-                    // This record doesn't belong to our transaction, get prev_lsn
-                    current_lsn = self.extract_prev_lsn(record);
-                }
-            } else {
-                // Record not found, stop traversal
-                break;
-            }
-        }
-
-        // Write an abort record for the transaction
-        self.write_abort_record(tx_info.tx_id)?;
-
-        // debug!("Completed undoing transaction {}", tx_info.tx_id.0);
-        Ok(())
-    }
-
-    /// Undoes a specific log record and generates a CLR.
-    fn undo_log_record(
-        &mut self,
-        record: &LogRecord,
-        undo_next_lsn: Option<Lsn>,
-    ) -> Result<Option<Lsn>, RecoveryError> {
-        // debug!("undo_log_record called for: {:?}", record);
-        match record {
-            LogRecord::InsertRecord { lsn, tx_id, page_id, slot_id, prev_lsn, .. } => {
-                // Undo insert by deleting the record
-                self.undo_insert(*lsn, *tx_id, *page_id, *slot_id, undo_next_lsn)?;
-                Ok(Some(*prev_lsn))
-            }
-            LogRecord::DeleteRecord { lsn, tx_id, page_id, slot_id, old_record_data, prev_lsn } => {
-                // Undo delete by reinserting the record
-                self.undo_delete(
-                    *lsn,
-                    *tx_id,
-                    *page_id,
-                    *slot_id,
-                    old_record_data.clone(),
-                    undo_next_lsn,
-                )?;
-                Ok(Some(*prev_lsn))
-            }
-            LogRecord::UpdateRecord {
-                lsn,
-                tx_id,
-                page_id,
-                slot_id,
-                old_record_data,
-                prev_lsn,
-                ..
-            } => {
-                // Undo update by restoring the old record data
-                self.undo_update(
-                    *lsn,
-                    *tx_id,
-                    *page_id,
-                    *slot_id,
-                    old_record_data.clone(),
-                    undo_next_lsn,
-                )?;
-                Ok(Some(*prev_lsn))
-            }
-            LogRecord::NewPage { prev_lsn, .. } => {
-                // For new page records, we typically don't need to undo anything
-                // as the page allocation will be handled by the storage manager
-                Ok(Some(*prev_lsn))
-            }
-            LogRecord::BeginTransaction { .. } => {
-                // Reached the beginning of the transaction
-                Ok(None) // BeginTransaction doesn't have prev_lsn, so return None
-            }
-            _ => {
-                // Other record types don't need undo
-                Ok(self.extract_prev_lsn(record))
-            }
-        }
-    }
-
-    /// Undoes an insert operation by deleting the inserted record.
-    fn undo_insert(
-        &mut self,
-        original_lsn: Lsn,
-        tx_id: TransactionId,
-        page_id: PageId,
-        slot_id: crate::core::common::types::ids::SlotId,
-        undo_next_lsn: Option<Lsn>,
-    ) -> Result<(), RecoveryError> {
-        // debug!("Undoing insert: LSN {}, page {}, slot {}", original_lsn, page_id.0, slot_id.0);
-
-        // Load the page (in a real implementation, this would interact with the buffer pool)
-        let page = self.load_page(page_id)?;
-
-        // Remove the record from the page
-        {
-            let _page_guard = page.lock().unwrap();
-            // In a real implementation, this would call page.delete_record(slot_id)
-            // For now, we'll simulate the operation
-            // debug!("Simulating deletion of record at slot {} on page {}", slot_id.0, page_id.0);
-        }
-
-        // Generate a CLR for the undo operation
-        self.write_clr_for_insert_undo(tx_id, page_id, slot_id, original_lsn, undo_next_lsn)?;
-
-        Ok(())
-    }
-
-    /// Undoes a delete operation by reinserting the deleted record.
-    fn undo_delete(
-        &mut self,
-        original_lsn: Lsn,
-        tx_id: TransactionId,
-        page_id: PageId,
-        slot_id: crate::core::common::types::ids::SlotId,
-        record_data: Vec<u8>,
-        undo_next_lsn: Option<Lsn>,
-    ) -> Result<(), RecoveryError> {
-        // debug!("Undoing delete: LSN {}, page {}, slot {}", original_lsn, page_id.0, slot_id.0);
-
-        // Load the page
-        let page = self.load_page(page_id)?;
-
-        // Reinsert the record
-        {
-            let _page_guard = page.lock().unwrap();
-            // In a real implementation, this would call page.insert_record(slot_id, &record_data)
-            // debug!("Simulating reinsertion of record at slot {} on page {}", slot_id.0, page_id.0);
-        }
-
-        // Generate a CLR for the undo operation
-        self.write_clr_for_delete_undo(
-            tx_id,
-            page_id,
-            slot_id,
-            record_data,
-            original_lsn,
-            undo_next_lsn,
-        )?;
-
-        Ok(())
-    }
-
-    /// Undoes an update operation by restoring the old record data.
-    fn undo_update(
-        &mut self,
-        original_lsn: Lsn,
-        tx_id: TransactionId,
-        page_id: PageId,
-        slot_id: crate::core::common::types::ids::SlotId,
-        old_record_data: Vec<u8>,
-        undo_next_lsn: Option<Lsn>,
-    ) -> Result<(), RecoveryError> {
-        // debug!("Undoing update: LSN {}, page {}, slot {}", original_lsn, page_id.0, slot_id.0);
-
-        // Load the page
-        let page = self.load_page(page_id)?;
-
-        // Restore the old record data
-        {
-            let _page_guard = page.lock().unwrap();
-            // In a real implementation, this would call page.update_record(slot_id, &old_record_data)
-            // debug!("Simulating restoration of record at slot {} on page {}", slot_id.0, page_id.0);
-        }
-
-        // Generate a CLR for the undo operation
-        self.write_clr_for_update_undo(
-            tx_id,
-            page_id,
-            slot_id,
-            old_record_data,
-            original_lsn,
-            undo_next_lsn,
-        )?;
-
-        Ok(())
-    }
-
-    /// Writes a CLR for an insert undo operation.
-    fn write_clr_for_insert_undo(
-        &mut self,
-        tx_id: TransactionId,
-        page_id: PageId,
-        slot_id: crate::core::common::types::ids::SlotId,
-        original_lsn: Lsn,
-        undo_next_lsn: Option<Lsn>,
-    ) -> Result<(), RecoveryError> {
-        if let Some(ref mut writer) = self.wal_writer {
-            let clr = LogRecord::CompensationLogRecord {
-                lsn: 0, // Will be assigned by the writer
-                tx_id,
-                page_id,
-                slot_id: Some(slot_id),
-                undone_lsn: original_lsn,
-                data_for_redo_of_undo: vec![], // No additional data needed for delete
-                prev_lsn: 0,                   // Will be set by the writer
-                next_undo_lsn: undo_next_lsn,
-            };
-
-            writer
-                .add_record(&clr)
-                .map_err(|e| RecoveryError::UndoError(format!("Failed to write CLR: {e}")))?;
-
-            self.statistics.clrs_generated += 1;
-            // debug!("Generated CLR for insert undo on page {}, slot {}", page_id.0, slot_id.0);
-        }
-        Ok(())
-    }
-
-    /// Writes a CLR for a delete undo operation.
-    fn write_clr_for_delete_undo(
-        &mut self,
-        tx_id: TransactionId,
-        page_id: PageId,
-        slot_id: crate::core::common::types::ids::SlotId,
-        record_data: Vec<u8>,
-        original_lsn: Lsn,
-        undo_next_lsn: Option<Lsn>,
-    ) -> Result<(), RecoveryError> {
-        if let Some(ref mut writer) = self.wal_writer {
-            let clr = LogRecord::CompensationLogRecord {
-                lsn: 0, // Will be assigned by the writer
-                tx_id,
-                page_id,
-                slot_id: Some(slot_id),
-                undone_lsn: original_lsn,
-                data_for_redo_of_undo: record_data,
-                prev_lsn: 0, // Will be set by the writer
-                next_undo_lsn: undo_next_lsn,
-            };
-
-            writer
-                .add_record(&clr)
-                .map_err(|e| RecoveryError::UndoError(format!("Failed to write CLR: {e}")))?;
-
-            self.statistics.clrs_generated += 1;
-            // debug!("Generated CLR for delete undo on page {}, slot {}", page_id.0, slot_id.0);
-        }
-        Ok(())
-    }
-
-    /// Writes a CLR for an update undo operation.
-    fn write_clr_for_update_undo(
-        &mut self,
-        tx_id: TransactionId,
-        page_id: PageId,
-        slot_id: crate::core::common::types::ids::SlotId,
-        old_record_data: Vec<u8>,
-        original_lsn: Lsn,
-        undo_next_lsn: Option<Lsn>,
-    ) -> Result<(), RecoveryError> {
-        if let Some(ref mut writer) = self.wal_writer {
-            let clr = LogRecord::CompensationLogRecord {
-                lsn: 0, // Will be assigned by the writer
-                tx_id,
-                page_id,
-                slot_id: Some(slot_id),
-                undone_lsn: original_lsn,
-                data_for_redo_of_undo: old_record_data,
-                prev_lsn: 0, // Will be set by the writer
-                next_undo_lsn: undo_next_lsn,
-            };
-
-            writer
-                .add_record(&clr)
-                .map_err(|e| RecoveryError::UndoError(format!("Failed to write CLR: {e}")))?;
-
-            self.statistics.clrs_generated += 1;
-            // debug!("Generated CLR for update undo on page {}, slot {}", page_id.0, slot_id.0);
-        }
-        Ok(())
-    }
-
-    /// Writes an abort record for a transaction.
-    fn write_abort_record(&mut self, tx_id: TransactionId) -> Result<(), RecoveryError> {
-        if let Some(ref mut writer) = self.wal_writer {
-            let abort_record = LogRecord::AbortTransaction {
-                lsn: 0, // Will be assigned by the writer
-                tx_id,
-                prev_lsn: 0, // This will be the last record for the transaction
-            };
-
-            writer.add_record(&abort_record).map_err(|e| {
-                RecoveryError::UndoError(format!("Failed to write abort record: {e}"))
-            })?;
-
-            // debug!("Generated abort record for transaction {}", tx_id.0);
-        }
-        Ok(())
-    }
-
-    /// Initializes the WAL writer for generating CLRs.
-    fn initialize_wal_writer<P: AsRef<Path>>(&mut self, wal_path: P) -> Result<(), RecoveryError> {
-        let config = WalWriterConfig::default();
-        let writer = WalWriter::new(wal_path.as_ref().to_path_buf(), config);
-        self.wal_writer = Some(writer);
-        Ok(())
-    }
-
-    /// Loads a page using the buffer pool manager.
-    fn load_page(&mut self, page_id: PageId) -> Result<Arc<Mutex<Page>>, RecoveryError> {
-        if let Some(buffer_pool) = &self.buffer_pool {
-            // Try to get the page through buffer pool
-            let mut pool = buffer_pool.lock().unwrap();
-            match pool.fetch_page(page_id) {
-                Ok(_page_data) => {
-                    // Convert the raw page data to our Page structure
-                    // This is a simplified conversion - in practice you'd parse the page properly
-                    let page = Arc::new(Mutex::new(Page::new(page_id, PageType::Data)));
-                    Ok(page)
-                }
-                Err(_) => {
-                    // If page doesn't exist in buffer pool, create a new one
-                    // This handles the case where we're creating new pages during recovery
-                    let page = Arc::new(Mutex::new(Page::new(page_id, PageType::Data)));
-                    Ok(page)
+                    LogRecord::InsertRecord { page_id, slot_id, .. }
+                    | LogRecord::UpdateRecord { page_id, slot_id, .. }
+                    | LogRecord::DeleteRecord { page_id, slot_id, .. } => {
+                        let pool = self.buffer_pool.as_ref().ok_or_else(|| {
+                            RecoveryError::UndoError(
+                                "Undo requires the recovered buffer pool".into(),
+                            )
+                        })?;
+                        let prev = self
+                            .extract_prev_lsn(record)
+                            .filter(|p| {
+                                *p < cursor
+                                    && records.get(p).is_some_and(|r| {
+                                        self.record_belongs_to_transaction(r, tx_id)
+                                    })
+                            })
+                            .ok_or_else(invalid)?;
+                        let data = match record {
+                            LogRecord::UpdateRecord { old_record_data, .. }
+                            | LogRecord::DeleteRecord { old_record_data, .. } => {
+                                old_record_data.clone()
+                            }
+                            _ => Vec::new(),
+                        };
+                        high = high.checked_add(1).ok_or_else(invalid)?;
+                        let clr = LogRecord::CompensationLogRecord {
+                            lsn: high,
+                            tx_id,
+                            page_id: *page_id,
+                            slot_id: Some(*slot_id),
+                            undone_lsn: cursor,
+                            data_for_redo_of_undo: data,
+                            prev_lsn: head,
+                            next_undo_lsn: Some(prev),
+                        };
+                        RedoPhase::compensate(pool, record, &clr, true)?;
+                        append(&clr)?;
+                        RedoPhase::compensate(pool, record, &clr, false)?;
+                        self.statistics.clrs_generated += 1;
+                        self.statistics.records_processed += 1;
+                        head = high;
+                        prev
+                    }
+                    _ => {
+                        return Err(RecoveryError::UndoError(
+                            "Unsupported record on active undo chain".into(),
+                        ))
+                    }
+                };
+                if next >= cursor || work.insert(next, (tx_id, head)).is_some() {
+                    return Err(invalid());
                 }
             }
-        } else {
-            // Fallback: create a new page if no buffer pool is available
-            // This maintains compatibility with existing code
-            let page = Arc::new(Mutex::new(Page::new(page_id, PageType::Data)));
-            Ok(page)
         }
+        self.state = RecoveryState::Completed;
+        self.statistics.state = RecoveryState::Completed;
+        Ok(())
     }
 
     /// Checks if a log record belongs to the specified transaction.
@@ -583,9 +264,9 @@ impl UndoPhase {
     /// Returns information about buffer pool usage.
     #[must_use]
     pub fn cache_size(&self) -> usize {
-        // Return 0 for now since we don't track local cache anymore
-        // The buffer pool manager handles its own cache management
-        0
+        self.buffer_pool
+            .as_ref()
+            .map_or(0, |pool| pool.lock().unwrap_or_else(|p| p.into_inner()).resident_page_count())
     }
 }
 
@@ -641,8 +322,19 @@ mod tests {
     #[test]
     fn test_undo_phase_with_active_transaction() {
         let tx_id = TransactionId(1);
-        let page_id = PageId(100);
-        let slot_id = SlotId(1);
+        use crate::core::storage::engine::heap::table_page::TablePage;
+        use crate::core::storage::engine::{DiskManager, Page, PageType, PAGE_SIZE};
+        let dir = tempfile::tempdir().unwrap();
+        let mut disk = DiskManager::open(dir.path().join("pages")).unwrap();
+        let page_id = disk.allocate_page().unwrap();
+        let mut page = Page::new(page_id, PageType::Data);
+        TablePage::init(&mut page.data).unwrap();
+        TablePage::insert_record(&mut page.data, b"kept").unwrap();
+        let slot_id = TablePage::insert_record(&mut page.data, &[4, 5, 6]).unwrap();
+        page.set_lsn(3);
+        disk.write_page(page_id, &page.serialize().unwrap()).unwrap();
+        let disk = Arc::new(Mutex::new(disk));
+        let pool = Arc::new(Mutex::new(BufferPoolManager::new(1, disk.clone())));
 
         // Create a transaction table with one active transaction
         let mut transaction_table = TransactionTable::new();
@@ -674,6 +366,10 @@ mod tests {
         let temp_file = create_test_wal_with_records(records);
         let mut undo_phase = UndoPhase::new(transaction_table);
 
+        let before = std::fs::read(temp_file.path()).unwrap();
+        assert!(undo_phase.undo(temp_file.path()).is_err());
+        assert_eq!(std::fs::read(temp_file.path()).unwrap(), before);
+        undo_phase.set_buffer_pool(pool.clone());
         let result = undo_phase.undo(temp_file.path());
 
         // Test assertions
@@ -682,7 +378,98 @@ mod tests {
         assert_eq!(undo_phase.get_state(), &RecoveryState::Completed);
         assert_eq!(undo_phase.get_statistics().transactions_undone, 1);
         assert_eq!(undo_phase.get_statistics().records_processed, 2); // Insert and Update
-        assert_eq!(undo_phase.get_statistics().clrs_generated, 2); // CLR for each operation
+        assert_eq!(undo_phase.get_statistics().clrs_generated, 2);
+        assert!(pool.lock().unwrap().unpin_page(page_id, false).is_err());
+        // Simulate losing every dirty page immediately after compensation.
+        drop(undo_phase);
+        drop(pool);
+        let mut dirty = crate::core::recovery::DirtyPageTable::new();
+        dirty.insert(page_id, 2);
+        let mut redo = RedoPhase::new(dirty);
+        let pool = Arc::new(Mutex::new(BufferPoolManager::new(1, disk.clone())));
+        redo.set_buffer_pool(pool.clone());
+        for _ in 0..2 {
+            redo.redo(temp_file.path()).unwrap();
+        }
+        pool.lock().unwrap().flush_page(page_id).unwrap();
+        let mut bytes = [0; PAGE_SIZE];
+        disk.lock().unwrap().read_page(page_id, &mut bytes).unwrap();
+        let actual = Page::deserialize(&bytes).unwrap();
+        assert_eq!(actual.get_lsn(), 5);
+        assert_eq!(TablePage::get_record(&actual.data, SlotId(0)).unwrap().unwrap(), b"kept");
+        assert!(TablePage::get_record(&actual.data, slot_id).unwrap().is_none());
+        let history = WalReader::with_defaults(temp_file.path()).read_all_records().unwrap();
+        assert_eq!(
+            history.last(),
+            Some(&LogRecord::AbortTransaction { lsn: 6, prev_lsn: 5, tx_id })
+        );
+    }
+
+    #[test]
+    fn recovery_restores_deleted_and_shortened_rows_and_rejects_torn_undo() {
+        use crate::core::storage::engine::heap::table_page::TablePage;
+        use crate::core::storage::engine::{DiskManager, Page, PageType, PAGE_SIZE};
+        let dir = tempfile::tempdir().unwrap();
+        let mut disk = DiskManager::open(dir.path().join("pages")).unwrap();
+        let page_id = disk.allocate_page().unwrap();
+        let mut page = Page::new(page_id, PageType::Data);
+        TablePage::init(&mut page.data).unwrap();
+        let a = TablePage::insert_record(&mut page.data, b"was deleted").unwrap();
+        let b = TablePage::insert_record(&mut page.data, b"x").unwrap();
+        TablePage::insert_record(&mut page.data, b"unchanged").unwrap();
+        TablePage::delete_record(&mut page.data, a).unwrap();
+        page.set_lsn(12);
+        disk.write_page(page_id, &page.serialize().unwrap()).unwrap();
+        let disk = Arc::new(Mutex::new(disk));
+        let pool = Arc::new(Mutex::new(BufferPoolManager::new(1, disk.clone())));
+        let tx_id = TransactionId(4);
+        let wal = create_test_wal_with_records(vec![
+            LogRecord::BeginTransaction { lsn: 10, tx_id },
+            LogRecord::DeleteRecord {
+                lsn: 11,
+                tx_id,
+                page_id,
+                slot_id: a,
+                old_record_data: b"was deleted".to_vec(),
+                prev_lsn: 10,
+            },
+            LogRecord::UpdateRecord {
+                lsn: 12,
+                tx_id,
+                page_id,
+                slot_id: b,
+                old_record_data: b"longer value".to_vec(),
+                new_record_data: b"x".to_vec(),
+                prev_lsn: 11,
+            },
+        ]);
+        let mut table = TransactionTable::new();
+        table.insert(TransactionInfo::new_active(tx_id, 12));
+        let mut undo = UndoPhase::new(table);
+        undo.set_buffer_pool(pool.clone());
+        let original = std::fs::read(wal.path()).unwrap();
+        for n in 1..4 {
+            let mut torn = original.clone();
+            torn.resize(torn.len() + n, 0);
+            std::fs::write(wal.path(), &torn).unwrap();
+            assert!(undo.undo(wal.path()).is_err());
+            assert_eq!(std::fs::read(wal.path()).unwrap(), torn);
+            assert_eq!(undo.cache_size(), 0);
+        }
+        std::fs::write(wal.path(), original).unwrap();
+        undo.undo(wal.path()).unwrap();
+        pool.lock().unwrap().flush_all_pages().unwrap();
+        let mut bytes = [0; PAGE_SIZE];
+        disk.lock().unwrap().read_page(page_id, &mut bytes).unwrap();
+        let result = Page::deserialize(&bytes).unwrap();
+        for (id, value) in [(0, "was deleted"), (1, "longer value"), (2, "unchanged")] {
+            assert_eq!(
+                TablePage::get_record(&result.data, SlotId(id)).unwrap().unwrap(),
+                value.as_bytes()
+            );
+        }
+        assert_eq!(result.get_lsn(), 14);
+        assert!(pool.lock().unwrap().unpin_page(page_id, false).is_err());
     }
 
     #[test]
