@@ -3,6 +3,7 @@ use crate::core::storage::engine::traits::{
     discard_aborted_events, reclaim_obsolete_events, visible_value, GcHorizon,
 };
 use std::collections::HashMap;
+use std::num::NonZeroU64;
 use std::path::{Path, PathBuf};
 // Required by QueryExecutor for the store it holds.
 
@@ -17,6 +18,42 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use super::persistence; // For load_data_from_disk, save_data_to_disk (will be pub(super))
 use super::recovery; // For replay_wal_into_cache (will be pub(super))
+
+/// Outstanding synced physical data records, including mutations that
+/// produce no cache entry. One writer needs no heap allocation; overlapping
+/// legacy transaction IDs spill into reusable scratch.
+#[derive(Debug, Default)]
+struct PendingDecisions {
+    first: Option<NonZeroU64>,
+    overlapping: Option<HashSet<NonZeroU64>>,
+}
+
+impl PendingDecisions {
+    fn is_empty(&self) -> bool {
+        self.first.is_none() && self.overlapping.as_ref().is_none_or(HashSet::is_empty)
+    }
+
+    fn record(&mut self, id: NonZeroU64) {
+        if self.first == Some(id) {
+            return;
+        }
+        if self.is_empty() {
+            self.first = Some(id);
+        } else {
+            self.overlapping.get_or_insert_with(HashSet::new).insert(id);
+        }
+    }
+
+    fn settle(&mut self, id: NonZeroU64) {
+        if self.first == Some(id) {
+            self.first = None;
+        } else if let Some(ids) = &mut self.overlapping {
+            // Do not promote a surviving ID by scanning the set: retirement
+            // must remain bounded even with arbitrarily ordered decisions.
+            ids.remove(&id);
+        }
+    }
+}
 
 /// Legacy physical storage for a single, exclusively owned database/WAL pair.
 ///
@@ -37,9 +74,11 @@ use super::recovery; // For replay_wal_into_cache (will be pub(super))
 pub struct SimpleFileKvStore {
     pub(super) file_path: PathBuf, // Made pub(super) for access from persistence/recovery
     pub(super) cache: HashMap<Vec<u8>, Vec<RowEvent<Vec<u8>>>>, // pub(super)
-    pub(super) wal_writer: WalWriter, // pub(super)
+    // Keep the writer private: append_wal must observe every synced record.
+    wal_writer: WalWriter,
     committed: HashSet<u64>,
     retired_uncommitted: HashSet<u64>,
+    pending: PendingDecisions,
     wal_healthy: AtomicBool,
     next_recovered_lsn: u64,
     lease: Option<WriterLease>,
@@ -114,6 +153,8 @@ impl SimpleFileKvStore {
             wal_writer,
             committed: recovered.committed,
             retired_uncommitted: recovered.retired_uncommitted,
+            // Recovery already retires abandoned IDs; none remain live.
+            pending: PendingDecisions::default(),
             wal_healthy: AtomicBool::new(!recovered.invalid_tail),
             next_recovered_lsn: recovered.next_lsn,
             lease: None,
@@ -214,8 +255,7 @@ impl SimpleFileKvStore {
                 "WAL is unhealthy; checkpointing requires successful recovery or repair".into(),
             ));
         }
-        let committed = |id| id == 0 || self.committed.contains(&id);
-        if self.cache.values().flatten().any(|event| !committed(event.transaction_id)) {
+        if !self.pending.is_empty() {
             return Err(OxidbError::Transaction(
                 "Cannot checkpoint while physical transaction decisions are pending".into(),
             ));
@@ -282,10 +322,27 @@ impl SimpleFileKvStore {
             self.wal_healthy.store(false, Ordering::Release);
             return Err(error);
         }
+        if let Some(id) = NonZeroU64::new(transaction_id) {
+            match entry {
+                WalEntry::Put { .. } | WalEntry::Delete { .. } => self.pending.record(id),
+                WalEntry::TransactionCommit { .. } | WalEntry::TransactionRollback { .. } => {
+                    self.pending.settle(id);
+                }
+            }
+        }
         if self.lease.is_some() {
             self.next_recovered_lsn = lsn + 1;
         }
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pending_decisions_for_test(&self) -> (usize, usize) {
+        (
+            usize::from(self.pending.first.is_some())
+                + self.pending.overlapping.as_ref().map_or(0, HashSet::len),
+            self.pending.overlapping.as_ref().map_or(0, HashSet::capacity),
+        )
     }
 
     #[cfg(test)]

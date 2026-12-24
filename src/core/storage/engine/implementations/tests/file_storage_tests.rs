@@ -1998,3 +1998,107 @@ fn periodic_quiescent_gc_bounds_live_hot_key_versions() {
         }
     }
 }
+
+#[test]
+fn pending_decisions_follow_only_successfully_synced_wal_entries() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("pending.db");
+    let key = b"missing".to_vec();
+    let ids = HashSet::new();
+    let tx = |id| Transaction::new(TransactionId(id));
+    let mut store = SimpleFileKvStore::new(&path).unwrap();
+    for id in 1..=4 {
+        assert_eq!(store.pending_decisions_for_test(), (0, 0));
+        assert!(!store.delete(&key, &tx(id), id * 2, &ids).unwrap());
+        assert_eq!(store.pending_decisions_for_test(), (1, 0));
+        store
+            .log_wal_entry(&WalEntry::TransactionCommit { lsn: id * 2 + 1, transaction_id: id })
+            .unwrap();
+    }
+    assert_eq!(store.pending_decisions_for_test(), (0, 0));
+    assert!(store.get_cache_for_test().is_empty());
+    assert!(!store.delete(&key, &tx(5), 10, &ids).unwrap());
+    assert!(!store.delete(&key, &tx(6), 11, &ids).unwrap());
+    assert!(!store.delete(&key, &tx(6), 12, &ids).unwrap());
+    let (count, capacity) = store.pending_decisions_for_test();
+    assert_eq!(count, 2);
+    assert!(capacity >= 1);
+    // Removing the inline ID must not lose the remaining spill ID.
+    store.log_wal_entry(&WalEntry::TransactionRollback { lsn: 13, transaction_id: 5 }).unwrap();
+    assert_eq!(store.pending_decisions_for_test(), (1, capacity));
+    assert!(!store.delete(&key, &tx(7), 14, &ids).unwrap());
+    assert_eq!(store.pending_decisions_for_test(), (2, capacity));
+    store.log_wal_entry(&WalEntry::TransactionRollback { lsn: 15, transaction_id: 7 }).unwrap();
+    store.fail_next_wal_sync_for_test();
+    assert!(matches!(
+        store.log_wal_entry(&WalEntry::TransactionCommit { lsn: 16, transaction_id: 6 }),
+        Err(OxidbError::Io(_))
+    ));
+    assert_eq!(store.pending_decisions_for_test(), (1, capacity));
+    assert!(store.persist().is_err());
+    let wal = derive_wal_path(&path);
+    let prefix = read(&wal).unwrap();
+    drop(store);
+    assert_eq!(read(&wal).unwrap(), prefix);
+    let recovered = SimpleFileKvStore::new(&path).unwrap();
+    // The synthetic failure occurred after a full flush; replay, not the
+    // poisoned live handle, decides that this complete marker is present.
+    assert_eq!(recovered.pending_decisions_for_test(), (0, 0));
+    assert!(recovered.recovered_transactions().0.contains(&6));
+    assert_eq!(recovered.recovered_transactions().1, 8);
+    recovered.persist().unwrap();
+}
+
+#[test]
+fn failed_data_sync_does_not_publish_pending_state() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("failed-data.db");
+    let key = b"missing".to_vec();
+    let mut store = SimpleFileKvStore::new(&path).unwrap();
+    store.fail_next_wal_sync_for_test();
+    assert!(matches!(
+        store.delete(&key, &Transaction::new(TransactionId(7)), 1, &HashSet::new()),
+        Err(OxidbError::Io(_))
+    ));
+    assert_eq!(store.pending_decisions_for_test(), (0, 0));
+    assert!(store.get_cache_for_test().is_empty());
+    assert!(store.persist().is_err());
+    let wal = derive_wal_path(&path);
+    let before = read(&wal).unwrap();
+    drop(store);
+    assert_eq!(read(&wal).unwrap(), before);
+    let recovered = SimpleFileKvStore::new(&path).unwrap();
+    assert_eq!(recovered.recovered_transactions(), (vec![], 8));
+    assert_eq!(recovered.pending_decisions_for_test(), (0, 0));
+    recovered.persist().unwrap();
+}
+
+#[test]
+fn leased_no_history_delete_never_checkpoints_its_authoritative_log() {
+    use crate::core::storage::engine::lease::WriterLease;
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("leased-pending.db");
+    let marker = NamedTempFile::new().unwrap();
+    let lease = || WriterLease::acquire(marker.reopen().unwrap()).unwrap();
+    let wal = derive_wal_path(&path);
+    write(&wal, b"").unwrap();
+    let key = b"missing".to_vec();
+    let mut store = SimpleFileKvStore::open_wal_only(&path, lease()).unwrap();
+    let empty = HashSet::new();
+    assert!(!store.delete(&key, &Transaction::new(TransactionId(7)), 1, &empty).unwrap());
+    let prefix = read(&wal).unwrap();
+    assert!(matches!(store.persist(), Err(OxidbError::Transaction(_))));
+    assert!(matches!(store.checkpoint(), Err(OxidbError::Transaction(_))));
+    assert_eq!(read(&wal).unwrap(), prefix);
+    store.log_wal_entry(&WalEntry::TransactionRollback { lsn: 2, transaction_id: 7 }).unwrap();
+    let settled = read(&wal).unwrap();
+    assert!(settled.len() > prefix.len());
+    store.persist().unwrap();
+    store.checkpoint().unwrap();
+    drop(store);
+    assert_eq!(read(&wal).unwrap(), settled);
+    assert!(!path.exists());
+    let reopened = SimpleFileKvStore::open_wal_only(&path, lease()).unwrap();
+    assert_eq!(reopened.recovered_transactions(), (vec![], 8));
+    assert_eq!(reopened.pending_decisions_for_test(), (0, 0));
+}
