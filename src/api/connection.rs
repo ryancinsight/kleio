@@ -25,7 +25,6 @@ use crate::core::storage::engine::SimpleFileKvStore;
 use crate::core::wal::log_manager::LogManager;
 use crate::core::wal::writer::WalWriter;
 use std::path::Path;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -43,6 +42,9 @@ pub struct Connection {
     executor: QueryExecutor<SimpleFileKvStore>,
     /// Performance monitoring context
     performance: PerformanceContext,
+    // Separate from the WAL-only store lease, which changes recovery semantics.
+    // The executor must finish checkpointing before the directory is released.
+    _legacy_lease: Option<std::fs::File>,
     // Drop after the executor has closed/checkpointed its private store.
     _temporary_directory: Option<tempfile::TempDir>,
 }
@@ -68,7 +70,10 @@ fn data_type_to_value(data_type: crate::core::types::DataType) -> Value {
 }
 
 impl Connection {
-    /// Opens a new database connection at the specified path.
+    /// Opens a legacy SQL database. Only one cooperating connection per
+    /// directory is supported, including readers and sibling filenames.
+    /// Contention returns LockConflict without waiting. Use independent
+    /// directories for independent databases.
     ///
     /// # Errors
     /// Returns `OxidbError` if:
@@ -77,16 +82,23 @@ impl Connection {
     /// - The storage engine fails to initialize
     /// - Index directory creation fails
     pub fn open<P: AsRef<Path>>(path: P) -> Result<Self, OxidbError> {
-        let path_buf = path.as_ref().to_path_buf();
-        let data_dir = path.as_ref().parent().map_or_else(
-            || std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
-            std::path::Path::to_path_buf,
-        );
-
+        // The legacy logical WAL and index namespace are shared by all
+        // filenames in one directory. Take a nonblocking exclusive lease
+        // before reading a snapshot or opening either WAL.
+        let path = path.as_ref();
+        let name = path
+            .file_name()
+            .ok_or_else(|| OxidbError::Storage("Expected database filename".into()))?;
+        let parent = path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        profile_admission::reject_legacy_profile_directory(parent)?;
+        std::fs::create_dir_all(parent)?;
+        let data_dir = parent.canonicalize()?;
+        let path_buf = data_dir.join(name);
+        let lease = profile_admission::lock_legacy_directory(&data_dir, name)?;
         let index_dir = data_dir.join("oxidb_indexes");
         let config = Config { database_file: path_buf, data_dir, index_dir, ..Config::default() };
 
-        Self::new_with_config(&config)
+        Self::new_with_config(&config, lease)
     }
 
     /// Open a versioned, exclusive single-writer transactional profile.
@@ -184,7 +196,12 @@ impl Connection {
             decimal_profile,
             decimal_catalog_mode,
         )?;
-        Ok(Self { executor, performance: PerformanceContext::new(), _temporary_directory: None })
+        Ok(Self {
+            executor,
+            performance: PerformanceContext::new(),
+            _legacy_lease: None,
+            _temporary_directory: None,
+        })
     }
     /// Opens a new ephemeral database backed by an owned temporary directory.
     ///
@@ -212,7 +229,7 @@ impl Connection {
     }
 
     /// Creates a connection with a specific config (internal helper)
-    fn new_with_config(config: &Config) -> Result<Self, OxidbError> {
+    fn new_with_config(config: &Config, lease: std::fs::File) -> Result<Self, OxidbError> {
         profile_admission::reject_legacy_profile_directory(&config.data_dir)?;
         let store_path = config.database_path();
         let store = SimpleFileKvStore::open_legacy_sql(&store_path)?;
@@ -225,7 +242,7 @@ impl Connection {
         let executor = QueryExecutor::new(store, config.index_path(), tm_wal_writer, log_manager)?;
         let performance = PerformanceContext::new();
 
-        Ok(Self { executor, performance, _temporary_directory: None })
+        Ok(Self { executor, performance, _legacy_lease: Some(lease), _temporary_directory: None })
     }
 
     /// Enables performance monitoring for this connection.

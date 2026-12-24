@@ -84,7 +84,7 @@ decisions now share the physical WAL; rollback restores the preceding rows
 and derived index entries. Explicit legacy CREATE/DROP and persistent index
 writes during an active transaction are rejected rather than producing an
 unrecoverable partial change. This is not a general legacy recovery upgrade:
-the default API has no enforced exclusive writer lease, and historical
+historical
 autocommit/secondary-index persistence is not proven to be authoritative.
 Use the detached reviewed-snapshot migration for the narrowly qualified
 leased profile. Do not read a concurrently written legacy database.
@@ -122,8 +122,13 @@ mutation. NULL remains admissible more than once in nullable UNIQUE columns.
 This does not make legacy transaction-zero implicit writes failure-atomic
 under I/O failure, qualify secondary uniqueness outside the documented typed
 subset, repair arbitrary historical formats, or assert general database
-parity. The default legacy writer is still single-owner by contract without
-an enforced lease. Use the leased profile for its explicitly qualified
+parity. Legacy SQL connections take a nonblocking OS file lock on
+`.kleio-legacy.lock` in the canonical parent directory through final checkpoint.
+Keep this empty file in place. A second ordinary connection, including a reader
+or another filename sharing the logical WAL and indexes, gets `LockConflict`.
+Use a separate private directory per database. Closing or exiting releases the
+lease. Older binaries, raw storage APIs, external file replacement and hard
+links are outside this cooperative contract. Use the leased profile for its explicitly qualified
 physical transaction and migration boundaries.
 
 Canonical INTEGER/TEXT payload types are checked before either implicit or

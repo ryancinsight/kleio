@@ -170,3 +170,35 @@ pub(super) fn validate_profile_entries(
     }
     Ok(existing)
 }
+
+/// Never unlink this file on release. Another process may have already
+/// opened its inode. The OS releases the lock on close or process exit.
+pub(super) fn lock_legacy_directory(
+    directory: &Path,
+    name: &std::ffi::OsStr,
+) -> Result<fs::File, OxidbError> {
+    const MARKER: &str = ".kleio-legacy.lock";
+    if name.eq_ignore_ascii_case(MARKER)
+        || name.eq_ignore_ascii_case("oxidb.wal")
+        || name.eq_ignore_ascii_case("oxidb_indexes")
+    {
+        return Err(OxidbError::Storage("Reserved legacy sidecar filename".into()));
+    }
+    let path = directory.join(MARKER);
+    match fs::symlink_metadata(&path) {
+        Ok(meta) if ambiguous_manifest(&meta) || meta.len() != 0 => {
+            return Err(OxidbError::Storage("Invalid legacy lock file".into()))
+        }
+        Err(e) if e.kind() != ErrorKind::NotFound => return Err(e.into()),
+        _ => {}
+    }
+    let file =
+        fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
+    file.try_lock().map_err(|e| match e {
+        fs::TryLockError::WouldBlock => {
+            OxidbError::LockConflict { message: "Legacy SQL directory is already in use".into() }
+        }
+        fs::TryLockError::Error(io) => io.into(),
+    })?;
+    Ok(file)
+}
