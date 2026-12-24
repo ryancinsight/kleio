@@ -76,32 +76,23 @@ impl SimpleFileKvStore {
     }
 
     fn new_with_mode(path: &Path, strict: bool, sql_legacy: bool) -> Result<Self, OxidbError> {
-        // Changed
-        let path_buf = path.to_path_buf();
-
-        let mut wal_file_path = path_buf.clone();
-        let original_extension = wal_file_path.extension().map(std::ffi::OsStr::to_os_string);
-        if let Some(ext) = original_extension {
-            let mut new_ext = ext;
-            new_ext.push(".wal");
-            wal_file_path.set_extension(new_ext);
-        } else {
-            wal_file_path.set_extension("wal");
+        if path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("tmp")) {
+            return Err(OxidbError::Storage("Database aliases checkpoint staging".into()));
         }
-
-        // WalWriter::new itself isn't fallible in the original code.
-        // If it needs to create files or directories that can fail, it should return Result.
-        // For now, assuming it works as originally designed.
-        // wal_file_path is derived above and used for recovery and loading.
-        // The SimpleFileKvStore's own WalWriter will also derive an identical path from path_buf.
-        let wal_writer = WalWriter::new(&path_buf); // This WalWriter is from core::storage::engine::wal
+        // Earlier writers dropped a non-UTF-8 extension. Never silently
+        // switch log identities if the old writer may have left a log.
+        if path.extension().is_some_and(|ext| ext.to_str().is_none())
+            && path.with_extension("wal").try_exists()?
+        {
+            return Err(OxidbError::Storage("Ambiguous historical WAL path".into()));
+        }
+        let path_buf = path.to_owned();
+        let wal_writer = WalWriter::new(path);
+        let wal_file_path = wal_writer.path();
         let mut cache = HashMap::new();
-
-        // load_data_from_disk and replay_wal_into_cache still need the explicitly derived wal_file_path
-        // because they operate before the store's wal_writer might have created its file.
         if sql_legacy {
             persistence::load_sql_data_from_disk(&path_buf, &mut cache)?;
-            match std::fs::symlink_metadata(&wal_file_path) {
+            match std::fs::symlink_metadata(wal_file_path) {
                 Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {}
                 Ok(_) => {
                     return Err(OxidbError::Storage(
@@ -112,9 +103,9 @@ impl SimpleFileKvStore {
                 Err(e) => return Err(e.into()),
             }
         } else {
-            persistence::load_data_from_disk(&path_buf, &wal_file_path, &mut cache)?;
+            persistence::load_data_from_disk(&path_buf, wal_file_path, &mut cache)?;
         }
-        let recovered = recovery::replay_wal_into_cache(&mut cache, &wal_file_path, strict)?;
+        let recovered = recovery::replay_wal_into_cache(&mut cache, wal_file_path, strict)?;
 
         Ok(Self {
             file_path: path_buf,
@@ -213,7 +204,10 @@ impl SimpleFileKvStore {
     /// Persists the current state of the cache to disk.
     /// This is equivalent to the old `save_to_disk` method.
     pub fn persist(&self) -> Result<(), OxidbError> {
-        // Changed
+        self.save_checkpoint(false)
+    }
+
+    fn save_checkpoint(&self, restart_log: bool) -> Result<(), OxidbError> {
         if !self.wal_healthy.load(Ordering::Acquire) {
             return Err(OxidbError::Storage(
                 "WAL is unhealthy; checkpointing requires successful recovery or repair".into(),
@@ -231,7 +225,12 @@ impl SimpleFileKvStore {
         if self.lease.is_some() {
             return Ok(());
         }
-        let result = persistence::save_data_to_disk(&self.file_path, &self.cache, &self.committed);
+        let result = persistence::save_data_to_disk(
+            &self.file_path,
+            &self.cache,
+            &self.committed,
+            restart_log,
+        );
         if result.is_err() {
             self.wal_healthy.store(false, Ordering::Release);
         }
@@ -414,7 +413,7 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
     }
 
     fn checkpoint(&self) -> Result<(), OxidbError> {
-        self.persist()
+        self.save_checkpoint(true)
     }
 
     fn recovered_transactions(&self) -> (Vec<u64>, u64) {

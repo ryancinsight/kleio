@@ -191,7 +191,9 @@ pub(super) fn lock_legacy_directory(
     name: &std::ffi::OsStr,
 ) -> Result<WriterLease, OxidbError> {
     const MARKER: &str = ".kleio-legacy.lock";
-    if name.eq_ignore_ascii_case(MARKER)
+    if Path::new(name).extension().is_some_and(|ext| ext.eq_ignore_ascii_case("tmp"))
+        || name.eq_ignore_ascii_case("oxidb")
+        || name.eq_ignore_ascii_case(MARKER)
         || name.eq_ignore_ascii_case("oxidb.wal")
         || name.eq_ignore_ascii_case("oxidb_indexes")
     {

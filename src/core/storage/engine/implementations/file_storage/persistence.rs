@@ -5,23 +5,9 @@ use crate::core::storage::engine::traits::{visible_version, VersionedValue};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{rename, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Read, Write};
-use std::path::{Path, PathBuf}; // Added PathBuf for derive_wal_path
+use std::path::Path;
 
-// Helper function to derive WAL path from DB path, needed for save_data_to_disk
-// This was a local helper in the original tests, but useful here too.
-// Made it internal to this module.
-fn derive_wal_path(db_path: &Path) -> PathBuf {
-    let mut wal_path = db_path.to_path_buf();
-    let original_extension = wal_path.extension().map(std::ffi::OsStr::to_os_string);
-    if let Some(ext) = original_extension {
-        let mut new_ext = ext;
-        new_ext.push(".wal");
-        wal_path.set_extension(new_ext);
-    } else {
-        wal_path.set_extension("wal");
-    }
-    wal_path
-}
+use crate::core::storage::engine::wal::WalWriter;
 
 /// Loads data from the main data file or a temporary recovery file into the cache.
 /// This function does NOT handle WAL replay.
@@ -140,7 +126,7 @@ fn read_snapshot_pairs(
 fn reject_snapshot_sidecars(path: &Path) -> Result<(), OxidbError> {
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
     for sidecar in [
-        derive_wal_path(path),
+        WalWriter::path_for(path),
         path.with_extension("tmp"),
         parent.join("oxidb.wal"),
         parent.join("oxidb_indexes"),
@@ -194,25 +180,22 @@ pub(super) fn save_data_to_disk(
     file_path: &Path,
     cache: &HashMap<Vec<u8>, Vec<VersionedValue<Vec<u8>>>>,
     committed_ids: &HashSet<u64>,
+    restart_log: bool,
 ) -> Result<(), OxidbError> {
     // Changed
     let temp_file_path = file_path.with_extension("tmp");
 
-    struct TempFileGuard<'a>(&'a PathBuf);
+    // A checkpoint owns only staging that it atomically created itself.
+    let temp_file = OpenOptions::new().write(true).create_new(true).open(&temp_file_path)?;
+    struct TempFileGuard<'a>(Option<&'a Path>);
     impl Drop for TempFileGuard<'_> {
         fn drop(&mut self) {
-            let _ = std::fs::remove_file(self.0);
+            if let Some(path) = self.0 {
+                let _ = std::fs::remove_file(path);
+            }
         }
     }
-    let _temp_file_guard = TempFileGuard(&temp_file_path);
-
-    let temp_file = OpenOptions::new()
-        .write(true)
-        .create(true)
-        .truncate(true)
-        .open(&temp_file_path)
-        .map_err(OxidbError::Io)?;
-
+    let mut staging = TempFileGuard(Some(&temp_file_path));
     let mut writer = BufWriter::new(temp_file);
 
     for (key, versions) in cache {
@@ -230,17 +213,20 @@ pub(super) fn save_data_to_disk(
     writer.flush().map_err(OxidbError::Io)?;
     writer.get_ref().sync_all().map_err(OxidbError::Io)?;
 
-    rename(&temp_file_path, file_path).map_err(|e| {
-        let _ = std::fs::remove_file(&temp_file_path);
-        OxidbError::Io(e)
-    })?;
+    drop(writer);
+    rename(&temp_file_path, file_path)?;
+    staging.0 = None;
 
-    // A failed unlink is not a successful checkpoint. The caller poisons
-    // further writes until recovery, preserving the remaining WAL evidence.
-    match std::fs::remove_file(derive_wal_path(file_path)) {
+    // Retire the old WAL only after publishing the synced snapshot.
+    // A live SQL checkpoint starts a fresh log. Final close leaves no WAL.
+    let wal = WalWriter::path_for(file_path);
+    match std::fs::remove_file(&wal) {
         Ok(()) => {}
         Err(error) if error.kind() == ErrorKind::NotFound => {}
         Err(error) => return Err(OxidbError::Io(error)),
+    }
+    if restart_log {
+        OpenOptions::new().write(true).create_new(true).open(wal)?.sync_all()?;
     }
     Ok(())
 }

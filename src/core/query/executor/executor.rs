@@ -198,26 +198,10 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
 
     /// Persist all data and indexes to disk
     pub fn persist(&mut self) -> Result<(), OxidbError> {
-        if self.poisoned {
-            return Err(OxidbError::Storage("authority outcome uncertain; reopen".into()));
-        }
-        if self.transaction_manager.current_active_transaction_id().is_some_and(|id| id.0 != 0) {
-            return Err(OxidbError::Transaction(
-                "Cannot persist an active explicit transaction".into(),
-            ));
-        }
-        if self.physical_authority {
-            if self.transaction_manager.current_active_transaction_id().is_some() {
-                return Err(OxidbError::Transaction("Cannot persist an active transaction".into()));
-            }
-            return self
-                .store
-                .read()
-                .map_err(|e| OxidbError::LockTimeout(format!("store read: {e}")))?
-                .checkpoint();
-        }
-        // Persist store data
         self.persist_store()?;
+        if self.physical_authority {
+            return Ok(());
+        }
 
         // Persist indexes
         self.index_manager
@@ -369,9 +353,28 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
     }
     /// Persist data to disk - wrapper for store persistence
     pub fn persist_store(&self) -> Result<(), OxidbError> {
-        // For file-based stores, persistence might be automatic
-        // This is a placeholder for explicit persistence if needed
-        Ok(())
+        if self.poisoned {
+            return Err(OxidbError::Storage("authority outcome uncertain; reopen".into()));
+        }
+        if self
+            .transaction_manager
+            .current_active_transaction_id()
+            .is_some_and(|id| self.physical_authority || id.0 != 0)
+        {
+            return Err(OxidbError::Transaction("Cannot persist an active transaction".into()));
+        }
+        // Serialise publication with mutations and other checkpoint attempts.
+        self.store
+            .try_write()
+            .map_err(|error| match error {
+                std::sync::TryLockError::WouldBlock => {
+                    OxidbError::LockConflict { message: "Store busy during checkpoint".into() }
+                }
+                std::sync::TryLockError::Poisoned(_) => {
+                    OxidbError::Lock("Checkpoint store poisoned".into())
+                }
+            })?
+            .checkpoint()
     }
 
     /// Store row data in the key-value store

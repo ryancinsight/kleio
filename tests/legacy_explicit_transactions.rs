@@ -119,7 +119,9 @@ fn legacy_worker() {
         return;
     };
     let mut conn = seed_with_constraint(Path::new(&path), " UNIQUE");
-    conn.persist().unwrap();
+    if std::env::var_os("KLEIO_LEGACY_WAL_ONLY").is_none() {
+        conn.persist().unwrap();
+    }
     conn.execute("BEGIN").unwrap();
     conn.execute("UPDATE records SET name='updated' WHERE id=1").unwrap();
     conn.execute("DELETE FROM records WHERE id=2").unwrap();
@@ -144,56 +146,67 @@ fn legacy_worker() {
 
 #[test]
 fn legacy_physical_decisions_survive_abrupt_process_exit() {
-    for clean in [true, false] {
-        for phase in ["commit", "abort", "pending"] {
-            let dir = tempfile::tempdir().unwrap();
-            let path = dir.path().join("legacy.db");
-            let mut worker = std::process::Command::new(std::env::current_exe().unwrap());
-            if clean {
-                worker.env("KLEIO_CLEAN_CLOSE", "1");
-            } else {
-                worker.env_remove("KLEIO_CLEAN_CLOSE");
-            }
-            let result = worker
-                .args(["--exact", "legacy_worker"])
-                .env("KLEIO_LEGACY_PHASE_PATH", &path)
-                .env("KLEIO_LEGACY_PHASE_MODE", phase)
-                .output()
-                .unwrap();
-            assert!(result.status.success(), "{phase}: {:?}", result);
-            let mut conn = Connection::open(&path).unwrap();
-            let (expected, free) = if phase == "commit" {
-                ([(1, "updated"), (3, "inserted")], (2, "other"))
-            } else {
-                ([(1, "seed"), (2, "other")], (3, "inserted"))
-            };
-            let query = "SELECT id,name FROM records";
-            let want = BTreeMap::from(expected.map(|(id, s)| (id, s.to_owned())));
-            assert_eq!(conn.query_all(query).unwrap().len(), want.len());
-            assert_eq!(rows(&mut conn, query), want);
-            for (id, name) in [(1, "seed"), (2, "other"), (1, "updated"), (3, "inserted")] {
-                for (predicate, by_id) in
-                    [(format!("id={id}"), true), (format!("name='{name}'"), false)]
-                {
-                    let found = rows(&mut conn, &format!("{query} WHERE {predicate}"));
-                    let matching = want
-                        .iter()
-                        .filter(|(k, v)| if by_id { **k == id } else { v.as_str() == name })
-                        .map(|(&k, v)| (k, v.clone()))
-                        .collect::<BTreeMap<_, _>>();
-                    assert_eq!(found, matching, "{phase} clean={clean} {predicate}");
+    for checkpoint in [true, false] {
+        for clean in [true, false] {
+            for phase in ["commit", "abort", "pending"] {
+                let dir = tempfile::tempdir().unwrap();
+                let path = dir.path().join("legacy.db");
+                let mut worker = std::process::Command::new(std::env::current_exe().unwrap());
+                if checkpoint {
+                    worker.env_remove("KLEIO_LEGACY_WAL_ONLY");
+                } else {
+                    worker.env("KLEIO_LEGACY_WAL_ONLY", "1");
                 }
+                if clean {
+                    worker.env("KLEIO_CLEAN_CLOSE", "1");
+                } else {
+                    worker.env_remove("KLEIO_CLEAN_CLOSE");
+                }
+                let result = worker
+                    .args(["--exact", "legacy_worker"])
+                    .env("KLEIO_LEGACY_PHASE_PATH", &path)
+                    .env("KLEIO_LEGACY_PHASE_MODE", phase)
+                    .output()
+                    .unwrap();
+                assert!(result.status.success(), "{phase}: {:?}", result);
+                if !clean {
+                    assert_eq!(path.exists(), checkpoint, "precondition for {phase}");
+                }
+                let mut conn = Connection::open(&path).unwrap();
+                let (expected, free) = if phase == "commit" {
+                    ([(1, "updated"), (3, "inserted")], (2, "other"))
+                } else {
+                    ([(1, "seed"), (2, "other")], (3, "inserted"))
+                };
+                let query = "SELECT id,name FROM records";
+                let want = BTreeMap::from(expected.map(|(id, s)| (id, s.to_owned())));
+                assert_eq!(conn.query_all(query).unwrap().len(), want.len());
+                assert_eq!(rows(&mut conn, query), want);
+                for (id, name) in [(1, "seed"), (2, "other"), (1, "updated"), (3, "inserted")] {
+                    for (predicate, by_id) in
+                        [(format!("id={id}"), true), (format!("name='{name}'"), false)]
+                    {
+                        let found = rows(&mut conn, &format!("{query} WHERE {predicate}"));
+                        let matching = want
+                            .iter()
+                            .filter(|(k, v)| if by_id { **k == id } else { v.as_str() == name })
+                            .map(|(&k, v)| (k, v.clone()))
+                            .collect::<BTreeMap<_, _>>();
+                        assert_eq!(found, matching, "{phase} clean={clean} {predicate}");
+                    }
+                }
+                assert!(conn
+                    .execute(&format!("INSERT INTO records VALUES (4,'{}')", expected[0].1))
+                    .is_err());
+                conn.execute(&format!("INSERT INTO records VALUES ({},'{}')", free.0, free.1))
+                    .unwrap();
+                drop(conn);
+                let mut reopened = Connection::open(&path).unwrap();
+                assert_eq!(
+                    rows(&mut reopened, &format!("{query} WHERE name='{}'", free.1)),
+                    BTreeMap::from([(free.0, free.1.to_owned())])
+                );
             }
-            assert!(conn
-                .execute(&format!("INSERT INTO records VALUES (4,'{}')", expected[0].1))
-                .is_err());
-            conn.execute(&format!("INSERT INTO records VALUES ({},'{}')", free.0, free.1)).unwrap();
-            drop(conn);
-            let mut reopened = Connection::open(&path).unwrap();
-            assert_eq!(
-                rows(&mut reopened, &format!("{query} WHERE name='{}'", free.1)),
-                BTreeMap::from([(free.0, free.1.to_owned())])
-            );
         }
     }
 }
@@ -281,4 +294,99 @@ fn reserved_lock_path_is_never_a_database_or_truncated() {
     std::fs::write(&marker, b"unrelated").unwrap();
     assert!(Connection::open(dir.path().join("legacy.db")).is_err());
     assert_eq!(std::fs::read(&marker).unwrap(), b"unrelated");
+}
+
+#[test]
+fn ambiguous_database_names_never_share_a_checkpoint_or_log_path() {
+    for name in ["case.tmp", "case.TMP", "oxidb", "OXIDB"] {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join(name);
+        let opened = Connection::open(&path);
+        assert!(matches!(opened, Err(kleio::OxidbError::Storage(_))), "admitted {name}");
+        assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+    }
+}
+
+#[test]
+fn checkpoint_preserves_unowned_staging_and_the_authoritative_wal() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("case.db");
+    let mut db = seed(&path);
+    db.persist().unwrap();
+    let snapshot = std::fs::read(&path).unwrap();
+    assert!(!snapshot.is_empty());
+    db.execute("INSERT INTO records VALUES (3,'later')").unwrap();
+    let wal = std::fs::read(path.with_extension("db.wal")).unwrap();
+    let staging = path.with_extension("tmp");
+    std::fs::write(&staging, b"preserve this file").unwrap();
+    let result = db.persist();
+    drop(db);
+    assert!(result.is_err(), "checkpoint overwrote existing staging");
+    assert_eq!(std::fs::read(staging).unwrap(), b"preserve this file");
+    assert_eq!(std::fs::read(&path).unwrap(), snapshot);
+    assert_eq!(std::fs::read(path.with_extension("db.wal")).unwrap(), wal);
+}
+
+#[test]
+fn explicit_checkpoint_publishes_before_close_and_resumes_wal_decisions() {
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("case.db");
+    let log = path.with_extension("db.wal");
+    let mut db = seed(&path);
+    assert!(std::fs::metadata(&log).unwrap().len() > 0);
+    db.persist().unwrap();
+    let first = std::fs::read(&path).unwrap();
+    assert!(!first.is_empty());
+    assert_eq!(std::fs::metadata(&log).unwrap().len(), 0);
+    db.execute("BEGIN").unwrap();
+    db.execute("DELETE FROM records WHERE id=2").unwrap();
+    assert!(db.persist().is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), first);
+    assert!(std::fs::metadata(&log).unwrap().len() > 0);
+    db.execute("ROLLBACK").unwrap();
+    db.execute("BEGIN").unwrap();
+    db.execute("UPDATE records SET name='next' WHERE id=1").unwrap();
+    db.execute("COMMIT").unwrap();
+    db.persist().unwrap();
+    assert_eq!(std::fs::metadata(&log).unwrap().len(), 0);
+    // Examine exactly the published bytes without using Drop or the source WAL.
+    let detached = tempfile::tempdir().unwrap();
+    let copy = detached.path().join("copy.db");
+    std::fs::copy(&path, &copy).unwrap();
+    let mut other = Connection::open(copy).unwrap();
+    assert_eq!(
+        rows(&mut other, "SELECT id,name FROM records"),
+        BTreeMap::from([(1, "next".into()), (2, "other".into())])
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn native_wal_filename_is_consistent_across_process_restart() {
+    use std::os::unix::ffi::OsStrExt;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join(std::ffi::OsStr::from_bytes(b"legacy.\xff"));
+    let output = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "legacy_worker"])
+        .env("KLEIO_LEGACY_PHASE_PATH", &path)
+        .env("KLEIO_LEGACY_PHASE_MODE", "commit")
+        .env_remove("KLEIO_CLEAN_CLOSE")
+        .output()
+        .unwrap();
+    assert!(output.status.success(), "{output:?}");
+    let wal = root.path().join(std::ffi::OsStr::from_bytes(b"legacy.\xff.wal"));
+    let original = std::fs::read(&wal).unwrap();
+    assert!(!original.is_empty());
+    let ambiguous = root.path().join("legacy.wal");
+    assert!(!ambiguous.exists());
+    std::fs::write(&ambiguous, b"historical").unwrap();
+    assert!(Connection::open(&path).is_err());
+    assert_eq!(std::fs::read(&ambiguous).unwrap(), b"historical");
+    assert_eq!(std::fs::read(&wal).unwrap(), original);
+    std::fs::remove_file(ambiguous).unwrap();
+    let mut db = Connection::open(&path).unwrap();
+    assert_eq!(
+        rows(&mut db, "SELECT id,name FROM records"),
+        BTreeMap::from([(1, "updated".into()), (3, "inserted".into())])
+    );
 }

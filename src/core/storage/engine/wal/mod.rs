@@ -410,19 +410,25 @@ impl WalWriter {
     /// by appending ".wal" to its extension (e.g., "data.db" -> "data.db.wal")
     /// or by setting the extension to "wal" if the DB file has no extension.
     pub fn new(db_file_path: &Path) -> Self {
-        let mut wal_file_path_buf = db_file_path.to_path_buf();
-        let original_extension = wal_file_path_buf.extension().and_then(std::ffi::OsStr::to_str);
-
-        if let Some(ext_str) = original_extension {
-            wal_file_path_buf.set_extension(format!("{ext_str}.wal"));
-        } else {
-            wal_file_path_buf.set_extension("wal");
-        }
         Self {
-            wal_file_path: wal_file_path_buf,
+            wal_file_path: Self::path_for(db_file_path),
             #[cfg(test)]
             fail_next_sync: std::sync::atomic::AtomicBool::new(false),
         }
+    }
+
+    // All physical reads, writes and retirement use the same OS-native path.
+    pub(crate) fn path_for(database: &Path) -> PathBuf {
+        let mut extension = database.extension().unwrap_or_default().to_owned();
+        if database.extension().is_some() {
+            extension.push(".");
+        }
+        extension.push("wal");
+        database.with_extension(extension)
+    }
+
+    pub(crate) fn path(&self) -> &Path {
+        &self.wal_file_path
     }
 
     #[cfg(test)]

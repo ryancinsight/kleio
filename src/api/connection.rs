@@ -470,6 +470,8 @@ impl Connection {
     }
 
     /// Persists any pending changes to disk.
+    /// Legacy SQL publishes committed rows and starts an empty physical WAL before
+    /// saving derived indexes. Leased profiles keep their authoritative WAL.
     ///
     /// # Errors
     /// Returns `OxidbError` if:

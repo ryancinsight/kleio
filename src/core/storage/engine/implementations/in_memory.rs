@@ -92,6 +92,10 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for InMemoryKvStore {
         self.get(key, snapshot_id, committed_ids).map(|opt| opt.is_some())
     }
 
+    fn checkpoint(&self) -> Result<(), OxidbError> {
+        // No file or physical log is owned by this volatile backend.
+        Ok(())
+    }
     fn supports_physical_decisions(&self) -> bool {
         true
     }
