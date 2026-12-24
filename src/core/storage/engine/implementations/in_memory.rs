@@ -23,6 +23,18 @@ impl InMemoryKvStore {
 }
 
 impl InMemoryKvStore {
+    #[inline]
+    fn visible_value(
+        &self,
+        key: &[u8],
+        snapshot_id: u64,
+        committed_ids: &HashSet<u64>,
+    ) -> Option<&Vec<u8>> {
+        self.data
+            .get(key)
+            .and_then(|versions| visible_version(versions, snapshot_id, committed_ids))
+    }
+
     fn check_transaction(&self, id: u64) -> Result<(), OxidbError> {
         if id != 0 && self.retired.contains(&id) {
             return Err(OxidbError::Transaction("Transaction ID has already been retired".into()));
@@ -61,10 +73,7 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for InMemoryKvStore {
         snapshot_id: u64,
         committed_ids: &HashSet<u64>,
     ) -> Result<Option<Vec<u8>>, OxidbError> {
-        Ok(self
-            .data
-            .get(key)
-            .and_then(|versions| visible_version(versions, snapshot_id, committed_ids).cloned()))
+        Ok(self.visible_value(key, snapshot_id, committed_ids).cloned())
     }
 
     fn delete(
@@ -82,14 +91,14 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for InMemoryKvStore {
         Ok(expire_visible_versions(versions, transaction.id.0, committed_ids))
     }
 
+    #[inline]
     fn contains_key(
         &self,
         key: &Vec<u8>,
         snapshot_id: u64,
         committed_ids: &HashSet<u64>,
     ) -> Result<bool, OxidbError> {
-        // Changed
-        self.get(key, snapshot_id, committed_ids).map(|opt| opt.is_some())
+        Ok(self.visible_value(key, snapshot_id, committed_ids).is_some())
     }
 
     fn checkpoint(&self) -> Result<(), OxidbError> {

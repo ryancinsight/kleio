@@ -368,6 +368,7 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
         Ok(self.borrowed_visible_value(key, snapshot_id, committed_ids)?.cloned())
     }
 
+    #[inline]
     fn borrowed_visible_value(
         &self,
         key: &Vec<u8>,
@@ -402,14 +403,14 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
         }))
     }
 
+    #[inline]
     fn contains_key(
         &self,
         key: &Vec<u8>,
         snapshot_id: u64,
         committed_ids: &HashSet<u64>,
     ) -> Result<bool, OxidbError> {
-        // Reuse get visibility semantics; return presence without exposing data
-        self.get(key, snapshot_id, committed_ids).map(|opt| opt.is_some())
+        Ok(self.borrowed_visible_value(key, snapshot_id, committed_ids)?.is_some())
     }
 
     fn checkpoint(&self) -> Result<(), OxidbError> {
