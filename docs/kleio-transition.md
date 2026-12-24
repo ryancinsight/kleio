@@ -50,3 +50,32 @@ production app for this experiment.
 
 No history rewrite, destructive data migration, or registry publication is
 part of the repository rename.
+
+## Consolidated qualification candidate
+
+The baseline is `f83f50ebc04e`. It contains the histories of drafts #63,
+#67–69, #71–74 and #76–84. Keep their ancestry when integrating the
+candidate. Recheck any draft that has moved before retiring it.
+
+| Scope | First revision in this follow-up | Evidence and limits |
+| --- | --- | --- |
+| Legacy SQL (#64) | `4f36d3dd33b7`, `b6807be525a6` | A cooperative exclusive lease covers the whole sidecar directory through executor teardown. Use a dedicated directory per legacy database. Test clean and abrupt commit, rollback and abandonment with exact row sets, primary and secondary keys and a fresh connection. An overlapping ordinary connection receives a conflict. |
+| Leased SQL | `12f2df0c3abd`, `6f17bf8b1aa8` | Require the authoritative WAL on reopen. Reserve room for a terminal decision and reject exhausted writes. Use the receipt observer for a bounded committed view. |
+| Recovery (#75) | `34de6c4e5031`, `072760986f19` | Stage disk reads and dirty victim writeback outside the manager. Revalidate ownership before publication. Redo and undo use scoped edits of existing slotted pages. Restart from analysis after an error. Exclusive recovery ownership is required. Allocation replay remains unsupported. The recovery index can grow with the log. |
+| Page storage | `7625bbf251b4` | Reject incomplete tails and writes outside allocated extents before mutation. Use one coordinated allocator. No file repair or cross-process allocation is provided. |
+| Synthetic consumer | `f1660581106d` | Run the offline catalog fixture with temporary data only. The separate OpenSDT test workspace exercises its own PatientStore. |
+
+### Remaining checks
+
+- Run the complete hosted matrix on the exact proposed merge revision. The
+  Linux, macOS and Windows jobs updated in `7d20b9cbc4a2` retain the default
+  suite and add all-feature workspace checks. Also verify the independent
+  PostgreSQL and MariaDB fixture jobs. Local runs cannot replace those jobs.
+- Review connection reset failure and panic, immediate lock conflicts,
+  grant versus transaction finish, dirty writeback and the synchronized
+  staged read regression. The legacy manual page API still performs
+  synchronous I/O under its caller's exclusive borrow. Callers must release
+  raw handles before reusing an unpinned frame.
+- Review Windows aliases, resource costs and compatibility against any
+  additional owner changes. Process exit tests do not simulate power loss.
+  Keep production data, migration and Atlas admission outside this candidate.

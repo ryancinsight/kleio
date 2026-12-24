@@ -11,7 +11,9 @@ pub struct DiskManager {
     /// The file handle to the database file.
     db_file: File,
     /// The ID of the next page to be allocated.
-    next_page_id: PageId, // To keep track of the next page to allocate
+    next_page_id: PageId,
+    #[cfg(test)]
+    pub(super) before_read: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
 
 impl DiskManager {
@@ -48,7 +50,12 @@ impl DiskManager {
             )
             .into());
         }
-        Ok(Self { db_file, next_page_id: PageId(len / PAGE_SIZE as u64) })
+        Ok(Self {
+            db_file,
+            next_page_id: PageId(len / PAGE_SIZE as u64),
+            #[cfg(test)]
+            before_read: None,
+        })
     }
 
     fn existing(&self, id: PageId) -> Result<(), OxidbError> {
@@ -118,6 +125,10 @@ impl DiskManager {
 
         self.existing(page_id)?;
         self.seek_page(page_id)?;
+        #[cfg(test)]
+        if let Some(pause) = self.before_read.take() {
+            pause();
+        }
         match self.db_file.read_exact(page_data_buf) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == ErrorKind::UnexpectedEof => Err(OxidbError::io_error(format!(

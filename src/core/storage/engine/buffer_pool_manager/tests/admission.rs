@@ -340,3 +340,58 @@ fn recovery_rejects_outstanding_victim_aliases_and_exhausted_manual_pins() {
     assert!(pool.fetch_page(second).is_err());
     assert_eq!(snapshot(&pool), before);
 }
+
+#[test]
+fn staged_recovery_releases_manager_and_rechecks_a_reused_victim() {
+    let (mut pool, disk, file) = setup_bpm(2);
+    let (old, data) = pool.new_page().unwrap();
+    data.write().unwrap()[9] = 71;
+    drop(data);
+    pool.unpin_page(old, true).unwrap();
+    let (other, data) = pool.new_page().unwrap();
+    drop(data);
+    pool.unpin_page(other, false).unwrap();
+    let incoming = disk.lock().unwrap().allocate_page().unwrap();
+    let pool = Arc::new(Mutex::new(pool));
+    let owner = Arc::clone(&pool);
+    let (entered, paused) = mpsc::channel();
+    let (resume, waiting) = mpsc::channel();
+    let waiting = Mutex::new(waiting);
+    let limit = Duration::from_secs(10);
+    disk.lock().unwrap().before_read = Some(Box::new(move || {
+        entered.send(()).unwrap();
+        waiting.into_inner().unwrap().recv_timeout(limit).unwrap();
+    }));
+    let reader = std::thread::spawn(move || {
+        BufferPoolManager::edit_existing(
+            &owner,
+            incoming,
+            |_| -> Result<bool, OxidbError> {
+                Err(OxidbError::BufferPool("Edited a changed victim before revalidation".into()))
+            },
+            std::convert::identity,
+        )
+    });
+    paused.recv_timeout(limit).unwrap();
+    assert!(disk.try_lock().is_err());
+    let old_handle = {
+        let mut guard = pool.try_lock().expect("disk read must release the manager");
+        let unrelated = guard.fetch_page(other).unwrap();
+        assert_eq!(unrelated.try_read().unwrap()[9], 0);
+        guard.unpin_page(other, false).unwrap();
+        guard.fetch_page(old).unwrap()
+    };
+    resume.send(()).unwrap();
+    assert!(matches!(reader.join().unwrap(), Err(OxidbError::LockConflict { .. })));
+    assert_eq!(old_handle.read().unwrap()[9], 71);
+    drop(old_handle);
+    {
+        let mut guard = pool.lock().unwrap();
+        assert!(!guard.page_table.contains_key(&incoming));
+        guard.unpin_page(old, false).unwrap();
+        guard.flush_page(old).unwrap();
+    }
+    assert_eq!(std::fs::read(file.path()).unwrap()[9], 71);
+    BufferPoolManager::edit_existing(&pool, incoming, |_| Ok(false), std::convert::identity)
+        .unwrap();
+}
