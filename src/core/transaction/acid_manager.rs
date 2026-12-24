@@ -2,7 +2,7 @@
 //!
 //! Combines transaction decisions with a lock table and a per-transaction
 //! list of modifications. It holds no rows and writes no row images: the
-//! storage owner logs its own changes and undoes the ones an abort returns.
+//! storage owner logs its own changes and supplies the undo of an abort.
 //! `Connection` does not use this manager.
 
 use crate::core::common::OxidbError;
@@ -103,7 +103,7 @@ impl AcidTransactionManager {
         lock_manager.acquire_lock(tx_id.0, &resource.as_bytes().to_vec(), lock_mode)
     }
 
-    /// Remember a change so that an abort can return it. Nothing is written to
+    /// Remember a change so that an abort can undo it. Nothing is written to
     /// the log here.
     pub fn record_modification(
         &self,
@@ -141,34 +141,51 @@ impl AcidTransactionManager {
         Ok(())
     }
 
-    /// Abort a transaction and return its modifications, newest first.
+    /// Abort a transaction: undo its modifications, newest first, then log the
+    /// decision and release its locks.
     ///
-    /// This manager holds no rows. The storage owner must undo each returned
-    /// modification in order, or the aborted changes stay visible.
-    pub fn abort_transaction(&self, tx_id: TransactionId) -> Result<Vec<Modification>, OxidbError> {
-        if !self.active_transactions.read().unwrap().contains_key(&tx_id) {
-            return Err(OxidbError::TransactionNotFound(format!(
-                "Transaction {tx_id:?} not found"
-            )));
+    /// This manager holds no rows, so `undo` must restore each one. The locks
+    /// stay held until the last is restored, and no other transaction sees an
+    /// aborted change.
+    ///
+    /// # Errors
+    /// If `undo` fails, the transaction stays active with that modification and
+    /// the older ones, and the abort can be repeated. If only the log write
+    /// fails, everything is undone and the transaction has ended.
+    pub fn abort_transaction(
+        &self,
+        tx_id: TransactionId,
+        mut undo: impl FnMut(&Modification) -> Result<(), OxidbError>,
+    ) -> Result<(), OxidbError> {
+        let take = || {
+            let mut active = self.active_transactions.write().unwrap();
+            active.get_mut(&tx_id).map(|metadata| std::mem::take(&mut metadata.modifications))
+        };
+        let mut remaining = take().ok_or_else(|| {
+            OxidbError::TransactionNotFound(format!("Transaction {tx_id:?} not found"))
+        })?;
+        while let Some(newest) = remaining.pop() {
+            if let Err(error) = undo(&newest) {
+                remaining.push(newest);
+                if let Some(metadata) = self.active_transactions.write().unwrap().get_mut(&tx_id) {
+                    remaining.append(&mut metadata.modifications);
+                    metadata.modifications = remaining;
+                }
+                return Err(error);
+            }
         }
 
         let mut tx_manager = self.transaction_manager.lock().unwrap();
-        tx_manager
-            .abort_transaction_by_id(tx_id)
-            .map_err(|e| OxidbError::Transaction(format!("Failed to abort transaction: {e}")))?;
-
-        let metadata = self.finish_lock_ownership(tx_id);
-        let mut modifications = metadata.map_or_else(Vec::new, |metadata| metadata.modifications);
-        modifications.reverse();
-        Ok(modifications)
+        let logged = tx_manager.abort_transaction_by_id(tx_id);
+        self.finish_lock_ownership(tx_id);
+        logged.map_err(|e| OxidbError::Transaction(format!("Failed to log the abort: {e}")))
     }
 
-    fn finish_lock_ownership(&self, tx_id: TransactionId) -> Option<TransactionMetadata> {
+    fn finish_lock_ownership(&self, tx_id: TransactionId) {
         // Match acquire_lock and can_read: lock manager before active metadata.
         let mut lock_manager = self.lock_manager.lock().unwrap();
-        let metadata = self.active_transactions.write().unwrap().remove(&tx_id);
+        self.active_transactions.write().unwrap().remove(&tx_id);
         lock_manager.release_locks(tx_id.0);
-        metadata
     }
 
     /// Check read-lock eligibility for an active transaction.
@@ -211,25 +228,76 @@ mod tests {
         assert!(acid_manager.active_transactions.read().unwrap().is_empty());
     }
 
+    fn insert(key: u8) -> Modification {
+        Modification::Insert { table: "t".into(), key: vec![key], value: vec![key] }
+    }
+
+    fn undone(_: &Modification) -> Result<(), OxidbError> {
+        Ok(())
+    }
+
     #[test]
-    fn abort_returns_modifications_newest_first_and_commit_drops_them() {
+    fn abort_undoes_newest_first_under_lock_and_commit_drops_the_list() {
         let temp_file = NamedTempFile::new().unwrap();
         let wal_writer = WalWriter::new(temp_file.path().to_path_buf(), Default::default());
         let manager = AcidTransactionManager::new(wal_writer, Arc::new(LogManager::new()));
-        let insert =
-            |key: u8| Modification::Insert { table: "t".into(), key: vec![key], value: vec![key] };
 
         let aborted = manager.begin_transaction(IsolationLevel::ReadCommitted).unwrap();
-        manager.record_modification(aborted, insert(1)).unwrap();
-        manager.record_modification(aborted, insert(2)).unwrap();
-        assert_eq!(manager.abort_transaction(aborted).unwrap(), [insert(2), insert(1)]);
-        assert!(manager.abort_transaction(aborted).is_err());
-        assert!(manager.record_modification(aborted, insert(3)).is_err());
+        let observer = manager.begin_transaction(IsolationLevel::ReadCommitted).unwrap();
+        manager.acquire_lock(aborted, "row", LockMode::Exclusive).unwrap();
+        for key in 1..=3 {
+            manager.record_modification(aborted, insert(key)).unwrap();
+        }
+        // A failed undo keeps its modification, the older ones and the lock.
+        let mut seen = Vec::new();
+        let failure = manager.abort_transaction(aborted, |modification| {
+            assert!(!manager.can_read(observer, "row"), "undo runs under the lock");
+            seen.push(modification.clone());
+            if *modification == insert(2) {
+                return Err(OxidbError::Storage("undo failed".into()));
+            }
+            Ok(())
+        });
+        assert!(matches!(failure, Err(OxidbError::Storage(_))), "{failure:?}");
+        assert!(!manager.can_read(observer, "row"));
+        let retry = manager.abort_transaction(aborted, |modification| {
+            seen.push(modification.clone());
+            Ok(())
+        });
+        retry.unwrap();
+        assert_eq!(seen, [insert(3), insert(2), insert(2), insert(1)]);
+        assert!(manager.can_read(observer, "row"));
+        assert!(manager.abort_transaction(aborted, undone).is_err());
+        assert!(manager.record_modification(aborted, insert(4)).is_err());
 
         let committed = manager.begin_transaction(IsolationLevel::ReadCommitted).unwrap();
-        manager.record_modification(committed, insert(4)).unwrap();
+        manager.record_modification(committed, insert(5)).unwrap();
         manager.commit_transaction(committed).unwrap();
-        assert!(manager.abort_transaction(committed).is_err());
+        assert!(manager.abort_transaction(committed, undone).is_err());
+    }
+
+    #[test]
+    fn an_unwritable_log_does_not_keep_the_locks_of_an_abort() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("abort.wal");
+        let wal = WalWriter::new(path.clone(), Default::default());
+        let manager = AcidTransactionManager::new(wal, Arc::new(LogManager::new()));
+        let aborted = manager.begin_transaction(IsolationLevel::ReadCommitted).unwrap();
+        manager.acquire_lock(aborted, "row", LockMode::Exclusive).unwrap();
+        manager.record_modification(aborted, insert(1)).unwrap();
+        // A directory in the log's place makes the next write fail.
+        std::fs::rename(&path, temp.path().join("begin.wal")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let mut seen = Vec::new();
+        let failure = manager.abort_transaction(aborted, |modification| {
+            seen.push(modification.clone());
+            Ok(())
+        });
+        assert!(matches!(failure, Err(OxidbError::Transaction(_))), "{failure:?}");
+        assert_eq!(seen, [insert(1)]);
+        std::fs::remove_dir(&path).unwrap();
+        let next = manager.begin_transaction(IsolationLevel::ReadCommitted).unwrap();
+        manager.acquire_lock(next, "row", LockMode::Exclusive).unwrap();
     }
 
     #[test]
@@ -285,7 +353,7 @@ mod tests {
             if commit {
                 manager.commit_transaction(older).unwrap();
             } else {
-                manager.abort_transaction(older).unwrap();
+                manager.abort_transaction(older, undone).unwrap();
             }
             {
                 let core = manager.transaction_manager.lock().unwrap();
@@ -297,8 +365,8 @@ mod tests {
             assert!(!manager.can_read(older, "older"));
             let observer = manager.begin_transaction(IsolationLevel::ReadCommitted).unwrap();
             assert!(!manager.can_read(observer, "current"));
-            manager.abort_transaction(observer).unwrap();
-            manager.abort_transaction(current).unwrap();
+            manager.abort_transaction(observer, undone).unwrap();
+            manager.abort_transaction(current, undone).unwrap();
         }
     }
 
@@ -360,7 +428,7 @@ mod tests {
                 let finish = if commit {
                     manager.commit_transaction(owner)
                 } else {
-                    manager.abort_transaction(owner).map(drop)
+                    manager.abort_transaction(owner, undone)
                 };
                 finish.unwrap();
                 let result = grant.join().unwrap();
@@ -376,7 +444,7 @@ mod tests {
             ));
             let next = manager.begin_transaction(IsolationLevel::ReadCommitted).unwrap();
             manager.acquire_lock(next, "row", LockMode::Exclusive).unwrap();
-            manager.abort_transaction(next).unwrap();
+            manager.abort_transaction(next, undone).unwrap();
         }
     }
 }
