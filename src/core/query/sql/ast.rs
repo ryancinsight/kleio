@@ -172,6 +172,7 @@ pub enum Statement {
     TransactionBegin,
     TransactionCommit,
     TransactionRollback,
+    Vacuum,
 }
 
 #[derive(Debug, PartialEq, Eq, Clone)]

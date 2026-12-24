@@ -255,8 +255,22 @@ not the WAL, SQL indexes, or legacy on-disk format.
 
 This is an intentional source-level API change in the unpublished Kleio
 development crate. It does not register external low-level readers, establish
-ordinary concurrent independent SQL readers, admit public SQL `VACUUM`, or
-establish general nonzero tombstone semantics. Those requirements remain
-separate. File-store compaction does not truncate the append-only physical
-WAL or retire transaction IDs; opening that retained WAL may reconstruct
-historical version metadata until the next eligible collection.
+ordinary concurrent independent SQL readers, leased SQL maintenance, or
+general nonzero tombstone semantics. Those requirements remain separate.
+File-store reclamation does not truncate the append-only physical WAL or
+retire transaction IDs; opening that retained WAL may reconstruct historical
+version metadata until the next eligible collection.
+
+### Bare legacy SQL VACUUM
+
+`VACUUM` (or `VACUUM;`) is a database-wide in-memory maintenance command for
+legacy file-backed connections and the volatile QueryExecutor. It requires
+an idle transaction manager and healthy storage decision authority. It does
+not start or finish a transaction, advance the LSN, update indexes, write
+or shrink either WAL, create a checkpoint, or compact files. Outstanding
+strong or weak store handles retain the conservative reader horizon; a
+held read guard produces a lock error rather than blocking maintenance.
+Table-specific, FULL and parameterized targets are not admitted. A
+parameterized execution of the bare statement accepts exactly zero values.
+
+This SQL command is not admitted by leased profiles v1, v2 or v3.

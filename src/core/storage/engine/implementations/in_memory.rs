@@ -22,6 +22,14 @@ impl InMemoryKvStore {
     pub fn new() -> Self {
         Self::default()
     }
+
+    #[cfg(test)]
+    pub(crate) fn get_cache_entry_for_test(
+        &self,
+        key: &[u8],
+    ) -> Option<&Vec<VersionedValue<Vec<u8>>>> {
+        self.data.get(key)
+    }
 }
 
 impl InMemoryKvStore {

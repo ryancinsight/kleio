@@ -168,6 +168,17 @@ impl SqlParser {
             Some(Token::Begin) => self.parse_transaction_begin(),
             Some(Token::Commit) => self.parse_transaction_commit(),
             Some(Token::Rollback) => self.parse_transaction_rollback(),
+            Some(Token::Vacuum) => {
+                self.consume(Token::Vacuum)?;
+                if !self.is_at_end() && !self.match_token(Token::Semicolon) {
+                    return Err(SqlParseError::UnexpectedToken {
+                        expected: "bare VACUUM (no table or options)".into(),
+                        found: format!("{:?}", self.peek().unwrap_or(&Token::EOF)),
+                        position: self.current_token_pos(),
+                    });
+                }
+                Ok(Statement::Vacuum)
+            }
             Some(_other_token) => {
                 return Err(SqlParseError::UnknownStatementType(self.current_token_pos()))
             }
