@@ -275,3 +275,68 @@ fn poisoned_clean_flush_is_noop_and_busy_capacity_does_not_allocate() {
     disk.lock().unwrap().read_page(next, &mut stored).unwrap();
     assert_eq!(stored, [0; PAGE_SIZE]);
 }
+
+#[test]
+fn recovery_owns_no_transferable_pin_or_blocking_disk_wait() {
+    let (mut pool, disk, _file) = setup_bpm(1);
+    let (old, page) = pool.new_page().unwrap();
+    let next = disk.lock().unwrap().allocate_page().unwrap();
+    pool.unpin_page(old, false).unwrap();
+    let pool = Mutex::new(pool);
+    let apply = |id| {
+        BufferPoolManager::edit_existing(
+            &pool,
+            id,
+            |bytes| {
+                assert!(pool.try_lock().is_err());
+                bytes[0] = 55;
+                Ok(true)
+            },
+            std::convert::identity,
+        )
+    };
+    let held = page.read().unwrap();
+    assert!(matches!(apply(old), Err(OxidbError::LockConflict { .. })));
+    drop(held);
+    drop(page);
+    let busy = disk.lock().unwrap();
+    apply(old).unwrap();
+    let before = snapshot(&pool.lock().unwrap());
+    assert!(matches!(apply(next), Err(OxidbError::LockConflict { .. })));
+    assert!(matches!(pool.lock().unwrap().flush_page(old), Err(OxidbError::LockConflict { .. })));
+    assert!(matches!(pool.lock().unwrap().new_page(), Err(OxidbError::LockConflict { .. })));
+    assert_eq!(snapshot(&pool.lock().unwrap()), before);
+    drop(busy);
+    assert!(pool.lock().unwrap().unpin_page(old, false).is_err());
+    apply(next).unwrap();
+    let mut bytes = [0; PAGE_SIZE];
+    disk.lock().unwrap().read_page(old, &mut bytes).unwrap();
+    assert_eq!(bytes[0], 55);
+    assert!(pool.lock().unwrap().unpin_page(next, false).is_err());
+    pool.lock().unwrap().flush_page(next).unwrap();
+    disk.lock().unwrap().read_page(next, &mut bytes).unwrap();
+    assert_eq!(bytes[0], 55);
+}
+
+#[test]
+fn recovery_rejects_outstanding_victim_aliases_and_exhausted_manual_pins() {
+    let (mut pool, disk, _file) = setup_bpm(1);
+    let (first, page) = pool.new_page().unwrap();
+    let second = disk.lock().unwrap().allocate_page().unwrap();
+    let weak = Arc::downgrade(&page);
+    pool.unpin_page(first, false).unwrap();
+    let pool = Mutex::new(pool);
+    let apply =
+        || BufferPoolManager::edit_existing(&pool, second, |_| Ok(false), std::convert::identity);
+    assert!(apply().is_err());
+    drop(page);
+    assert!(apply().is_err());
+    drop(weak);
+    apply().unwrap();
+    let mut pool = pool.lock().unwrap();
+    drop(pool.fetch_page(second).unwrap());
+    pool.frames[0].lock().unwrap().pin_count = u32::MAX;
+    let before = snapshot(&pool);
+    assert!(pool.fetch_page(second).is_err());
+    assert_eq!(snapshot(&pool), before);
+}

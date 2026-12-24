@@ -83,12 +83,115 @@ impl BufferPoolManager {
 
         Self {
             frames,
-            page_table: HashMap::new(),
+            page_table: HashMap::with_capacity(pool_size),
             free_list,
-            replacer_queue: VecDeque::new(),
+            replacer_queue: VecDeque::with_capacity(pool_size),
             disk_manager,
             // pool_size, // Removed unused field
         }
+    }
+
+    /// Apply a bounded, failure-atomic edit to an existing page. A hit
+    /// borrows the mapped frame directly. No manual pin is ever exposed.
+    /// On a miss the page latch and disk lock protect staged I/O while
+    /// unrelated resident hits remain free to use the manager.
+    pub(crate) fn edit_existing<E>(
+        owner: &Mutex<Self>,
+        id: CommonPageId,
+        edit: impl FnOnce(&mut [u8; PAGE_SIZE]) -> Result<bool, E>,
+        map_error: impl Fn(OxidbError) -> E,
+    ) -> Result<(), E> {
+        let lock = || owner.try_lock().map_err(|e| map_error(admission_error("manager", e)));
+        let pool = lock()?;
+        if let Some(&slot) = pool.page_table.get(&id) {
+            let mut frame = pool.frames[slot]
+                .try_lock()
+                .map_err(|e| map_error(admission_error("frame metadata", e)))?;
+            let Frame { page_id, data, is_dirty, .. } = &mut *frame;
+            if *page_id != Some(id) {
+                return Err(map_error(OxidbError::BufferPool(
+                    "Mismatched recovery mapping".into(),
+                )));
+            }
+            let mut bytes =
+                data.try_write().map_err(|e| map_error(admission_error("page data", e)))?;
+            *is_dirty |= edit(&mut bytes)?;
+            return Ok(());
+        }
+        let disk = Arc::clone(&pool.disk_manager);
+        let (slot, source, frame) =
+            Self::find_victim_frame(&pool.frames, &pool.free_list, &pool.replacer_queue)
+                .map_err(&map_error)?;
+        let old = frame.page_id;
+        let dirty = frame.is_dirty;
+        if frame.pin_count != 0
+            || dirty && old.is_none()
+            || old.is_none() != matches!(source, VictimSource::Free)
+            || old.is_some_and(|key| pool.page_table.get(&key) != Some(&slot))
+        {
+            return Err(map_error(OxidbError::BufferPool("Inconsistent recovery victim".into())));
+        }
+        let data = Arc::clone(&frame.data);
+        let bytes = data.try_write().map_err(|e| map_error(admission_error("page data", e)))?;
+        drop(frame);
+        drop(pool);
+        let mut device =
+            disk.try_lock().map_err(|e| map_error(admission_error("disk manager", e)))?;
+        let mut staged = [0; PAGE_SIZE];
+        device.read_page(id, &mut staged).map_err(&map_error)?;
+        if let (true, Some(key)) = (dirty, old) {
+            device.write_page(key, &*bytes).map_err(&map_error)?;
+        }
+        let mut pool = lock()?;
+        // No operation can have replaced these latched bytes. Recheck
+        // eligibility because another caller may have acquired a pin or
+        // changed queue order during I/O. Never overwrite newer metadata.
+        let Self { frames, free_list, replacer_queue, page_table, disk_manager } = &mut *pool;
+        let (now, current, mut frame) =
+            Self::find_victim_frame(frames, free_list, replacer_queue).map_err(&map_error)?;
+        if !Arc::ptr_eq(disk_manager, &disk)
+            || slot != now
+            || !Arc::ptr_eq(&data, &frame.data)
+            || frame.page_id != old
+            || frame.is_dirty != dirty
+            || frame.pin_count != 0
+            || page_table.contains_key(&id)
+        {
+            return Err(map_error(OxidbError::LockConflict {
+                message: "Recovery victim changed while loading".into(),
+            }));
+        }
+        drop(device);
+        // Under exclusive metadata ownership, require one atomic uniqueness
+        // decision (a Weak can be upgraded between separate count probes).
+        drop(bytes);
+        drop(data);
+        let bytes = Arc::get_mut(&mut frame.data)
+            .ok_or_else(|| {
+                map_error(OxidbError::LockConflict {
+                    message: "Recovery victim has outstanding page handles".into(),
+                })
+            })?
+            .get_mut()
+            .map_err(|_| map_error(OxidbError::Lock("Poisoned page data".into())))?;
+        let changed = edit(&mut staged)?;
+        match current {
+            VictimSource::Free => {
+                free_list.pop_front();
+            }
+            VictimSource::Replacement(pos) => {
+                replacer_queue.remove(pos);
+            }
+        }
+        if let Some(key) = old {
+            page_table.remove(&key);
+        }
+        *bytes = staged;
+        frame.page_id = Some(id);
+        frame.is_dirty = changed;
+        page_table.insert(id, slot);
+        replacer_queue.push_back(slot);
+        Ok(())
     }
 
     /// Select the first FIFO-eligible frame without changing either queue.
@@ -136,10 +239,8 @@ impl BufferPoolManager {
         // Disk I/O remains synchronous. The existing page-read path stages
         // incoming bytes before dirty writeback so a failed read cannot
         // publish or write back an unrelated victim.
-        let mut disk = self
-            .disk_manager
-            .lock()
-            .map_err(|_| OxidbError::Lock("Buffer pool disk manager is poisoned".into()))?;
+        let mut disk =
+            self.disk_manager.try_lock().map_err(|error| admission_error("disk manager", error))?;
         if let PageRequest::Existing(requested) = request {
             disk.read_page(requested, &mut incoming)?;
         }
@@ -191,8 +292,22 @@ impl BufferPoolManager {
             if frame.data.is_poisoned() {
                 return Err(OxidbError::Lock("Buffer pool page data is poisoned".into()));
             }
-            frame.pin_count += 1;
-            self.replacer_queue.retain(|&idx| idx != frame_idx);
+            let pins = frame
+                .pin_count
+                .checked_add(1)
+                .ok_or_else(|| OxidbError::BufferPool("Page pin count exhausted".into()))?;
+            if frame.pin_count == 0 {
+                if self.replacer_queue.front() == Some(&frame_idx) {
+                    self.replacer_queue.pop_front();
+                } else {
+                    let position =
+                        self.replacer_queue.iter().position(|&idx| idx == frame_idx).ok_or_else(
+                            || OxidbError::BufferPool("Unpinned frame missing from FIFO".into()),
+                        )?;
+                    self.replacer_queue.remove(position);
+                }
+            }
+            frame.pin_count = pins;
             return Ok(Arc::clone(&frame.data));
         }
         self.install_page(PageRequest::Existing(page_id)).map(|(_, data)| data)
@@ -232,18 +347,8 @@ impl BufferPoolManager {
         }
 
         if frame.pin_count == 0 {
-            // Check if frame_idx is already in replacer_queue to avoid duplicates, though
-            // correct pin_count management should prevent this for a single frame.
-            // However, if a frame is unpinned, re-pinned, and then unpinned again before
-            // the replacer processes it, it might be added twice if not checked.
-            // For strict FIFO, it should be added. If it's already there, it means something
-            // else (like a previous unpin) already made it a candidate.
-            // A simple FIFO queue typically just adds it. If it's processed while pinned,
-            // stale entries are checked without reordering during selection.
-            if !self.replacer_queue.contains(frame_idx) {
-                // Added a check to prevent duplicates, might be overly cautious or not needed depending on strict FIFO interpretation
-                self.replacer_queue.push_back(*frame_idx);
-            }
+            // Only the last pin returns a frame to the preallocated FIFO.
+            self.replacer_queue.push_back(*frame_idx);
         }
         Ok(())
     }
@@ -276,8 +381,8 @@ impl BufferPoolManager {
                 let data_guard =
                     data.try_read().map_err(|error| admission_error("page data", error))?;
                 self.disk_manager
-                    .lock()
-                    .map_err(|_| OxidbError::Lock("Buffer pool disk manager is poisoned".into()))?
+                    .try_lock()
+                    .map_err(|error| admission_error("disk manager", error))?
                     .write_page(page_id, &*data_guard)?;
                 // Publish clean status while the bytes remain read-locked.
                 *is_dirty = false;

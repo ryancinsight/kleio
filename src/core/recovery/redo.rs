@@ -160,28 +160,12 @@ impl RedoPhase {
         let pool = self.buffer_pool.as_ref().ok_or_else(|| {
             RecoveryError::RedoError("Redo requires an attached buffer pool".into())
         })?;
-        let frame = pool
-            .lock()
-            .map_err(|_| RecoveryError::RedoError("Poisoned buffer pool".into()))?
-            .fetch_page(page_id)
-            .map_err(|e| RecoveryError::RedoError(e.to_string()))?;
-
-        // The pin protects the frame identity, not its contents. Drop the page
-        // lock before reacquiring the pool lock, including on error.
-        let result = (|| {
-            let mut bytes =
-                frame.write().map_err(|_| RecoveryError::RedoError("Poisoned page".into()))?;
-            Self::apply_slot(&mut bytes, page_id, lsn, slot_id, operation)
-        })();
-        drop(frame);
-        let dirty = matches!(result, Ok(true));
-        let unpin = pool
-            .lock()
-            .map_err(|_| RecoveryError::RedoError("Poisoned buffer pool".into()))?
-            .unpin_page(page_id, dirty)
-            .map_err(|e| RecoveryError::RedoError(e.to_string()));
-        result?;
-        unpin
+        BufferPoolManager::edit_existing(
+            pool,
+            page_id,
+            |bytes| Self::apply_slot(bytes, page_id, lsn, slot_id, operation),
+            |error| RecoveryError::RedoError(error.to_string()),
+        )
     }
 
     fn apply_slot(
