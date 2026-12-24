@@ -389,3 +389,64 @@ fn pending_foreign_tombstone_conflicts_and_interleaved_creator_reclaims_by_id() 
     model.qualify(&recovered, 0);
     assert_eq!(recovered.get_cache_entry_for_test(&key.to_vec()).unwrap(), &expected);
 }
+
+#[test]
+fn active_gc_bitmap_boundary_and_sparse_maximum_ids_match_powerset() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("wide-ids.db");
+    let mut file = SimpleFileKvStore::new(&path).unwrap();
+    let mut memory = InMemoryKvStore::new();
+    let bitmap = b"bitmap";
+    let sparse = b"sparse";
+    fn drive<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
+        store: &mut S,
+        bitmap: &[u8],
+        sparse: &[u8],
+    ) -> Oracle {
+        let mut model = Oracle::default();
+        // Domain width exactly 64 including the highest representable ID,
+        // without requiring the intervening IDs to exist.
+        let low = u64::MAX - 63;
+        put(store, &mut model, bitmap, low, 2, b"old");
+        put(store, &mut model, bitmap, u64::MAX, 1, b"other");
+        put(store, &mut model, bitmap, low, 1, b"latest");
+        commit(store, &mut model, low, 4);
+        commit(store, &mut model, u64::MAX, 3);
+        // A much wider sparse domain must use the fallback without overflow
+        // or discarding nonadjacent events from the wrong creator.
+        put(store, &mut model, sparse, 0, 1, b"seed");
+        let high = u64::MAX - 1;
+        put(store, &mut model, sparse, high, 2, b"old");
+        put(store, &mut model, sparse, 5, 1, b"other");
+        put(store, &mut model, sparse, high, 1, b"latest");
+        commit(store, &mut model, 5, 4);
+        commit(store, &mut model, high, 3);
+        model.qualify(store, 0);
+        store.gc(GcHorizon::ReadersMayBeActive, &model.committed).unwrap();
+        model.qualify(store, 0);
+        model
+    }
+    let model = drive(&mut file, bitmap, sparse);
+    drive(&mut memory, bitmap, sparse);
+    let bitmap_expected = [
+        RowEvent::put(u64::MAX, b"other".to_vec()),
+        RowEvent::put(u64::MAX - 63, b"latest".to_vec()),
+    ];
+    let sparse_expected = [
+        RowEvent::put(0, b"seed".to_vec()),
+        RowEvent::put(5, b"other".to_vec()),
+        RowEvent::put(u64::MAX - 1, b"latest".to_vec()),
+    ];
+    assert_eq!(file.get_cache_entry_for_test(&bitmap.to_vec()).unwrap(), &bitmap_expected);
+    assert_eq!(memory.data[&bitmap.to_vec()], bitmap_expected);
+    assert_eq!(file.get_cache_entry_for_test(&sparse.to_vec()).unwrap(), &sparse_expected);
+    assert_eq!(memory.data[&sparse.to_vec()], sparse_expected);
+    let crash = dir.path().join("wide-ids-crash.db");
+    std::fs::copy(path.with_extension("db.wal"), crash.with_extension("db.wal")).unwrap();
+    let mut recovered = SimpleFileKvStore::new(&crash).unwrap();
+    model.qualify(&recovered, 0);
+    recovered.gc(GcHorizon::ReadersMayBeActive, &model.committed).unwrap();
+    model.qualify(&recovered, 0);
+    assert_eq!(recovered.get_cache_entry_for_test(&bitmap.to_vec()).unwrap(), &bitmap_expected);
+    assert_eq!(recovered.get_cache_entry_for_test(&sparse.to_vec()).unwrap(), &sparse_expected);
+}
