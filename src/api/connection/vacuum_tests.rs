@@ -1,9 +1,9 @@
-use crate::core::storage::engine::traits::RowEvent;
 use super::*;
 use crate::core::common::types::TransactionId;
 use crate::core::query::commands::Command;
 use crate::core::query::executor::{processors::CommandProcessor, ExecutionResult};
 use crate::core::query::sql::ast::Statement;
+use crate::core::storage::engine::traits::RowEvent;
 use crate::core::storage::engine::{traits::KeyValueStore, InMemoryKvStore};
 use crate::core::types::DataType;
 use std::collections::BTreeMap;
@@ -257,7 +257,8 @@ fn volatile_executor_vacuum_reclaims_explicit_expiration_without_log_records() {
         .get_cache_entry_for_test(key)
         .unwrap()
         .iter()
-        .filter_map(RowEvent::value).map(Vec::capacity)
+        .filter_map(RowEvent::value)
+        .map(Vec::capacity)
         .sum::<usize>();
     assert!(retained_before > 0);
     let before = file_snapshot(dir.path());

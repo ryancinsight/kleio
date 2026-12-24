@@ -24,10 +24,7 @@ impl InMemoryKvStore {
     }
 
     #[cfg(test)]
-    pub(crate) fn get_cache_entry_for_test(
-        &self,
-        key: &[u8],
-    ) -> Option<&Vec<RowEvent<Vec<u8>>>> {
+    pub(crate) fn get_cache_entry_for_test(&self, key: &[u8]) -> Option<&Vec<RowEvent<Vec<u8>>>> {
         self.data.get(key)
     }
 }
