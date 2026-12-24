@@ -30,6 +30,7 @@ pub enum Token {
     Begin,         // Added Begin Token
     Commit,        // Added Commit Token
     Rollback,      // Added Rollback Token
+    Vacuum,        // Contextual maintenance keyword at statement start
 
     // Join-related keywords
     Join,
@@ -91,6 +92,7 @@ impl fmt::Debug for Token {
             Self::Begin => write!(f, "Begin"),   // Added for Begin Token
             Self::Commit => write!(f, "Commit"), // Added for Commit Token
             Self::Rollback => write!(f, "Rollback"), // Added for Rollback Token
+            Self::Vacuum => write!(f, "Vacuum"),
             Self::Join => write!(f, "Join"),
             Self::On => write!(f, "On"),
             Self::Inner => write!(f, "Inner"),
@@ -154,7 +156,11 @@ impl<'a> Tokenizer<'a> {
         }
     }
 
-    fn read_identifier_or_keyword(&mut self, start_idx: usize) -> Result<Token, SqlTokenizerError> {
+    fn read_identifier_or_keyword(
+        &mut self,
+        start_idx: usize,
+        statement_start: bool,
+    ) -> Result<Token, SqlTokenizerError> {
         while self.chars.peek().is_some_and(|&(_, ch)| ch.is_alphanumeric() || ch == '_') {
             self.chars.next();
         }
@@ -191,6 +197,8 @@ impl<'a> Tokenizer<'a> {
             "BEGIN" => Token::Begin,   // Added for Begin Token
             "COMMIT" => Token::Commit, // Added for Commit Token
             "ROLLBACK" => Token::Rollback, // Added for Rollback Token
+            // Existing databases may use vacuum as a table or column name.
+            "VACUUM" if statement_start => Token::Vacuum,
             "TRANSACTION" => {
                 // Ignore TRANSACTION keyword for BEGIN/COMMIT/ROLLBACK TRANSACTION
                 // This is a simplification. Ideally, we should handle it in the parser.
@@ -376,7 +384,7 @@ impl<'a> Tokenizer<'a> {
                         tokens.push(self.read_string_literal(ch, idx)?);
                     }
                     c if c.is_alphabetic() || c == '_' => {
-                        tokens.push(self.read_identifier_or_keyword(idx)?);
+                        tokens.push(self.read_identifier_or_keyword(idx, tokens.is_empty())?);
                     }
                     '+' | '-'
                         if self.signed_literals

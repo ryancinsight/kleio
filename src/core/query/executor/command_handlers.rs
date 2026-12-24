@@ -40,6 +40,10 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
         if self.physical_authority {
             self.validate_transactional_command(&command)?;
         }
+        // Database-wide maintenance does not start or finish a transaction.
+        if matches!(command, Command::Vacuum) {
+            return command.process_validated(self, None);
+        }
         if self.physical_authority
             && matches!(command, Command::Select { .. })
             && self.transaction_manager.current_active_transaction_id().is_none()

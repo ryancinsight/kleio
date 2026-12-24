@@ -254,33 +254,42 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
     /// Reclaim only versions beyond the current reader eligibility horizon.
     pub(crate) fn handle_vacuum(&mut self) -> Result<ExecutionResult, OxidbError> {
         use crate::core::storage::engine::traits::GcHorizon;
-        // The transaction manager is owned by this exclusive executor. Its
-        // active set, not the numeric next ID, establishes idle admission.
-        // An outstanding owned scan/store handle can still hold a frozen view.
-        let horizon = if self.transaction_manager.has_active_transactions()
-            || std::sync::Arc::strong_count(&self.store) != 1
+        if self.poisoned {
+            return Err(OxidbError::Storage("authority outcome uncertain; reopen".into()));
+        }
+        if self.physical_authority {
+            return Err(OxidbError::NotImplemented {
+                feature: "VACUUM is outside the leased transactional profile".into(),
+            });
+        }
+        if self.transaction_manager.has_active_transactions()
+            || self.transaction_manager.current_active_transaction_id().is_some()
         {
-            GcHorizon::ReadersMayBeActive
-        } else {
+            return Err(OxidbError::Transaction(
+                "VACUUM requires an idle transaction manager".into(),
+            ));
+        }
+        // A unique Arc (including no Weak handles) proves no external store
+        // reader can still acquire a frozen view. Otherwise stay conservative.
+        let horizon = if std::sync::Arc::get_mut(&mut self.store).is_some() {
             GcHorizon::Quiescent
+        } else {
+            GcHorizon::ReadersMayBeActive
         };
-
-        // Map Vec<TransactionId> to HashSet<u64>
-        let committed_ids: HashSet<u64> = self
-            .transaction_manager
-            .get_committed_tx_ids_snapshot()
-            .into_iter()
-            .map(|id| id.0) // Convert TransactionId to u64
-            .collect();
-
-        self.store
-            .write()
-            .map_err(|e| {
-                OxidbError::LockTimeout(format!(
-                    "Failed to acquire write lock on store for vacuum: {e}"
-                ))
-            })?
-            .gc(horizon, &committed_ids)?;
+        // Maintenance is optional: do not block a caller retaining a read guard.
+        let mut store = self.store.try_write().map_err(|e| {
+            OxidbError::LockTimeout(format!(
+                "Failed to acquire write lock on store for vacuum: {e}"
+            ))
+        })?;
+        if !store.supports_physical_decisions() {
+            return Err(OxidbError::NotImplemented {
+                feature: "VACUUM requires storage decision semantics".into(),
+            });
+        }
+        let committed_ids =
+            self.transaction_manager.committed_tx_ids().iter().map(|id| id.0).collect();
+        store.gc(horizon, &committed_ids)?;
         Ok(ExecutionResult::Success)
     }
 }

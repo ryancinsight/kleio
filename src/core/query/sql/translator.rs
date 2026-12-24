@@ -282,6 +282,7 @@ fn translate_statement(
         ast::Statement::TransactionBegin => Ok(Command::BeginTransaction),
         ast::Statement::TransactionCommit => Ok(Command::CommitTransaction),
         ast::Statement::TransactionRollback => Ok(Command::RollbackTransaction),
+        ast::Statement::Vacuum => Ok(Command::Vacuum),
     }
 }
 

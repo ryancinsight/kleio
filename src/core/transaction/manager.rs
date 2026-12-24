@@ -322,6 +322,12 @@ impl TransactionManager {
         self.committed_tx_ids.last().map_or(0, |id| id.0)
     }
 
+    /// Borrow the immutable committed set while the manager is exclusively
+    /// owned by the executor, avoiding a temporary cloned snapshot.
+    pub(crate) fn committed_tx_ids(&self) -> &[CommonTransactionId] {
+        &self.committed_tx_ids
+    }
+
     pub fn get_committed_tx_ids_snapshot(&self) -> Vec<CommonTransactionId> {
         // Use CommonTransactionId
         self.committed_tx_ids.clone()

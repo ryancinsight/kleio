@@ -150,16 +150,16 @@ EXPLAIN SELECT * FROM users WHERE email = 'user@example.com';
 EXPLAIN ANALYZE SELECT * FROM orders WHERE created_at > '2024-01-01';
 ```
 
-3. **Optimize Table Statistics**
+3. **Experimental Legacy Maintenance**
 ```sql
--- Update table statistics
-ANALYZE users;
-ANALYZE orders;
-
--- Vacuum to reclaim space
-VACUUM users;
-VACUUM FULL orders;  -- More aggressive, locks table
+VACUUM;
 ```
+
+Bare database-wide `VACUUM` on an idle legacy connection reclaims eligible
+in-memory row versions. It does not checkpoint, compact database files,
+shrink the WAL, or update statistics. Table-specific `VACUUM`, `VACUUM FULL`
+and `ANALYZE` are unsupported. Leased transactional profiles v1–v3 do not
+admit SQL `VACUUM`.
 
 ### System-Level Optimizations
 
@@ -423,9 +423,9 @@ log_checkpoints = true
 
 ### Operations
 1. **Regular Maintenance**:
-   - Run VACUUM weekly
-   - Update statistics with ANALYZE
-   - Monitor WAL size and checkpoint frequency
+   - Use bare VACUUM on idle legacy connections when eligible in-memory versions accumulate
+   - Monitor WAL and database file size independently; VACUUM does not reduce either
+   - Do not assume table-specific, FULL, statistics, or leased maintenance support
    
 2. **Capacity Planning**:
    - Monitor growth trends

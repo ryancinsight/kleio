@@ -6,6 +6,8 @@ mod vendor_import;
 pub use vendor_import::VendorMigrationReceipt;
 mod committed_snapshot;
 mod profile_admission;
+#[cfg(test)]
+mod vacuum_tests;
 pub use committed_snapshot::CommittedSnapshot;
 pub use migration::LegacyMigrationReceipt;
 
@@ -717,7 +719,7 @@ mod tests {
         conn.execute("BEGIN").unwrap();
         let wal_before = std::fs::read(&wal_path).unwrap();
         let indexes_before = index_bytes(&indexes);
-        assert!(matches!(conn.executor.handle_vacuum().unwrap(), ExecutionResult::Success));
+        assert!(matches!(conn.executor.handle_vacuum(), Err(OxidbError::Transaction(_))));
         assert_eq!(cache_count(&conn), before);
         assert_eq!(std::fs::read(&wal_path).unwrap(), wal_before);
         assert_eq!(index_bytes(&indexes), indexes_before);
@@ -730,7 +732,14 @@ mod tests {
         assert_eq!(cache_count(&conn), before);
         assert_eq!(std::fs::read(&wal_path).unwrap(), wal_before);
         assert_eq!(index_bytes(&indexes), indexes_before);
+        let read_guard = outstanding.read().unwrap();
+        assert!(matches!(conn.executor.handle_vacuum(), Err(OxidbError::LockTimeout(_))));
+        drop(read_guard);
+        let weak = std::sync::Arc::downgrade(&outstanding);
         drop(outstanding);
+        assert!(matches!(conn.executor.handle_vacuum().unwrap(), ExecutionResult::Success));
+        assert_eq!(cache_count(&conn), before);
+        drop(weak);
         assert!(matches!(conn.executor.handle_vacuum().unwrap(), ExecutionResult::Success));
         assert_eq!(cache_count(&conn), before - 1);
         assert_eq!(std::fs::read(&wal_path).unwrap(), wal_before);
@@ -782,7 +791,7 @@ mod tests {
         assert!(matches!(db.executor.handle_vacuum().unwrap(), ExecutionResult::Success));
         assert_eq!(count(&db), 17);
         drop(handle);
-        assert!(matches!(db.executor.handle_vacuum().unwrap(), ExecutionResult::Success));
+        assert!(matches!(db.execute("VACUUM").unwrap(), QueryResult::Success));
         assert_eq!(count(&db), 1);
         assert_eq!(std::fs::read(&wal).unwrap(), wal_before);
         assert_eq!(

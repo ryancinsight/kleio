@@ -494,6 +494,11 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
     }
 
     fn gc(&mut self, horizon: GcHorizon, committed_ids: &HashSet<u64>) -> Result<(), OxidbError> {
+        if !self.wal_healthy.load(Ordering::Acquire) {
+            return Err(OxidbError::Storage(
+                "WAL is unhealthy; reclamation requires successful recovery or repair".into(),
+            ));
+        }
         let committed = &self.committed;
         reclaim_obsolete_versions(&mut self.cache, horizon, |id| {
             committed.contains(&id) && committed_ids.contains(&id)
