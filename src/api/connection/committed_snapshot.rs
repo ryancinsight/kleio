@@ -398,6 +398,53 @@ mod tests {
 
     const KEY: [u8; 32] = [42; 32];
 
+    #[test]
+    fn receipt_format_and_mac_match_independent_fixture() {
+        // Frozen format-1 claim and SHA-256/HMAC values computed independently
+        // with Python hashlib/hmac; this guards compatibility across providers.
+        let payload = b"kleio independent receipt fixture";
+        let expected_digest = [
+            0xd1, 0x3a, 0x1e, 0xe8, 0xc3, 0x69, 0x91, 0x9d, 0xee, 0x76, 0xd9, 0xc3, 0xd8, 0xd6,
+            0xec, 0x25, 0xf2, 0xc0, 0x87, 0x2d, 0xfa, 0x07, 0xe1, 0xec, 0xa8, 0xbf, 0x9d, 0xa0,
+            0x8d, 0xaa, 0xa7, 0xff,
+        ];
+        let expected_mac = [
+            0xb4, 0xfc, 0x3d, 0xb4, 0x2e, 0xb3, 0x66, 0xe9, 0x7a, 0x48, 0xf9, 0x6c, 0x92, 0xa1,
+            0xe3, 0xfe, 0xce, 0xaf, 0xbc, 0x9a, 0x51, 0xac, 0x7a, 0xf9, 0x59, 0xba, 0xfc, 0xa0,
+            0x6a, 0x8e, 0x43, 0xef,
+        ];
+        let mut claim = Claim {
+            format: 1,
+            version: ProfileVersion::V3,
+            profile: PathBuf::from("fixture"),
+            identity: FileIdentity {
+                created_seconds: 123,
+                created_nanos: 456,
+                object: Some([7, 11]),
+            },
+            bytes: payload.len() as u64,
+            latest_commit: 19,
+            next_lsn: 23,
+            sha256: expected_digest,
+        };
+        assert_eq!(sha256(payload), expected_digest);
+        assert_eq!(serde_json::to_vec(&claim).unwrap(), br#"{"format":1,"version":"V3","profile":"fixture","identity":{"created_seconds":123,"created_nanos":456,"object":[7,11]},"bytes":33,"latest_commit":19,"next_lsn":23,"sha256":[209,58,30,232,195,105,145,157,238,118,217,195,216,214,236,37,242,192,135,45,250,7,225,236,168,191,157,160,141,170,167,255]}"#);
+        assert_eq!(mac(&claim, &KEY).unwrap(), expected_mac);
+        // Windows-style escaped path and absent object identity are also
+        // part of the signed representation; this fixture does no filesystem I/O.
+        claim.profile = PathBuf::from(r"C:\fixture\quote");
+        claim.identity.object = None;
+        assert_eq!(serde_json::to_vec(&claim).unwrap(), br#"{"format":1,"version":"V3","profile":"C:\\fixture\\quote","identity":{"created_seconds":123,"created_nanos":456,"object":null},"bytes":33,"latest_commit":19,"next_lsn":23,"sha256":[209,58,30,232,195,105,145,157,238,118,217,195,216,214,236,37,242,192,135,45,250,7,225,236,168,191,157,160,141,170,167,255]}"#);
+        assert_eq!(
+            mac(&claim, &KEY).unwrap(),
+            [
+                0x14, 0x02, 0x30, 0x5e, 0x7c, 0xbe, 0xa2, 0x1e, 0x3f, 0x12, 0x5d, 0xf1, 0xf9, 0xcd,
+                0x9d, 0xc0, 0x8f, 0x90, 0x96, 0xa9, 0x38, 0xf8, 0x89, 0xc9, 0xd9, 0x0c, 0xcb, 0x30,
+                0x06, 0xe7, 0xf3, 0x91
+            ]
+        );
+    }
+
     fn setup() -> (tempfile::TempDir, Connection) {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("profile");
