@@ -91,6 +91,63 @@ pub(crate) fn discard_aborted_versions<K, V>(
     });
 }
 
+/// Caller-provided eligibility proof for garbage collection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GcHorizon {
+    /// A frozen reader may still omit any committed nonzero transaction.
+    /// Reclaim only versions invisible to every such view.
+    ReadersMayBeActive,
+    /// All earlier readers have finished, and future readers include every
+    /// transaction in the supplied current committed set. The caller must
+    /// establish this under exclusive admission; a numeric transaction ID
+    /// or an unregistered reader's absence is not evidence of quiescence.
+    Quiescent,
+}
+
+/// Reclaim only terminal, universally invisible row versions. An unresolved
+/// decision can still be committed or rolled back, regardless of its ID.
+pub(crate) fn reclaim_expired_versions<K, V>(
+    rows: &mut std::collections::HashMap<K, Vec<VersionedValue<V>>>,
+    horizon: GcHorizon,
+    committed: impl Fn(u64) -> bool,
+) {
+    // Adjacent expired rows often share a terminal decision (e.g. a SQL
+    // multi-row delete). Both decision sets are immutable for this scope.
+    let mut last_decision = None;
+    let mut settled = |id| {
+        if id == 0 {
+            return true;
+        }
+        if let Some((last_id, result)) = last_decision {
+            if id == last_id {
+                return result;
+            }
+        }
+        let result = committed(id);
+        last_decision = Some((id, result));
+        result
+    };
+    rows.retain(|_, versions| {
+        versions.retain(|version| {
+            let Some(expirer) = version.expired_tx_id else {
+                return true;
+            };
+            // Transaction zero is visible to all snapshots. A version whose
+            // creator also expired it can never satisfy the visibility test.
+            // Other expirations may still be absent from a frozen reader.
+            if horizon == GcHorizon::ReadersMayBeActive
+                && expirer != 0
+                && expirer != version.created_tx_id
+            {
+                return true;
+            }
+            !settled(version.created_tx_id)
+                || (expirer != version.created_tx_id && !settled(expirer))
+        });
+        !versions.is_empty()
+    });
+}
+
 /// Trait for basic key-value store operations.
 // Added Send + Sync + 'static bounds for broader usability (e.g. with Arc<RwLock<T>>)
 pub trait KeyValueStore<K, V>: Send + Sync + 'static {
@@ -158,10 +215,13 @@ pub trait KeyValueStore<K, V>: Send + Sync + 'static {
         entry: &crate::core::storage::engine::wal::WalEntry,
     ) -> Result<(), OxidbError>; // Changed
 
-    /// Performs garbage collection on the store.
-    /// `low_water_mark`: The oldest transaction ID currently active.
-    /// `committed_ids`: The set of all committed transaction IDs.
-    fn gc(&mut self, low_water_mark: u64, committed_ids: &HashSet<u64>) -> Result<(), OxidbError>; // Changed
+    /// Reclaim obsolete versions using an explicit reader horizon.
+    /// `committed_ids` is the current committed set, not a frozen reader view.
+    /// Implementations also verify their terminal decisions before reclamation.
+    /// A caller without proof that all earlier snapshots have finished must
+    /// select `ReadersMayBeActive`. Following `Quiescent`, reading with a
+    /// pre-reclamation committed set is outside the snapshot contract.
+    fn gc(&mut self, horizon: GcHorizon, committed_ids: &HashSet<u64>) -> Result<(), OxidbError>;
 
     // Other potential methods:
     // fn scan(&self, key_prefix: &K) -> Result<Vec<(K, V)>, OxidbError>;

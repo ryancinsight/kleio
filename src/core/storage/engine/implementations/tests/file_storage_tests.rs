@@ -9,7 +9,7 @@ use tempfile::tempdir; // Added import for tempdir
 use crate::core::common::traits::{DataDeserializer, DataSerializer};
 use crate::core::common::types::TransactionId;
 use crate::core::common::OxidbError;
-use crate::core::storage::engine::traits::{KeyValueStore, VersionedValue};
+use crate::core::storage::engine::traits::{GcHorizon, KeyValueStore, VersionedValue};
 use crate::core::storage::engine::wal::{WalEntry, WalWriter};
 use crate::core::transaction::Transaction;
 use tempfile::{Builder, NamedTempFile};
@@ -1290,7 +1290,7 @@ fn deletes_do_not_resurrect_superseded_transaction_versions() {
     let recovered = SimpleFileKvStore::new(&crash_path).unwrap();
     assert_eq!(recovered.get(&key, 0, &committed).unwrap(), None);
     assert!(recovered.scan_visible(0, &committed).unwrap().is_empty());
-    store.gc(4, &committed).unwrap();
+    store.gc(GcHorizon::Quiescent, &committed).unwrap();
     assert_eq!(store.get(&key, 0, &committed).unwrap(), None);
     drop(store);
     let reopened = SimpleFileKvStore::new(&path).unwrap();

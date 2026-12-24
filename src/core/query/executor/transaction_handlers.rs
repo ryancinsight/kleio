@@ -251,15 +251,19 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         Ok(ExecutionResult::Success)
     }
     /// Handles the VACUUM command.
-    /// Performs garbage collection on the key-value store, removing versions of data
-    /// that are no longer visible to any active or future transactions, based on
-    /// the low water mark determined by the transaction manager.
+    /// Reclaim only versions beyond the current reader eligibility horizon.
     pub(crate) fn handle_vacuum(&mut self) -> Result<ExecutionResult, OxidbError> {
-        // Changed
-        let low_water_mark = self
-            .transaction_manager
-            .get_oldest_active_tx_id()
-            .unwrap_or_else(|| self.transaction_manager.get_next_transaction_id_peek());
+        use crate::core::storage::engine::traits::GcHorizon;
+        // The transaction manager is owned by this exclusive executor. Its
+        // active set, not the numeric next ID, establishes idle admission.
+        // An outstanding owned scan/store handle can still hold a frozen view.
+        let horizon = if self.transaction_manager.has_active_transactions()
+            || std::sync::Arc::strong_count(&self.store) != 1
+        {
+            GcHorizon::ReadersMayBeActive
+        } else {
+            GcHorizon::Quiescent
+        };
 
         // Map Vec<TransactionId> to HashSet<u64>
         let committed_ids: HashSet<u64> = self
@@ -276,7 +280,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
                     "Failed to acquire write lock on store for vacuum: {e}"
                 ))
             })?
-            .gc(low_water_mark.0, &committed_ids)?; // Use low_water_mark.0
+            .gc(horizon, &committed_ids)?;
         Ok(ExecutionResult::Success)
     }
 }
