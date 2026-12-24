@@ -3,7 +3,7 @@ use crate::core::common::types::Lsn; // Added Lsn import
 use crate::core::common::OxidbError;
 use crate::core::storage::engine::traits::{
     check_autocommit_barrier, check_delete_conflicts, discard_aborted_versions,
-    expire_visible_versions, reclaim_expired_versions, visible_version, GcHorizon, KeyValueStore,
+    expire_visible_versions, reclaim_obsolete_versions, visible_version, GcHorizon, KeyValueStore,
     VersionedValue,
 };
 use crate::core::storage::engine::wal::WalEntry;
@@ -150,7 +150,7 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for InMemoryKvStore {
 
     fn gc(&mut self, horizon: GcHorizon, committed_ids: &HashSet<u64>) -> Result<(), OxidbError> {
         let committed = &self.committed;
-        reclaim_expired_versions(&mut self.data, horizon, |id| {
+        reclaim_obsolete_versions(&mut self.data, horizon, |id| {
             committed.contains(&id) && committed_ids.contains(&id)
         });
         Ok(())

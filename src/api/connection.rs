@@ -755,6 +755,88 @@ mod tests {
     }
 
     #[test]
+    fn quiescent_hot_key_vacuum_preserves_indexed_sql_and_wal_only_reopen() {
+        use crate::core::query::executor::ExecutionResult;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("hot-index.db");
+        let wal = dir.path().join("hot-index.db.wal");
+        let mut db = Connection::open(&path).unwrap();
+        db.execute("CREATE TABLE records (id INTEGER PRIMARY KEY, name TEXT UNIQUE)").unwrap();
+        db.execute("INSERT INTO records VALUES (1,'seed'),(2,'other')").unwrap();
+        let key = b"records_pk_id_1".to_vec();
+        let count = |db: &Connection| {
+            db.executor.store.read().unwrap().get_cache_entry_for_test(&key).unwrap().len()
+        };
+        for i in 1..=16 {
+            db.execute("BEGIN").unwrap();
+            db.execute(&format!("UPDATE records SET name='value{i}' WHERE id=1")).unwrap();
+            db.execute("COMMIT").unwrap();
+        }
+        db.execute("BEGIN").unwrap();
+        db.execute("UPDATE records SET name='aborted' WHERE id=1").unwrap();
+        db.execute("UPDATE records SET name='abortedagain' WHERE id=1").unwrap();
+        db.execute("ROLLBACK").unwrap();
+        assert_eq!(count(&db), 17);
+        let wal_before = std::fs::read(&wal).unwrap();
+        let handle = std::sync::Arc::clone(&db.executor.store);
+        assert!(matches!(db.executor.handle_vacuum().unwrap(), ExecutionResult::Success));
+        assert_eq!(count(&db), 17);
+        drop(handle);
+        assert!(matches!(db.executor.handle_vacuum().unwrap(), ExecutionResult::Success));
+        assert_eq!(count(&db), 1);
+        assert_eq!(std::fs::read(&wal).unwrap(), wal_before);
+        assert_eq!(
+            db.query_all("SELECT id FROM records WHERE name='value16'").unwrap()[0].values,
+            [Value::Integer(1)]
+        );
+        assert_eq!(
+            db.query_all("SELECT name FROM records WHERE id=1").unwrap()[0].values,
+            [Value::Text("value16".into())]
+        );
+        assert!(db.query_all("SELECT id FROM records WHERE name='value15'").unwrap().is_empty());
+        assert!(db.query_all("SELECT id FROM records WHERE name='aborted'").unwrap().is_empty());
+        assert!(db.execute("INSERT INTO records VALUES (3,'value16')").is_err());
+        db.execute("BEGIN").unwrap();
+        db.execute("DELETE FROM records WHERE id=1").unwrap();
+        db.execute("ROLLBACK").unwrap();
+        assert_eq!(
+            db.query_all("SELECT name FROM records WHERE id=1").unwrap()[0].values,
+            [Value::Text("value16".into())]
+        );
+        db.execute("BEGIN").unwrap();
+        db.execute("DELETE FROM records WHERE id=1").unwrap();
+        db.execute("COMMIT").unwrap();
+        db.execute("BEGIN").unwrap();
+        db.execute("INSERT INTO records VALUES (1,'reinsert'),(3,'value16')").unwrap();
+        db.execute("COMMIT").unwrap();
+        assert!(matches!(db.executor.handle_vacuum().unwrap(), ExecutionResult::Success));
+        let crash_dir = tempfile::tempdir().unwrap();
+        let crash = crash_dir.path().join("hot-index.db");
+        std::fs::copy(&wal, crash_dir.path().join("hot-index.db.wal")).unwrap();
+        let mut recovered = Connection::open(&crash).unwrap();
+        let verify = |db: &mut Connection| {
+            assert_eq!(
+                db.query_all("SELECT name FROM records WHERE id=1").unwrap()[0].values,
+                [Value::Text("reinsert".into())]
+            );
+            assert_eq!(
+                db.query_all("SELECT id FROM records WHERE name='value16'").unwrap()[0].values,
+                [Value::Integer(3)]
+            );
+            assert_eq!(
+                db.query_all("SELECT id FROM records WHERE name='other'").unwrap()[0].values,
+                [Value::Integer(2)]
+            );
+            assert!(db.execute("INSERT INTO records VALUES (4,'reinsert')").is_err());
+        };
+        verify(&mut recovered);
+        db.persist().unwrap();
+        drop(db);
+        let mut reopened = Connection::open(&path).unwrap();
+        verify(&mut reopened);
+    }
+
+    #[test]
     fn test_connection_open_in_memory() -> Result<(), OxidbError> {
         let _conn = Connection::open_in_memory()?;
         Ok(())

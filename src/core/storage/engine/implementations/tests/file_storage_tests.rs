@@ -1763,3 +1763,221 @@ fn tx_zero_barriers_reclaim_all_retained_payloads_before_checkpoint() {
     assert!(file.get_cache_entry_for_test(&key).is_none());
     assert!(!memory.data.contains_key(&key));
 }
+
+#[test]
+fn quiescent_gc_reclaims_committed_hot_key_history_and_preserves_wal() {
+    for updates in [1_u64, 100, 1000] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("hot-key.db");
+        let key = b"row".to_vec();
+        let payload = |id: u64| {
+            let mut bytes = vec![37; 65536];
+            bytes[..8].copy_from_slice(&id.to_le_bytes());
+            bytes
+        };
+        let tx = |id| Transaction::new(TransactionId(id));
+        let mut store = SimpleFileKvStore::new(&path).unwrap();
+        let mut committed = HashSet::new();
+        store.put(key.clone(), payload(0), &tx(0), 1).unwrap();
+        let started = std::time::Instant::now();
+        for id in 1..=updates {
+            store.put(key.clone(), payload(id), &tx(id), 2 * id).unwrap();
+            store
+                .log_wal_entry(&WalEntry::TransactionCommit { lsn: 2 * id + 1, transaction_id: id })
+                .unwrap();
+            committed.insert(id);
+        }
+        let commit_ns = started.elapsed().as_nanos();
+        let before = store.get_cache_entry_for_test(&key).unwrap();
+        assert_eq!(before.len(), updates as usize + 1);
+        let old = HashSet::from([1]);
+        let nonprefix = HashSet::from([updates]);
+        store.gc(GcHorizon::ReadersMayBeActive, &committed).unwrap();
+        assert_eq!(store.get(&key, updates + 1, &old).unwrap(), Some(payload(1)));
+        assert_eq!(store.get(&key, updates + 1, &nonprefix).unwrap(), Some(payload(updates)));
+        assert_eq!(store.get_cache_entry_for_test(&key).unwrap().len(), updates as usize + 1);
+        let wal = derive_wal_path(&path);
+        let wal_before = std::fs::metadata(&wal).unwrap().len();
+        let decisions_before = store.decision_capacity_for_test();
+        let started = std::time::Instant::now();
+        store.gc(GcHorizon::Quiescent, &committed).unwrap();
+        let gc_ns = started.elapsed().as_nanos();
+        let versions = store.get_cache_entry_for_test(&key).unwrap();
+        let retained = versions.iter().map(|v| v.value.capacity()).sum::<usize>();
+        let vector_bytes = versions.capacity() * std::mem::size_of::<VersionedValue<Vec<u8>>>();
+        assert_eq!(versions.len(), 1);
+        assert_eq!(retained, 65536);
+        assert_eq!(store.decision_capacity_for_test(), decisions_before);
+        assert_eq!(std::fs::metadata(&wal).unwrap().len(), wal_before);
+        assert_eq!(store.get(&key, 0, &committed).unwrap(), Some(payload(updates)));
+        println!("HOT_KEY,{updates},{},{retained},{vector_bytes},{},{},{},{},{},{wal_before},{commit_ns},{gc_ns}",versions.len(),decisions_before.0,decisions_before.1,decisions_before.2,decisions_before.3,decisions_before.4);
+        let crash = dir.path().join("hot-key-crash.db");
+        std::fs::copy(&wal, derive_wal_path(&crash)).unwrap();
+        let mut recovered = SimpleFileKvStore::new(&crash).unwrap();
+        assert_eq!(recovered.get(&key, 0, &committed).unwrap(), Some(payload(updates)));
+        recovered.gc(GcHorizon::Quiescent, &committed).unwrap();
+        assert_eq!(recovered.get_cache_entry_for_test(&key).unwrap().len(), 1);
+        drop(store);
+        let reopened = SimpleFileKvStore::new(&path).unwrap();
+        assert_eq!(reopened.get(&key, 0, &HashSet::new()).unwrap(), Some(payload(updates)));
+        assert_eq!(reopened.decision_capacity_for_test().4, 0);
+    }
+}
+
+#[test]
+fn quiescent_gc_preserves_pending_and_nonprefix_views_until_eligible() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("interleaving.db");
+    let key = b"row".to_vec();
+    let tx = |id| Transaction::new(TransactionId(id));
+    let empty = HashSet::new();
+    let only7 = HashSet::from([7]);
+    let only100 = HashSet::from([100]);
+    let complete = HashSet::from([7, 100]);
+    let mut store = SimpleFileKvStore::new(&path).unwrap();
+    store.put(key.clone(), b"seed".to_vec(), &tx(0), 1).unwrap();
+    store.put(key.clone(), b"pending".to_vec(), &tx(100), 2).unwrap();
+    store.put(key.clone(), b"other".to_vec(), &tx(7), 3).unwrap();
+    store.log_wal_entry(&WalEntry::TransactionCommit { lsn: 4, transaction_id: 7 }).unwrap();
+    store.put(key.clone(), b"replacement".to_vec(), &tx(100), 5).unwrap();
+    // The lower-ID interleaved commit must not bypass the same-tx overwrite
+    // search for the earlier high transaction.
+    assert_eq!(store.get_cache_entry_for_test(&key).unwrap()[1].expired_tx_id, Some(100));
+    assert_eq!(store.decision_capacity_for_test().4, 100);
+    store.gc(GcHorizon::Quiescent, &complete).unwrap();
+    assert_eq!(store.get_cache_entry_for_test(&key).unwrap().len(), 4);
+    assert_eq!(store.get(&key, 0, &only7).unwrap(), Some(b"other".to_vec()));
+    assert_eq!(store.get(&key, 100, &only7).unwrap(), Some(b"replacement".to_vec()));
+    store.log_wal_entry(&WalEntry::TransactionCommit { lsn: 6, transaction_id: 100 }).unwrap();
+    store.gc(GcHorizon::ReadersMayBeActive, &complete).unwrap();
+    assert_eq!(store.get(&key, 0, &empty).unwrap(), Some(b"seed".to_vec()));
+    assert_eq!(store.get(&key, 0, &only7).unwrap(), Some(b"other".to_vec()));
+    assert_eq!(store.get(&key, 0, &only100).unwrap(), Some(b"replacement".to_vec()));
+    assert_eq!(store.get_cache_entry_for_test(&key).unwrap().len(), 3);
+    // A supplied commit set with a hole cannot discard other terminal rows.
+    store.gc(GcHorizon::Quiescent, &only100).unwrap();
+    assert_eq!(store.get_cache_entry_for_test(&key).unwrap().len(), 3);
+    store.gc(GcHorizon::Quiescent, &complete).unwrap();
+    assert_eq!(store.get_cache_entry_for_test(&key).unwrap().len(), 1);
+    assert_eq!(store.get(&key, 0, &complete).unwrap(), Some(b"replacement".to_vec()));
+
+    // A pending expiration still needs the current row on rollback.
+    assert!(store.delete(&key, &tx(3), 7, &complete).unwrap());
+    store.gc(GcHorizon::Quiescent, &HashSet::from([3, 7, 100])).unwrap();
+    assert_eq!(store.get_cache_entry_for_test(&key).unwrap().len(), 1);
+    store.log_wal_entry(&WalEntry::TransactionRollback { lsn: 8, transaction_id: 3 }).unwrap();
+    assert_eq!(store.get(&key, 0, &complete).unwrap(), Some(b"replacement".to_vec()));
+    store.put(key.clone(), b"aborted".to_vec(), &tx(4), 9).unwrap();
+    store.gc(GcHorizon::Quiescent, &HashSet::from([4, 7, 100])).unwrap();
+    assert_eq!(store.get_cache_entry_for_test(&key).unwrap().len(), 2);
+    store.log_wal_entry(&WalEntry::TransactionRollback { lsn: 10, transaction_id: 4 }).unwrap();
+    assert_eq!(store.get(&key, 0, &complete).unwrap(), Some(b"replacement".to_vec()));
+    assert!(store.delete(&key, &tx(5), 11, &complete).unwrap());
+    store.log_wal_entry(&WalEntry::TransactionCommit { lsn: 12, transaction_id: 5 }).unwrap();
+    let current = HashSet::from([5, 7, 100]);
+    store.gc(GcHorizon::Quiescent, &current).unwrap();
+    assert!(store.get_cache_entry_for_test(&key).is_none());
+    assert_eq!(store.get(&key, 0, &current).unwrap(), None);
+    store.put(key.clone(), b"reinsert".to_vec(), &tx(6), 13).unwrap();
+    store.log_wal_entry(&WalEntry::TransactionCommit { lsn: 14, transaction_id: 6 }).unwrap();
+    let current = HashSet::from([5, 6, 7, 100]);
+    store.gc(GcHorizon::Quiescent, &current).unwrap();
+    assert_eq!(store.get(&key, 0, &current).unwrap(), Some(b"reinsert".to_vec()));
+    let crash = dir.path().join("interleaving-crash.db");
+    std::fs::copy(derive_wal_path(&path), derive_wal_path(&crash)).unwrap();
+    let mut recovered = SimpleFileKvStore::new(&crash).unwrap();
+    assert_eq!(recovered.get(&key, 0, &current).unwrap(), Some(b"reinsert".to_vec()));
+    recovered.gc(GcHorizon::Quiescent, &current).unwrap();
+    assert_eq!(recovered.get_cache_entry_for_test(&key).unwrap().len(), 1);
+    assert_eq!(recovered.decision_capacity_for_test().4, 100);
+    recovered.put(key.clone(), b"barrier".to_vec(), &tx(0), 15).unwrap();
+    assert_eq!(recovered.get(&key, 0, &empty).unwrap(), Some(b"barrier".to_vec()));
+    recovered.delete(&key, &tx(0), 16, &current).unwrap();
+    assert!(recovered.get_cache_entry_for_test(&key).is_none());
+}
+
+#[test]
+fn wal_transaction_high_water_covers_boundaries_recovery_and_failed_append() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("highest.db");
+    let key = b"row".to_vec();
+    let tx = |id| Transaction::new(TransactionId(id));
+    let mut store = SimpleFileKvStore::new(&path).unwrap();
+    store.put(key.clone(), vec![1], &tx(0), 1).unwrap();
+    store.log_wal_entry(&WalEntry::TransactionCommit { lsn: 2, transaction_id: 100 }).unwrap();
+    assert_eq!(store.decision_capacity_for_test().4, 100);
+    assert!(store.delete(&key, &tx(200), 3, &HashSet::from([100])).unwrap());
+    assert_eq!(store.decision_capacity_for_test().4, 200);
+    store.log_wal_entry(&WalEntry::TransactionRollback { lsn: 4, transaction_id: 200 }).unwrap();
+    store.log_wal_entry(&WalEntry::TransactionRollback { lsn: 5, transaction_id: 300 }).unwrap();
+    assert_eq!(store.decision_capacity_for_test().4, 300);
+    store.put(key.clone(), vec![2], &tx(u64::MAX), 6).unwrap();
+    store.put(key.clone(), vec![3], &tx(2), 7).unwrap();
+    store.put(key.clone(), vec![4], &tx(u64::MAX), 8).unwrap();
+    assert_eq!(store.get_cache_entry_for_test(&key).unwrap()[1].expired_tx_id, Some(u64::MAX));
+    assert_eq!(store.decision_capacity_for_test().4, u64::MAX);
+    let crash = dir.path().join("highest-crash.db");
+    std::fs::copy(derive_wal_path(&path), derive_wal_path(&crash)).unwrap();
+    let recovered = SimpleFileKvStore::new(&crash).unwrap();
+    assert_eq!(recovered.decision_capacity_for_test().4, u64::MAX);
+    assert_eq!(recovered.get(&key, 0, &HashSet::from([100])).unwrap(), Some(vec![1]));
+    store
+        .log_wal_entry(&WalEntry::TransactionRollback { lsn: 9, transaction_id: u64::MAX })
+        .unwrap();
+    store.log_wal_entry(&WalEntry::TransactionRollback { lsn: 10, transaction_id: 2 }).unwrap();
+    assert_eq!(store.decision_capacity_for_test().4, u64::MAX);
+
+    // The failed first physical append may not advance the optimization
+    // watermark, and the writer remains poisoned until actual recovery.
+    let path2 = dir.path().join("failed.db");
+    let mut failed = SimpleFileKvStore::new(&path2).unwrap();
+    failed.put(key.clone(), vec![1], &tx(0), 1).unwrap();
+    let wal = derive_wal_path(&path2);
+    let saved = dir.path().join("saved-highest.wal");
+    std::fs::rename(&wal, &saved).unwrap();
+    std::fs::create_dir(&wal).unwrap();
+    assert!(failed.put(key.clone(), vec![2], &tx(900), 2).is_err());
+    assert_eq!(failed.decision_capacity_for_test().4, 0);
+    std::fs::remove_dir(&wal).unwrap();
+    std::fs::rename(&saved, &wal).unwrap();
+    drop(failed);
+    let recovered = SimpleFileKvStore::new(&path2).unwrap();
+    assert_eq!(recovered.decision_capacity_for_test().4, 0);
+    assert_eq!(recovered.get(&key, 0, &HashSet::new()).unwrap(), Some(vec![1]));
+}
+
+#[test]
+fn periodic_quiescent_gc_bounds_live_hot_key_versions() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("periodic.db");
+    let key = b"row".to_vec();
+    let tx = |id| Transaction::new(TransactionId(id));
+    let mut store = SimpleFileKvStore::new(&path).unwrap();
+    let payload = |id: u64| {
+        let mut data = vec![37; 65536];
+        data[..8].copy_from_slice(&id.to_le_bytes());
+        data
+    };
+    store.put(key.clone(), payload(0), &tx(0), 1).unwrap();
+    let mut committed = HashSet::new();
+    for id in 1..=100 {
+        store.put(key.clone(), payload(id), &tx(id), 2 * id).unwrap();
+        store
+            .log_wal_entry(&WalEntry::TransactionCommit { lsn: 2 * id + 1, transaction_id: id })
+            .unwrap();
+        committed.insert(id);
+        if id % 10 == 0 {
+            let versions = store.get_cache_entry_for_test(&key).unwrap();
+            assert_eq!(versions.len(), 11);
+            let mut old = committed.clone();
+            old.remove(&id);
+            store.gc(GcHorizon::ReadersMayBeActive, &committed).unwrap();
+            assert_eq!(store.get(&key, 0, &old).unwrap(), Some(payload(id - 1)));
+            store.gc(GcHorizon::Quiescent, &committed).unwrap();
+            let versions = store.get_cache_entry_for_test(&key).unwrap();
+            assert_eq!(versions.len(), 1);
+            assert_eq!(versions.iter().map(|v| v.value.capacity()).sum::<usize>(), 65536);
+            assert_eq!(store.get(&key, 0, &committed).unwrap(), Some(payload(id)));
+        }
+    }
+}

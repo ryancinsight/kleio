@@ -110,3 +110,29 @@ fn file_gc_horizon_preserves_frozen_reader_and_requires_authoritative_decisions(
 fn memory_gc_horizon_preserves_frozen_reader_and_requires_authoritative_decisions() {
     qualify(InMemoryKvStore::new(), |store, key| retained(store.data.get(key)), |_| {});
 }
+
+#[test]
+fn memory_quiescent_gc_compacts_terminal_history_restored_by_interleaved_rollback() {
+    let mut store = InMemoryKvStore::new();
+    let key = b"row".to_vec();
+    let tx = |id| Transaction::new(TransactionId(id));
+    let frozen = HashSet::new();
+    let current = HashSet::from([2]);
+    store.put(key.clone(), b"A".to_vec(), &tx(0), 1).unwrap();
+    store.put(key.clone(), b"B".to_vec(), &tx(1), 2).unwrap();
+    store.put(key.clone(), b"C".to_vec(), &tx(2), 3).unwrap();
+    store.log_wal_entry(&WalEntry::TransactionRollback { lsn: 4, transaction_id: 1 }).unwrap();
+    store.log_wal_entry(&WalEntry::TransactionCommit { lsn: 5, transaction_id: 2 }).unwrap();
+    assert_eq!(store.data[&key].len(), 2);
+    assert!(store.data[&key].iter().all(|version| version.expired_tx_id.is_none()));
+    store.gc(GcHorizon::ReadersMayBeActive, &current).unwrap();
+    assert_eq!(store.get(&key, 3, &frozen).unwrap(), Some(b"A".to_vec()));
+    assert_eq!(store.get(&key, 0, &current).unwrap(), Some(b"C".to_vec()));
+    assert_eq!(store.data[&key].len(), 2);
+    // A truthful but incomplete commit set cannot authorize removal.
+    store.gc(GcHorizon::Quiescent, &frozen).unwrap();
+    assert_eq!(store.data[&key].len(), 2);
+    store.gc(GcHorizon::Quiescent, &current).unwrap();
+    assert_eq!(store.data[&key].len(), 1);
+    assert_eq!(store.get(&key, 3, &HashSet::from([2, 4])).unwrap(), Some(b"C".to_vec()));
+}

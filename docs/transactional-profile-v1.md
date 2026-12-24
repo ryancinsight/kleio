@@ -241,7 +241,11 @@ incorrectly remove the reader's historical version.
   committed set. The current internal maintenance handler checks the actual
   transaction manager's active set and outstanding shared store handles;
   it does not infer quiescence from the next transaction ID. A pre-reclamation frozen snapshot must not be used
-  after declaring quiescence.
+  after declaring quiescence. For a row whose creators and expirations are
+  all terminal in both the store and supplied view, only its latest current
+  value (if any) is retained. This includes superseded updates without an
+  explicit expiration. Pending or mismatched decisions do not authorize
+  this compaction.
 
 Both modes require authoritative terminal decisions as well as the supplied
 current committed set for nonzero transactions. An unresolved creation or
@@ -252,5 +256,7 @@ not the WAL, SQL indexes, or legacy on-disk format.
 This is an intentional source-level API change in the unpublished Kleio
 development crate. It does not register external low-level readers, establish
 ordinary concurrent independent SQL readers, admit public SQL `VACUUM`, or
-resolve transaction-zero logical delete/replay ownership. Those requirements
-remain separate from this conservative reclamation contract.
+establish general nonzero tombstone semantics. Those requirements remain
+separate. File-store compaction does not truncate the append-only physical
+WAL or retire transaction IDs; opening that retained WAL may reconstruct
+historical version metadata until the next eligible collection.
