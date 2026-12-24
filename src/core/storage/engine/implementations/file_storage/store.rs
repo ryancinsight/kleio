@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 
 use crate::core::common::types::Lsn; // Added Lsn
 use crate::core::common::OxidbError;
+use crate::core::storage::engine::lease::WriterLease;
 use crate::core::storage::engine::traits::{KeyValueStore, VersionedValue};
 use crate::core::storage::engine::wal::WalWriter;
 use crate::core::transaction::Transaction;
@@ -40,7 +41,7 @@ pub struct SimpleFileKvStore {
     retired_uncommitted: HashSet<u64>,
     wal_healthy: AtomicBool,
     next_recovered_lsn: u64,
-    lease: Option<std::fs::File>,
+    lease: Option<WriterLease>,
     preserve_on_drop: bool,
 }
 
@@ -136,7 +137,7 @@ impl SimpleFileKvStore {
     }
     /// Versioned profile retains the entire physical WAL and holds the writer
     /// lease for its lifetime. It never opens a legacy checkpoint.
-    pub(crate) fn open_wal_only(path: &Path, lease: std::fs::File) -> Result<Self, OxidbError> {
+    pub(crate) fn open_wal_only(path: &Path, lease: WriterLease) -> Result<Self, OxidbError> {
         if path.exists() || path.with_extension("tmp").exists() {
             return Err(OxidbError::Storage(
                 "Transactional profile does not admit a legacy checkpoint".into(),

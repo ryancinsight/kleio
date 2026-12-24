@@ -1,5 +1,6 @@
 //! SQL connections and imports must not modify an enclosing leased profile.
 use crate::core::common::OxidbError;
+use crate::core::storage::engine::lease::WriterLease;
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::Path;
@@ -188,7 +189,7 @@ pub(super) fn validate_profile_entries(
 pub(super) fn lock_legacy_directory(
     directory: &Path,
     name: &std::ffi::OsStr,
-) -> Result<fs::File, OxidbError> {
+) -> Result<WriterLease, OxidbError> {
     const MARKER: &str = ".kleio-legacy.lock";
     if name.eq_ignore_ascii_case(MARKER)
         || name.eq_ignore_ascii_case("oxidb.wal")
@@ -206,11 +207,5 @@ pub(super) fn lock_legacy_directory(
     }
     let file =
         fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
-    file.try_lock().map_err(|e| match e {
-        fs::TryLockError::WouldBlock => {
-            OxidbError::LockConflict { message: "Legacy SQL directory is already in use".into() }
-        }
-        fs::TryLockError::Error(io) => io.into(),
-    })?;
-    Ok(file)
+    WriterLease::acquire(file)
 }

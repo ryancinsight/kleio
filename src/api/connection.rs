@@ -20,6 +20,7 @@ use crate::core::query::parser::{
     parse_query, parse_query_transactional, parse_query_with_params,
     parse_query_with_params_transactional,
 };
+use crate::core::storage::engine::lease::WriterLease;
 
 use crate::core::storage::engine::SimpleFileKvStore;
 use crate::core::wal::log_manager::LogManager;
@@ -44,7 +45,7 @@ pub struct Connection {
     performance: PerformanceContext,
     // Separate from the WAL-only store lease, which changes recovery semantics.
     // The executor must finish checkpointing before the directory is released.
-    _legacy_lease: Option<std::fs::File>,
+    _legacy_lease: Option<WriterLease>,
     // Drop after the executor has closed/checkpointed its private store.
     _temporary_directory: Option<tempfile::TempDir>,
 }
@@ -167,7 +168,7 @@ impl Connection {
             .read(true)
             .write(true)
             .open(&lock_path)?;
-        lease.try_lock().map_err(|e| OxidbError::LockConflict { message: e.to_string() })?;
+        let lease = WriterLease::acquire(lease)?;
         let existing = profile_admission::validate_profile_entries(path, manifest_bytes)?;
         if existing {
             if std::fs::read(&manifest)? != manifest_bytes {
@@ -227,7 +228,7 @@ impl Connection {
     }
 
     /// Creates a connection with a specific config (internal helper)
-    fn new_with_config(config: &Config, lease: std::fs::File) -> Result<Self, OxidbError> {
+    fn new_with_config(config: &Config, lease: WriterLease) -> Result<Self, OxidbError> {
         profile_admission::reject_legacy_profile_directory(&config.data_dir)?;
         let store_path = config.database_path();
         let store = SimpleFileKvStore::open_legacy_sql(&store_path)?;
