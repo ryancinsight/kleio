@@ -93,12 +93,42 @@ autocommit barrier. A successful PUT replaces all previous row history, and
 a DELETE removes that history even if the current physically committed state
 is already absent. DELETE's Boolean result uses that current state, not an
 older caller-supplied read snapshot. Both mutations reject undecided row
-creators or expirations using physical commit authority before changing the
-WAL or in-memory state. Readers may still supply older or nonprefix commit
-sets; they cannot see through the transaction-zero barrier. WAL replay applies
-the same barrier in record order. The leased profile still rejects transaction
-zero. This does not establish arbitrary concurrent legacy SQL or general
-nonzero tombstone semantics.
+events using physical commit authority before changing the WAL or in-memory
+state. Readers may still supply older or nonprefix commit sets; they cannot
+see through the transaction-zero barrier. WAL replay applies the same
+barrier in record order. The leased profile still rejects transaction zero.
+
+### Raw row visibility and mutation admission
+
+The volatile and physical stores share ordered PUT/DELETE events. Point
+lookup, presence and visible scans take an own transaction ID and an
+arbitrary valid subset of committed IDs within the retained reader horizon;
+the subset need not be a chronological prefix. The latest visible event in
+append order determines the value or its absence. A visible DELETE masks
+all earlier values, while an invisible DELETE does not. An empty byte value
+is a present row, distinct from a delete. Replay applies the same events
+after deciding which transaction cohorts survived; rollback removes only
+the aborted cohort. The physical WAL and current-row checkpoint formats
+are unchanged.
+
+Nonzero PUT retains the legacy overlapping-writer admission. Nonzero
+DELETE requires every retained foreign row event's creator to have an
+actual physical commit and to be included in the supplied mutation view;
+it may also see its own transaction and transaction zero. This rejects
+stale or forged mutation sets, including omitted older row decisions that
+happen to be masked in the current view. The narrower *mutation* admission
+does not restrict arbitrary valid read subsets. A DELETE of retained
+history appends a tombstone even when the current row is absent. If there
+is no retained history, a tombstone need not be materialized: there is no
+earlier eligible value to mask, and any later PUT comes after the DELETE.
+The physical DELETE record is still appended. An unresolved no-history
+DELETE has no retained row event; legacy checkpoint admission still does
+not account for every outstanding transaction with no row events.
+After a quiescent collection,
+earlier live views are no longer eligible; WAL-only recovery may reconstruct
+coherent older views until the next collection. These are low-level
+visibility rules, not general concurrent legacy SQL isolation or a
+change to checkpoint admission.
 ## Default legacy reopen and constraints (canonical integer catalog)
 
 The transitional default API now rebuilds in-memory primary and secondary
@@ -233,30 +263,28 @@ continue to exclude that writer after its commit. A numeric cutoff could
 incorrectly remove the reader's historical version.
 
 - `ReadersMayBeActive` is the conservative default for callers without
-  proof of snapshot quiescence. A committed expiration may be reclaimed
-  only when every eligible view necessarily sees it (transaction zero,
-  or the same committed transaction created and expired the version).
+  proof of snapshot quiescence. An earlier event may be reclaimed when
+  a later event from its same authoritatively committed transaction must
+  mask it in every eligible view. Different-transaction tombstones remain
+  until quiescence; pending cohorts are not inferred dead from their age.
 - `Quiescent` requires the exclusive caller to establish that all earlier
   readers have finished and that future readers include the current
   committed set. The current internal maintenance handler checks the actual
   transaction manager's active set and outstanding shared store handles;
   it does not infer quiescence from the next transaction ID. A pre-reclamation frozen snapshot must not be used
-  after declaring quiescence. For a row whose creators and expirations are
-  all terminal in both the store and supplied view, only its latest current
-  value (if any) is retained. This includes superseded updates without an
-  explicit expiration. Pending or mismatched decisions do not authorize
-  this compaction.
+  after declaring quiescence. For a row whose event creators are all
+  committed in both the store and supplied view, the latest event determines
+  the current value or absence; retain that value or remove the row.
+  Pending or mismatched decisions do not authorize this compaction.
 
 Both modes require authoritative terminal decisions as well as the supplied
-current committed set for nonzero transactions. An unresolved creation or
-expiration is retained until its actual commit/rollback; age alone never
-establishes an abort. Reclamation changes only in-memory version ownership,
+current committed set for nonzero transactions. Unresolved events are
+retained until actual commit/rollback; age alone never establishes an abort. Reclamation changes only in-memory version ownership,
 not the WAL, SQL indexes, or legacy on-disk format.
 
 This is an intentional source-level API change in the unpublished Kleio
 development crate. It does not register external low-level readers, establish
-ordinary concurrent independent SQL readers, leased SQL maintenance, or
-general nonzero tombstone semantics. Those requirements remain separate.
+ordinary concurrent independent SQL readers, or leased SQL maintenance. Those requirements remain separate.
 File-store reclamation does not truncate the append-only physical WAL or
 retire transaction IDs; opening that retained WAL may reconstruct historical
 version metadata until the next eligible collection.

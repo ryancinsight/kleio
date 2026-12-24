@@ -1,5 +1,5 @@
 use crate::core::storage::engine::implementations::in_memory::InMemoryKvStore;
-use crate::core::storage::engine::traits::{GcHorizon, KeyValueStore, VersionedValue};
+use crate::core::storage::engine::traits::{GcHorizon, KeyValueStore, RowEvent};
 use crate::core::storage::engine::wal::WalEntry; // Though not strictly used by InMemory, tests might use it for completeness/shared helpers
 use crate::core::transaction::Transaction;
 use std::collections::HashSet;
@@ -97,18 +97,9 @@ fn tx(id: u64) -> Transaction {
 fn test_gc_preserves_undecided_versions_until_authoritative_rollback() {
     let mut store = InMemoryKvStore::new();
     let key = b"key1".to_vec();
-    let val1 = VersionedValue {
-        value: b"val1_uncommitted_old".to_vec(),
-        created_tx_id: 1,
-        expired_tx_id: None,
-    };
-    let val2 =
-        VersionedValue { value: b"val2_committed".to_vec(), created_tx_id: 2, expired_tx_id: None };
-    let val3 = VersionedValue {
-        value: b"val3_uncommitted_active".to_vec(),
-        created_tx_id: 10,
-        expired_tx_id: None,
-    };
+    let val1 = RowEvent::put(1, b"val1_uncommitted_old".to_vec());
+    let val2 = RowEvent::put(2, b"val2_committed".to_vec());
+    let val3 = RowEvent::put(10, b"val3_uncommitted_active".to_vec());
 
     store.data.insert(key.clone(), vec![val1.clone(), val2.clone(), val3.clone()]);
 
@@ -127,49 +118,45 @@ fn test_gc_preserves_undecided_versions_until_authoritative_rollback() {
 fn test_gc_reclaims_expired_commits_only_after_reader_release() {
     let mut store = InMemoryKvStore::new();
     let key = b"key2".to_vec();
-
-    let val1 = VersionedValue {
-        value: b"val1_comm_exp_old".to_vec(),
-        created_tx_id: 1,
-        expired_tx_id: Some(3),
-    };
-    let val2 = VersionedValue {
-        value: b"val2_comm_not_exp".to_vec(),
-        created_tx_id: 2,
-        expired_tx_id: None,
-    };
-    let val3 = VersionedValue {
-        value: b"val3_comm_exp_active".to_vec(),
-        created_tx_id: 4,
-        expired_tx_id: Some(10),
-    };
-    let val4 = VersionedValue {
-        value: b"val4_comm_exp_uncomm".to_vec(),
-        created_tx_id: 5,
-        expired_tx_id: Some(11),
-    };
-
-    store.data.insert(key.clone(), vec![val1.clone(), val2.clone(), val3.clone(), val4.clone()]);
-
-    let committed_ids = HashSet::from([1, 2, 3, 4, 5, 10]);
-    for id in [1, 2, 3, 4, 5, 10] {
+    let mut committed = HashSet::new();
+    for (id, value) in [
+        (1, Some(b"A".as_slice())),
+        (3, None),
+        (2, Some(b"B".as_slice())),
+        (4, Some(b"C".as_slice())),
+        (10, None),
+        (5, Some(b"D".as_slice())),
+    ] {
+        if let Some(value) = value {
+            store.put(key.clone(), value.to_vec(), &tx(id), id).unwrap();
+        } else {
+            assert!(store.delete(&key, &tx(id), id, &committed).unwrap());
+        }
         store.log_wal_entry(&WalEntry::TransactionCommit { lsn: id, transaction_id: id }).unwrap();
+        committed.insert(id);
     }
-    store.gc(GcHorizon::ReadersMayBeActive, &committed_ids).unwrap();
-    assert_eq!(store.data[&key], [val1, val2.clone(), val3, val4.clone()]);
-    store.gc(GcHorizon::Quiescent, &committed_ids).unwrap();
-    assert_eq!(store.data[&key], [val2, val4]);
+    assert!(store.delete(&key, &tx(11), 11, &committed).unwrap());
+    assert_eq!(store.get(&key, 0, &HashSet::from([1])).unwrap(), Some(b"A".to_vec()));
+    assert_eq!(store.get(&key, 0, &HashSet::from([1, 3])).unwrap(), None);
+    assert_eq!(store.get(&key, 0, &committed).unwrap(), Some(b"D".to_vec()));
+    assert_eq!(store.get(&key, 11, &committed).unwrap(), None);
+    let before = store.data[&key].clone();
+    store.gc(GcHorizon::ReadersMayBeActive, &committed).unwrap();
+    assert_eq!(store.data[&key], before);
+    // A pending delete must not reduce rollback history.
+    store.gc(GcHorizon::Quiescent, &committed).unwrap();
+    assert_eq!(store.data[&key], before);
+    store.log_wal_entry(&WalEntry::TransactionRollback { lsn: 12, transaction_id: 11 }).unwrap();
+    assert_eq!(store.get(&key, 0, &committed).unwrap(), Some(b"D".to_vec()));
+    store.gc(GcHorizon::Quiescent, &committed).unwrap();
+    assert_eq!(store.data[&key], [RowEvent::put(5, b"D".to_vec())]);
 }
 
 #[test]
 fn test_gc_removes_key_after_authoritative_rollback() {
     let mut store = InMemoryKvStore::new();
     let key = b"key3".to_vec();
-    let val1 = VersionedValue {
-        value: b"val1_uncommitted_old".to_vec(),
-        created_tx_id: 1,
-        expired_tx_id: None,
-    };
+    let val1 = RowEvent::put(1, b"val1_uncommitted_old".to_vec());
 
     store.data.insert(key.clone(), vec![val1]);
 
@@ -185,11 +172,7 @@ fn test_gc_removes_key_after_authoritative_rollback() {
 fn test_gc_keeps_uncommitted_versions_from_active_transactions() {
     let mut store = InMemoryKvStore::new();
     let key = b"key4".to_vec();
-    let val1 = VersionedValue {
-        value: b"val1_uncommitted_active".to_vec(),
-        created_tx_id: 6,
-        expired_tx_id: None,
-    };
+    let val1 = RowEvent::put(6, b"val1_uncommitted_active".to_vec());
 
     store.data.insert(key.clone(), vec![val1.clone()]);
 
@@ -273,6 +256,7 @@ fn test_scan_item_with_all_versions_expired() {
     let dummy_lsn = 0; // LSN for test
 
     store.put(key1.clone(), val1_v1.clone(), &tx(1), dummy_lsn).unwrap();
+    store.log_wal_entry(&WalEntry::TransactionCommit { lsn: 1, transaction_id: 1 }).unwrap();
     let mut committed_ids_for_delete1 = HashSet::new();
     committed_ids_for_delete1.insert(0); // Assuming primordial is always committed
     committed_ids_for_delete1.insert(1); // Previous put
@@ -293,11 +277,8 @@ fn test_scan_item_with_some_versions_expired_takes_latest_non_expired() {
     let dummy_lsn = 0; // LSN for test
 
     store.put(key1.clone(), val1_v1.clone(), &tx(1), dummy_lsn).unwrap();
-    if let Some(versions) = store.data.get_mut(&key1) {
-        if let Some(version_to_expire) = versions.iter_mut().find(|v| v.created_tx_id == 1) {
-            version_to_expire.expired_tx_id = Some(2);
-        }
-    }
+    store.log_wal_entry(&WalEntry::TransactionCommit { lsn: 1, transaction_id: 1 }).unwrap();
+    assert!(store.delete(&key1, &tx(2), 2, &HashSet::from([1])).unwrap());
 
     store.put(key1.clone(), val1_v2.clone(), &tx(3), dummy_lsn).unwrap();
     store.put(key1.clone(), val1_v3.clone(), &tx(4), dummy_lsn).unwrap();
@@ -322,6 +303,7 @@ fn test_scan_mixed_expired_and_active_keys() {
     let key2 = b"key2_expired".to_vec();
     let val2 = b"val2".to_vec();
     store.put(key2.clone(), val2.clone(), &tx(2), dummy_lsn).unwrap();
+    store.log_wal_entry(&WalEntry::TransactionCommit { lsn: 2, transaction_id: 2 }).unwrap();
     let mut committed_ids_for_delete2 = HashSet::new();
     committed_ids_for_delete2.insert(0);
     committed_ids_for_delete2.insert(1); // For key1's put
@@ -333,11 +315,8 @@ fn test_scan_mixed_expired_and_active_keys() {
     let val3_v1 = b"val3_v1".to_vec();
     let val3_v2 = b"val3_v2".to_vec();
     store.put(key3.clone(), val3_v1.clone(), &tx(4), dummy_lsn).unwrap();
-    if let Some(versions) = store.data.get_mut(&key3) {
-        if let Some(version_to_expire) = versions.iter_mut().find(|v| v.created_tx_id == 4) {
-            version_to_expire.expired_tx_id = Some(5);
-        }
-    }
+    store.log_wal_entry(&WalEntry::TransactionCommit { lsn: 4, transaction_id: 4 }).unwrap();
+    assert!(store.delete(&key3, &tx(5), 5, &HashSet::from([4])).unwrap());
     store.put(key3.clone(), val3_v2.clone(), &tx(6), dummy_lsn).unwrap();
 
     let result = store.scan().unwrap();
@@ -367,6 +346,7 @@ fn logical_delete_is_visible_only_to_its_transaction_until_commit() {
     assert_eq!(store.get(&key, 0, &empty).unwrap(), Some(b"seed".to_vec()));
     assert_eq!(store.get(&key, 1, &empty).unwrap(), Some(b"updated".to_vec()));
     let committed = HashSet::from([1]);
+    store.log_wal_entry(&WalEntry::TransactionCommit { lsn: 2, transaction_id: 1 }).unwrap();
     assert!(store.delete(&key, &tx(2), 3, &committed).unwrap());
     assert_eq!(store.get(&key, 2, &committed).unwrap(), None);
     assert!(store.scan_visible(2, &committed).unwrap().is_empty());
@@ -380,6 +360,7 @@ fn logical_delete_is_visible_only_to_its_transaction_until_commit() {
     store.log_wal_entry(&WalEntry::TransactionRollback { lsn: 4, transaction_id: 2 }).unwrap();
     assert_eq!(store.get(&key, 0, &committed).unwrap(), Some(b"updated".to_vec()));
     assert!(store.delete(&key, &tx(3), 5, &committed).unwrap());
+    store.log_wal_entry(&WalEntry::TransactionCommit { lsn: 6, transaction_id: 3 }).unwrap();
     let committed = HashSet::from([1, 3]);
     assert_eq!(store.get(&key, 0, &committed).unwrap(), None);
     assert!(store.scan_visible(0, &committed).unwrap().is_empty());

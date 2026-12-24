@@ -1,5 +1,8 @@
 use crate::core::common::OxidbError;
-use crate::core::storage::engine::{traits::VersionedValue, wal::WalEntry};
+use crate::core::storage::engine::{
+    traits::{append_delete, append_put, RowEvent},
+    wal::WalEntry,
+};
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek};
@@ -18,7 +21,7 @@ pub(super) struct RecoveredDecisions {
 /// Both passes read the same open file, capped at its original length. The engine
 /// appends WAL entries and unlinks the WAL at checkpoint; in-place edits are not supported.
 pub(super) fn replay_wal_into_cache(
-    cache: &mut HashMap<Vec<u8>, Vec<VersionedValue<Vec<u8>>>>,
+    cache: &mut HashMap<Vec<u8>, Vec<RowEvent<Vec<u8>>>>,
     wal_file_path: &Path,
     strict: bool,
 ) -> Result<RecoveredDecisions, OxidbError> {
@@ -41,7 +44,7 @@ pub(super) fn replay_wal_into_cache(
 /// Reuse the exact chronological two-pass decision replay for a read-only
 /// captured prefix. The historical file-store caller retains its old limits.
 fn replay_prefix_into_cache<R: Read + Seek>(
-    cache: &mut HashMap<Vec<u8>, Vec<VersionedValue<Vec<u8>>>>,
+    cache: &mut HashMap<Vec<u8>, Vec<RowEvent<Vec<u8>>>>,
     source: R,
     length: u64,
     strict: bool,
@@ -150,26 +153,10 @@ fn replay_prefix_into_cache<R: Read + Seek>(
             limits.map_or(1_000_000_000, |limits| limits.field_bytes),
         )? {
             WalEntry::Put { key, value, transaction_id, .. } if eligible(transaction_id) => {
-                let versions = cache.entry(key).or_default();
-                if transaction_id == 0 {
-                    versions.clear();
-                } else {
-                    expire_version(versions, transaction_id, &committed);
-                }
-                versions.push(VersionedValue {
-                    value,
-                    created_tx_id: transaction_id,
-                    expired_tx_id: None,
-                });
+                append_put(cache.entry(key).or_default(), transaction_id, value);
             }
             WalEntry::Delete { key, transaction_id, .. } if eligible(transaction_id) => {
-                if transaction_id == 0 {
-                    // Transaction zero is visible in every snapshot, including
-                    // those excluding an earlier nonzero expiration.
-                    cache.remove(&key);
-                } else if let Some(versions) = cache.get_mut(&key) {
-                    expire_version(versions, transaction_id, &committed);
-                }
+                append_delete(cache, &key, transaction_id);
             }
             _ => {}
         }
@@ -194,7 +181,7 @@ const OBSERVER_LIMITS: ObserverLimits =
 /// allocation and record count is bounded before materializing a cache.
 /// No storage writer, file checkpoint, log or lease is constructed.
 pub(crate) struct ObservedWal {
-    cache: HashMap<Vec<u8>, Vec<VersionedValue<Vec<u8>>>>,
+    cache: HashMap<Vec<u8>, Vec<RowEvent<Vec<u8>>>>,
     decisions: RecoveredDecisions,
 }
 
@@ -228,27 +215,12 @@ impl ObservedWal {
 
     pub(crate) fn visible_rows(&self) -> impl Iterator<Item = (&[u8], &[u8])> + Clone {
         self.cache.iter().filter_map(|(key, versions)| {
-            crate::core::storage::engine::traits::visible_version(
+            crate::core::storage::engine::traits::visible_value(
                 versions,
                 0,
                 &self.decisions.committed,
             )
             .map(|value| (key.as_slice(), value.as_slice()))
         })
-    }
-}
-
-fn expire_version(
-    versions: &mut [VersionedValue<Vec<u8>>],
-    transaction_id: u64,
-    committed: &HashSet<u64>,
-) {
-    if let Some(version) = versions.iter_mut().rev().find(|version| {
-        version.expired_tx_id.is_none()
-            && (version.created_tx_id == transaction_id
-                || version.created_tx_id == 0
-                || committed.contains(&version.created_tx_id))
-    }) {
-        version.expired_tx_id = Some(transaction_id);
     }
 }

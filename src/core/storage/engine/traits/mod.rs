@@ -5,29 +5,50 @@ use crate::core::common::OxidbError;
 use crate::core::transaction::Transaction;
 use std::collections::HashSet;
 
+/// One row mutation in physical append order. A delete is not a special
+/// value: an empty value remains a present row.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VersionedValue<V> {
-    pub value: V,
-    pub created_tx_id: u64, // Transaction ID that created this version
-    pub expired_tx_id: Option<u64>, // Transaction ID that "deleted" or superseded this version
-                            // None means it's currently the latest/valid for its creation cohort
+pub enum RowMutation<V> {
+    Put(V),
+    Delete,
 }
 
-/// Resolve the newest version visible to this reader. Transaction zero denotes
-/// legacy/autocommitted writes and always participates in the visible state.
-pub(crate) fn visible_version<'a, V>(
-    versions: &'a [VersionedValue<V>],
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RowEvent<V> {
+    pub transaction_id: u64,
+    pub mutation: RowMutation<V>,
+}
+
+impl<V> RowEvent<V> {
+    pub const fn put(transaction_id: u64, value: V) -> Self {
+        Self { transaction_id, mutation: RowMutation::Put(value) }
+    }
+
+    pub const fn delete(transaction_id: u64) -> Self {
+        Self { transaction_id, mutation: RowMutation::Delete }
+    }
+
+    pub const fn value(&self) -> Option<&V> {
+        match &self.mutation {
+            RowMutation::Put(value) => Some(value),
+            RowMutation::Delete => None,
+        }
+    }
+}
+
+/// The newest visible event determines the row, including absence. Never
+/// search through a visible tombstone for an earlier value.
+#[inline]
+pub(crate) fn visible_value<'a, V>(
+    events: &'a [RowEvent<V>],
     snapshot_id: u64,
     committed_ids: &HashSet<u64>,
 ) -> Option<&'a V> {
-    let visible = |id| transaction_visible(id, snapshot_id, committed_ids);
-    versions
+    events
         .iter()
         .rev()
-        .find(|version| {
-            visible(version.created_tx_id) && !version.expired_tx_id.is_some_and(visible)
-        })
-        .map(|version| &version.value)
+        .find(|event| transaction_visible(event.transaction_id, snapshot_id, committed_ids))
+        .and_then(RowEvent::value)
 }
 
 fn transaction_visible(id: u64, snapshot_id: u64, committed_ids: &HashSet<u64>) -> bool {
@@ -35,15 +56,14 @@ fn transaction_visible(id: u64, snapshot_id: u64, committed_ids: &HashSet<u64>) 
 }
 
 /// Transaction zero is visible to every reader, so a successful write is a
-/// permanent barrier across all earlier versions. Never destroy a pending
-/// creator or expiration: only the store's physical decisions are authority.
+/// permanent barrier. Only physical decisions authorize removing history.
 pub(crate) fn check_autocommit_barrier<V>(
-    versions: &[VersionedValue<V>],
+    events: &[RowEvent<V>],
     committed: &HashSet<u64>,
 ) -> Result<(), OxidbError> {
-    let decided = |id| id == 0 || committed.contains(&id);
-    if versions.iter().any(|version| {
-        !decided(version.created_tx_id) || version.expired_tx_id.is_some_and(|id| !decided(id))
+    if events.iter().any(|event| {
+        let id = event.transaction_id;
+        id != 0 && !committed.contains(&id)
     }) {
         return Err(OxidbError::LockConflict {
             message: "Cannot autocommit a key with an undecided writer".into(),
@@ -52,60 +72,64 @@ pub(crate) fn check_autocommit_barrier<V>(
     Ok(())
 }
 
-/// The legacy committed-set-only interface cannot distinguish an abandoned
-/// writer from an active writer. Require explicit rollback before reusing
-/// its row versions; never overwrite its still-undecided expiration.
+/// Read snapshots can select any committed-ID subset; a mutation must use
+/// the current retained row decisions, not assert that a foreign pending
+/// writer has committed. Overlapping nonzero PUTs retain their legacy
+/// admission, but DELETE cannot overwrite a conflicting row history.
 pub(crate) fn check_delete_conflicts<V>(
-    versions: &[VersionedValue<V>],
+    events: &[RowEvent<V>],
     transaction_id: u64,
     committed_ids: &HashSet<u64>,
+    physical_committed: &HashSet<u64>,
 ) -> Result<(), OxidbError> {
-    let visible = |id| transaction_visible(id, transaction_id, committed_ids);
-    if versions.iter().any(|version| {
-        !version.expired_tx_id.is_some_and(visible)
-            && (!visible(version.created_tx_id) || version.expired_tx_id.is_some())
+    if events.iter().any(|event| {
+        let id = event.transaction_id;
+        id != 0
+            && id != transaction_id
+            && (!physical_committed.contains(&id) || !committed_ids.contains(&id))
     }) {
         return Err(OxidbError::LockConflict {
-            message: "Cannot delete a key with an undecided writer".into(),
+            message: "Cannot delete a key with undecided or omitted row decisions".into(),
         });
     }
     Ok(())
 }
 
-/// Delete the logical row rather than merely its newest physical version.
-/// Call only after checking for conflicting writers, under the same store lock.
-pub(crate) fn expire_visible_versions<V>(
-    versions: &mut [VersionedValue<V>],
-    transaction_id: u64,
-    committed_ids: &HashSet<u64>,
-) -> bool {
-    let visible = |id| transaction_visible(id, transaction_id, committed_ids);
-    let mut deleted = false;
-    for version in versions.iter_mut().rev() {
-        if visible(version.created_tx_id) && version.expired_tx_id.is_none() {
-            version.expired_tx_id = Some(transaction_id);
-            deleted = true;
-        }
+/// Apply the same already-admitted PUT to live and replayed row history.
+#[inline]
+pub(crate) fn append_put<V>(events: &mut Vec<RowEvent<V>>, transaction_id: u64, value: V) {
+    if transaction_id == 0 {
+        events.clear();
     }
-    deleted
+    events.push(RowEvent::put(transaction_id, value));
 }
 
-/// Retire aborted writes and expirations after a definitive rollback.
-pub(crate) fn discard_aborted_versions<K, V>(
-    rows: &mut std::collections::HashMap<K, Vec<VersionedValue<V>>>,
+/// Apply the same already-admitted DELETE to live and replayed row history.
+/// Without any earlier events absence requires no tombstone. A nonzero
+/// delete of retained history must be recorded even when currently absent.
+pub(crate) fn append_delete<K: Eq + std::hash::Hash, V>(
+    rows: &mut std::collections::HashMap<K, Vec<RowEvent<V>>>,
+    key: &K,
     transaction_id: u64,
 ) {
-    rows.retain(|_, versions| {
-        versions.retain_mut(|version| {
-            if version.created_tx_id == transaction_id {
-                return false;
-            }
-            if version.expired_tx_id == Some(transaction_id) {
-                version.expired_tx_id = None;
-            }
-            true
-        });
-        !versions.is_empty()
+    if transaction_id == 0 {
+        rows.remove(key);
+    } else if let Some(events) = rows.get_mut(key) {
+        if !events.is_empty() {
+            events.push(RowEvent::delete(transaction_id));
+        }
+    }
+}
+
+/// Rollback removes only the events belonging to the aborted transaction.
+/// Other transaction histories have never been mutated by its operations.
+pub(crate) fn discard_aborted_events<K, V>(
+    rows: &mut std::collections::HashMap<K, Vec<RowEvent<V>>>,
+    transaction_id: u64,
+) {
+    rows.retain(|_, events| {
+        events.retain(|event| event.transaction_id != transaction_id);
+        !events.is_empty()
     });
 }
 
@@ -123,17 +147,17 @@ pub enum GcHorizon {
     Quiescent,
 }
 
-/// Reclaim terminal, universally invisible row versions. While quiescent,
-/// also discard superseded versions of a completely decided row; the current
-/// committed view is then the only eligible starting point. An unresolved
-/// decision can still be committed or rolled back, regardless of its ID.
-pub(crate) fn reclaim_obsolete_versions<K, V>(
-    rows: &mut std::collections::HashMap<K, Vec<VersionedValue<V>>>,
+/// Only a settled same-creator predecessor can be removed while older
+/// readers remain eligible. A fully decided quiescent row needs at most its
+/// newest value; a terminal tombstone can then remove the whole row.
+pub(crate) fn reclaim_obsolete_events<K, V>(
+    rows: &mut std::collections::HashMap<K, Vec<RowEvent<V>>>,
     horizon: GcHorizon,
     committed: impl Fn(u64) -> bool,
 ) {
-    // Adjacent expired rows often share a terminal decision (e.g. a SQL
-    // multi-row delete). Both decision sets are immutable for this scope.
+    if rows.is_empty() {
+        return;
+    }
     let mut last_decision = None;
     let mut settled = |id| {
         if id == 0 {
@@ -148,55 +172,100 @@ pub(crate) fn reclaim_obsolete_versions<K, V>(
         last_decision = Some((id, result));
         result
     };
-    rows.retain(|_, versions| {
-        if horizon == GcHorizon::Quiescent && versions.len() > 1 {
-            // A pending creator or expiration can change the visible row on
-            // commit/rollback. An incomplete supplied decision set likewise
-            // cannot authorize discarding older unexpired versions.
-            let mut latest = None;
-            let all_settled = versions.iter().enumerate().rev().all(|(index, version)| {
-                if !settled(version.created_tx_id)
-                    || version.expired_tx_id.is_some_and(|id| !settled(id))
-                {
+    // The usual append order has nondecreasing IDs. Interleaved nearby IDs
+    // can reuse one register; small sparse cohorts use bounded inline storage.
+    // Only larger sparse cohorts need a lazily allocated scratch set.
+    let mut sparse_seen: Option<HashSet<u64>> = None;
+    rows.retain(|_, events| {
+        if events.is_empty() {
+            return false;
+        }
+        if horizon == GcHorizon::Quiescent {
+            if events.len() == 1 {
+                let event = &events[0];
+                return event.value().is_some() || !settled(event.transaction_id);
+            }
+            if events.iter().all(|event| settled(event.transaction_id)) {
+                let last = events.len() - 1;
+                if events[last].value().is_none() {
                     return false;
                 }
-                if latest.is_none() && version.expired_tx_id.is_none() {
-                    latest = Some(index);
+                events.swap(0, last);
+                events.truncate(1);
+                const REUSABLE_EVENT_CAPACITY: usize = 4;
+                if events.capacity() > REUSABLE_EVENT_CAPACITY {
+                    events.shrink_to(REUSABLE_EVENT_CAPACITY);
                 }
-                true
-            });
-            if all_settled {
-                if let Some(index) = latest {
-                    versions.swap(0, index);
-                    versions.truncate(1);
-                    // Keep a small reusable buffer for the next updates, but
-                    // do not retain a history-sized metadata allocation.
-                    const REUSABLE_VERSION_CAPACITY: usize = 4;
-                    if versions.capacity() > REUSABLE_VERSION_CAPACITY {
-                        versions.shrink_to(REUSABLE_VERSION_CAPACITY);
-                    }
-                    return true;
-                }
-                return false;
+                return true;
             }
         }
-        versions.retain(|version| {
-            let Some(expirer) = version.expired_tx_id else {
-                return true;
-            };
-            // Transaction zero is visible to all snapshots. A version whose
-            // creator also expired it can never satisfy the visibility test.
-            // Other expirations may still be absent from a frozen reader.
-            if horizon == GcHorizon::ReadersMayBeActive
-                && expirer != 0
-                && expirer != version.created_tx_id
-            {
-                return true;
+        // Strict ascending IDs are unique; no visibility or allocation
+        // work is needed. Adjacent duplicates can be removed in-place
+        // without scratch. Preserve all pending cohorts until decision.
+        if !events.windows(2).any(|w| w[0].transaction_id >= w[1].transaction_id) {
+            return true;
+        }
+        if events.windows(2).all(|w| w[0].transaction_id <= w[1].transaction_id) {
+            events.dedup_by(|later, earlier| {
+                if later.transaction_id == earlier.transaction_id && settled(later.transaction_id) {
+                    std::mem::swap(later, earlier);
+                    true
+                } else {
+                    false
+                }
+            });
+        } else {
+            let first = events[0].transaction_id;
+            let (min, max) = events.iter().fold((first, first), |(min, max), event| {
+                (min.min(event.transaction_id), max.max(event.transaction_id))
+            });
+            events.reverse();
+            if max - min < u64::from(u64::BITS) {
+                let mut seen = 0_u64;
+                events.retain(|event| {
+                    let id = event.transaction_id;
+                    if !settled(id) {
+                        return true;
+                    }
+                    let bit = 1_u64 << (id - min);
+                    let newest = seen & bit == 0;
+                    seen |= bit;
+                    newest
+                });
+            } else {
+                // Sparse IDs need exact identity comparisons, not just a
+                // modulo bitmap. Keep common small cohorts on the stack;
+                // linear search is bounded by 32 IDs, regardless of history
+                // length. Spill once to reusable per-collection scratch.
+                const INLINE_IDS: usize = 32;
+                let mut inline = [0_u64; INLINE_IDS];
+                let mut count = 0;
+                let mut spilled = false;
+                events.retain(|event| {
+                    let id = event.transaction_id;
+                    let newest = if spilled {
+                        sparse_seen.as_mut().expect("initialized on spill").insert(id)
+                    } else if inline[..count].contains(&id) {
+                        false
+                    } else if count < INLINE_IDS {
+                        inline[count] = id;
+                        count += 1;
+                        true
+                    } else {
+                        let seen = sparse_seen.get_or_insert_with(HashSet::new);
+                        seen.clear();
+                        seen.extend(inline);
+                        spilled = true;
+                        seen.insert(id)
+                    };
+                    // Only duplicates need an authoritative decision lookup;
+                    // the newest event always remains, even when pending.
+                    newest || !settled(id)
+                });
             }
-            !settled(version.created_tx_id)
-                || (expirer != version.created_tx_id && !settled(expirer))
-        });
-        !versions.is_empty()
+            events.reverse();
+        }
+        true
     });
 }
 
@@ -217,6 +286,9 @@ pub trait KeyValueStore<K, V>: Send + Sync + 'static {
 
     /// Retrieves the value associated with a key.
     /// Returns `Ok(Some(value))` if the key exists, `Ok(None)` otherwise.
+    /// Any supplied subset of committed IDs is a valid read view within
+    /// the retained history and reader horizon, not necessarily a prefix.
+    /// The most recent visible mutation in append order determines presence.
     fn get(
         &self,
         key: &K,
@@ -229,6 +301,9 @@ pub trait KeyValueStore<K, V>: Send + Sync + 'static {
     /// A legacy transaction-zero delete is globally visible even if the most
     /// recent physically committed state is already absent. Its result uses
     /// that state (not an older supplied snapshot), and undecided writes conflict.
+    /// Nonzero deletion requires actual committed and supplied current row
+    /// decisions (or its own transaction); a forged or stale mutation view
+    /// cannot authorize deleting another transaction's history.
     fn delete(
         &mut self,
         key: &K,
@@ -258,7 +333,7 @@ pub trait KeyValueStore<K, V>: Send + Sync + 'static {
     /// Failed admission must not publish or checkpoint the input database.
     fn preserve_original_on_failed_open(&mut self) {}
     /// Whether explicit decisions retire nonzero transaction versions and
-    /// rollback discards all versions/expirations of that transaction in
+    /// rollback discards all row events of that transaction in
     /// memory before returning success. For persistent stores, successful
     /// decisions must also be recoverable according to their durable WAL.
     /// An append-only/no-op marker implementation must leave this false.

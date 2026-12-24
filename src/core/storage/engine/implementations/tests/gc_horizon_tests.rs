@@ -1,15 +1,15 @@
 use crate::core::common::types::TransactionId;
 use crate::core::storage::engine::{
     implementations::{InMemoryKvStore, SimpleFileKvStore},
-    traits::{GcHorizon, KeyValueStore, VersionedValue},
+    traits::{GcHorizon, KeyValueStore, RowEvent},
     wal::WalEntry,
 };
 use crate::core::transaction::Transaction;
 use std::collections::HashSet;
 
-fn retained(versions: Option<&Vec<VersionedValue<Vec<u8>>>>) -> (usize, usize) {
+fn retained(versions: Option<&Vec<RowEvent<Vec<u8>>>>) -> (usize, usize) {
     versions.map_or((0, 0), |versions| {
-        (versions.len(), versions.iter().map(|v| v.value.capacity()).sum())
+        (versions.len(), versions.iter().filter_map(RowEvent::value).map(Vec::capacity).sum())
     })
 }
 
@@ -28,7 +28,7 @@ fn qualify<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
     assert_eq!(store.get(&key, 2, &frozen).unwrap(), Some(payload.clone()));
     // A falsely reported commit is not a durable/in-memory terminal marker.
     store.gc(GcHorizon::Quiescent, &committed).unwrap();
-    assert_eq!(retained(&store, &key), (1, 65536));
+    assert_eq!(retained(&store, &key), (2, 65536));
     assert_eq!(store.get(&key, 2, &frozen).unwrap(), Some(payload.clone()));
     store.log_wal_entry(&WalEntry::TransactionCommit { lsn: 3, transaction_id: 1 }).unwrap();
 
@@ -38,7 +38,7 @@ fn qualify<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
     assert_eq!(store.scan_visible(2, &frozen).unwrap(), vec![(key.clone(), payload.clone())]);
     assert_eq!(store.get(&key, 0, &committed).unwrap(), None);
     store.gc(GcHorizon::ReadersMayBeActive, &committed).unwrap();
-    assert_eq!(retained(&store, &key), (1, 65536));
+    assert_eq!(retained(&store, &key), (2, 65536));
     assert_eq!(store.get(&key, 2, &frozen).unwrap(), Some(payload.clone()));
     assert_eq!(store.scan_visible(2, &frozen).unwrap(), vec![(key.clone(), payload.clone())]);
     unchanged_storage(&store);
@@ -46,7 +46,7 @@ fn qualify<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
     // Reader 2 has released its snapshot. An incomplete supplied commit set
     // is still insufficient to reclaim, even when the caller is idle.
     store.gc(GcHorizon::Quiescent, &frozen).unwrap();
-    assert_eq!(retained(&store, &key), (1, 65536));
+    assert_eq!(retained(&store, &key), (2, 65536));
     store.gc(GcHorizon::Quiescent, &committed).unwrap();
     assert_eq!(retained(&store, &key), (0, 0));
     assert_eq!(store.get(&key, 0, &committed).unwrap(), None);
@@ -67,14 +67,14 @@ fn qualify<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
     store.put(key.clone(), vec![5; 65536], &tx(4), 8).unwrap();
     store.log_wal_entry(&WalEntry::TransactionCommit { lsn: 9, transaction_id: 4 }).unwrap();
     let current = HashSet::from([1, 4]);
-    // Same creator/expirer is invisible to both old and new snapshots.
+    // Earlier events from the same committed creator are universally masked.
     store.gc(GcHorizon::ReadersMayBeActive, &current).unwrap();
     assert_eq!(retained(&store, &key), (1, 65536));
     assert_eq!(store.get(&key, 0, &current).unwrap(), Some(vec![5; 65536]));
     assert_eq!(store.get(&key, 0, &committed).unwrap(), None);
     assert!(store.delete(&key, &tx(5), 10, &current).unwrap());
     store.gc(GcHorizon::ReadersMayBeActive, &current).unwrap();
-    assert_eq!(retained(&store, &key), (1, 65536));
+    assert_eq!(retained(&store, &key), (2, 65536));
     store.log_wal_entry(&WalEntry::TransactionRollback { lsn: 11, transaction_id: 5 }).unwrap();
     assert_eq!(store.get(&key, 0, &current).unwrap(), Some(vec![5; 65536]));
 
@@ -124,7 +124,7 @@ fn memory_quiescent_gc_compacts_terminal_history_restored_by_interleaved_rollbac
     store.log_wal_entry(&WalEntry::TransactionRollback { lsn: 4, transaction_id: 1 }).unwrap();
     store.log_wal_entry(&WalEntry::TransactionCommit { lsn: 5, transaction_id: 2 }).unwrap();
     assert_eq!(store.data[&key].len(), 2);
-    assert!(store.data[&key].iter().all(|version| version.expired_tx_id.is_none()));
+    assert!(store.data[&key].iter().all(|event| event.value().is_some()));
     store.gc(GcHorizon::ReadersMayBeActive, &current).unwrap();
     assert_eq!(store.get(&key, 3, &frozen).unwrap(), Some(b"A".to_vec()));
     assert_eq!(store.get(&key, 0, &current).unwrap(), Some(b"C".to_vec()));

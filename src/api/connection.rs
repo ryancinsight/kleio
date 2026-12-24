@@ -741,7 +741,7 @@ mod tests {
         assert_eq!(cache_count(&conn), before);
         drop(weak);
         assert!(matches!(conn.executor.handle_vacuum().unwrap(), ExecutionResult::Success));
-        assert_eq!(cache_count(&conn), before - 1);
+        assert_eq!(cache_count(&conn), before - 2);
         assert_eq!(std::fs::read(&wal_path).unwrap(), wal_before);
         assert_eq!(index_bytes(&indexes), indexes_before);
         assert!(conn.query_all("SELECT id FROM records WHERE name='gone'").unwrap().is_empty());

@@ -1,7 +1,7 @@
 use crate::core::common::serialization::deserialize_bounded_bytes;
 use crate::core::common::traits::DataSerializer;
 use crate::core::common::OxidbError; // Changed
-use crate::core::storage::engine::traits::{visible_version, VersionedValue};
+use crate::core::storage::engine::traits::{visible_value, RowEvent};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{rename, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Read, Write};
@@ -14,7 +14,7 @@ use crate::core::storage::engine::wal::WalWriter;
 pub(super) fn load_data_from_disk(
     file_path: &Path,
     _wal_path: &Path, // Kept for signature compatibility if needed, but not used directly here
-    cache: &mut HashMap<Vec<u8>, Vec<VersionedValue<Vec<u8>>>>,
+    cache: &mut HashMap<Vec<u8>, Vec<RowEvent<Vec<u8>>>>,
 ) -> Result<(), OxidbError> {
     // Changed
     let temp_file_path = file_path.with_extension("tmp");
@@ -57,7 +57,7 @@ pub(super) fn load_data_from_disk(
 /// file, and reject duplicate checkpoint keys before materializing rows.
 pub(super) fn load_sql_data_from_disk(
     file_path: &Path,
-    cache: &mut HashMap<Vec<u8>, Vec<VersionedValue<Vec<u8>>>>,
+    cache: &mut HashMap<Vec<u8>, Vec<RowEvent<Vec<u8>>>>,
 ) -> Result<(), OxidbError> {
     match std::fs::symlink_metadata(file_path.with_extension("tmp")) {
         Ok(_) => {
@@ -78,10 +78,7 @@ pub(super) fn load_sql_data_from_disk(
         Err(e) => return Err(e.into()),
     }
     read_snapshot_pairs(BufReader::new(File::open(file_path)?), 1_000_000_000, |key, value| {
-        if cache
-            .insert(key, vec![VersionedValue { value, created_tx_id: 0, expired_tx_id: None }])
-            .is_some()
-        {
+        if cache.insert(key, vec![RowEvent::put(0, value)]).is_some() {
             return Err(OxidbError::Storage("Duplicate legacy SQL checkpoint key".into()));
         }
         Ok(())
@@ -90,7 +87,7 @@ pub(super) fn load_sql_data_from_disk(
 /// Reads key-value pairs from the specified file path into the cache.
 /// Assumes data is version 0 (base version).
 fn read_data_into_cache_internal(
-    cache: &mut HashMap<Vec<u8>, Vec<VersionedValue<Vec<u8>>>>,
+    cache: &mut HashMap<Vec<u8>, Vec<RowEvent<Vec<u8>>>>,
     file_to_load: &Path,
 ) -> Result<(), OxidbError> {
     // Changed
@@ -102,7 +99,7 @@ fn read_data_into_cache_internal(
     };
 
     read_snapshot_pairs(BufReader::new(file), 1_000_000_000, |key, value| {
-        cache.insert(key, vec![VersionedValue { value, created_tx_id: 0, expired_tx_id: None }]);
+        cache.insert(key, vec![RowEvent::put(0, value)]);
         Ok(())
     })
 }
@@ -178,7 +175,7 @@ pub(super) fn read_reviewed_snapshot(path: &Path) -> Result<Vec<(Vec<u8>, Vec<u8
 /// Saves the current in-memory cache to disk and clears the WAL.
 pub(super) fn save_data_to_disk(
     file_path: &Path,
-    cache: &HashMap<Vec<u8>, Vec<VersionedValue<Vec<u8>>>>,
+    cache: &HashMap<Vec<u8>, Vec<RowEvent<Vec<u8>>>>,
     committed_ids: &HashSet<u64>,
     restart_log: bool,
 ) -> Result<(), OxidbError> {
@@ -199,7 +196,7 @@ pub(super) fn save_data_to_disk(
     let mut writer = BufWriter::new(temp_file);
 
     for (key, versions) in cache {
-        if let Some(value_bytes) = visible_version(versions, 0, committed_ids) {
+        if let Some(value_bytes) = visible_value(versions, 0, committed_ids) {
             // If a live version was found, serialize the key and that version's value.
             <Vec<u8> as DataSerializer<Vec<u8>>>::serialize(key, &mut writer)
                 .map_err(|e| OxidbError::Storage(format!("Failed to serialize key: {e}")))?;

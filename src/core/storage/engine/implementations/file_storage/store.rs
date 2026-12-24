@@ -1,6 +1,6 @@
 use crate::core::storage::engine::traits::{
-    check_autocommit_barrier, check_delete_conflicts, discard_aborted_versions,
-    expire_visible_versions, reclaim_obsolete_versions, visible_version, GcHorizon,
+    append_delete, append_put, check_autocommit_barrier, check_delete_conflicts,
+    discard_aborted_events, reclaim_obsolete_events, visible_value, GcHorizon,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use crate::core::common::types::Lsn; // Added Lsn
 use crate::core::common::OxidbError;
 use crate::core::storage::engine::lease::WriterLease;
-use crate::core::storage::engine::traits::{KeyValueStore, VersionedValue};
+use crate::core::storage::engine::traits::{KeyValueStore, RowEvent};
 use crate::core::storage::engine::wal::WalWriter;
 use crate::core::transaction::Transaction;
 use std::collections::HashSet;
@@ -36,13 +36,12 @@ use super::recovery; // For replay_wal_into_cache (will be pub(super))
 #[derive(Debug)]
 pub struct SimpleFileKvStore {
     pub(super) file_path: PathBuf, // Made pub(super) for access from persistence/recovery
-    pub(super) cache: HashMap<Vec<u8>, Vec<VersionedValue<Vec<u8>>>>, // pub(super)
+    pub(super) cache: HashMap<Vec<u8>, Vec<RowEvent<Vec<u8>>>>, // pub(super)
     pub(super) wal_writer: WalWriter, // pub(super)
     committed: HashSet<u64>,
     retired_uncommitted: HashSet<u64>,
     wal_healthy: AtomicBool,
     next_recovered_lsn: u64,
-    highest_wal_tx_id: u64,
     lease: Option<WriterLease>,
     preserve_on_drop: bool,
 }
@@ -65,7 +64,7 @@ impl SimpleFileKvStore {
         committed_ids: &'a HashSet<u64>,
     ) -> impl Iterator<Item = (&'a Vec<u8>, &'a Vec<u8>)> + Clone + 'a {
         self.cache.iter().filter_map(move |(key, versions)| {
-            visible_version(versions, snapshot_id, committed_ids).map(|value| (key, value))
+            visible_value(versions, snapshot_id, committed_ids).map(|value| (key, value))
         })
     }
     /// Creates a new `SimpleFileKvStore` instance.
@@ -108,13 +107,6 @@ impl SimpleFileKvStore {
             persistence::load_data_from_disk(&path_buf, wal_file_path, &mut cache)?;
         }
         let recovered = recovery::replay_wal_into_cache(&mut cache, wal_file_path, strict)?;
-        let highest_wal_tx_id = recovered
-            .committed
-            .iter()
-            .chain(&recovered.retired_uncommitted)
-            .copied()
-            .max()
-            .unwrap_or(0);
 
         Ok(Self {
             file_path: path_buf,
@@ -124,7 +116,6 @@ impl SimpleFileKvStore {
             retired_uncommitted: recovered.retired_uncommitted,
             wal_healthy: AtomicBool::new(!recovered.invalid_tail),
             next_recovered_lsn: recovered.next_lsn,
-            highest_wal_tx_id,
             lease: None,
             preserve_on_drop: false,
         })
@@ -192,7 +183,7 @@ impl SimpleFileKvStore {
             || !observed.visible_rows().all(|(key, value)| {
                 self.cache
                     .get(key)
-                    .and_then(|versions| visible_version(versions, 0, &self.committed))
+                    .and_then(|versions| visible_value(versions, 0, &self.committed))
                     .is_some_and(|actual| actual.as_slice() == value)
             })
         {
@@ -224,10 +215,7 @@ impl SimpleFileKvStore {
             ));
         }
         let committed = |id| id == 0 || self.committed.contains(&id);
-        if self.cache.values().flatten().any(|version| {
-            !committed(version.created_tx_id)
-                || version.expired_tx_id.is_some_and(|id| !committed(id))
-        }) {
+        if self.cache.values().flatten().any(|event| !committed(event.transaction_id)) {
             return Err(OxidbError::Transaction(
                 "Cannot checkpoint while physical transaction decisions are pending".into(),
             ));
@@ -294,7 +282,6 @@ impl SimpleFileKvStore {
             self.wal_healthy.store(false, Ordering::Release);
             return Err(error);
         }
-        self.highest_wal_tx_id = self.highest_wal_tx_id.max(transaction_id);
         if self.lease.is_some() {
             self.next_recovered_lsn = lsn + 1;
         }
@@ -302,18 +289,17 @@ impl SimpleFileKvStore {
     }
 
     #[cfg(test)]
-    pub(crate) fn decision_capacity_for_test(&self) -> (usize, usize, usize, usize, u64) {
+    pub(crate) fn decision_capacity_for_test(&self) -> (usize, usize, usize, usize) {
         (
             self.committed.len(),
             self.committed.capacity(),
             self.retired_uncommitted.len(),
             self.retired_uncommitted.capacity(),
-            self.highest_wal_tx_id,
         )
     }
 
     #[cfg(test)]
-    pub(crate) fn get_cache_for_test(&self) -> &HashMap<Vec<u8>, Vec<VersionedValue<Vec<u8>>>> {
+    pub(crate) fn get_cache_for_test(&self) -> &HashMap<Vec<u8>, Vec<RowEvent<Vec<u8>>>> {
         &self.cache
     }
 
@@ -321,8 +307,8 @@ impl SimpleFileKvStore {
     pub(crate) fn replace_cache_entry_for_test(
         &mut self,
         key: Vec<u8>,
-        versions: Vec<VersionedValue<Vec<u8>>>,
-    ) -> Option<Vec<VersionedValue<Vec<u8>>>> {
+        versions: Vec<RowEvent<Vec<u8>>>,
+    ) -> Option<Vec<RowEvent<Vec<u8>>>> {
         self.cache.insert(key, versions)
     }
 
@@ -330,7 +316,7 @@ impl SimpleFileKvStore {
     pub(crate) fn get_cache_entry_for_test(
         &self,
         key: &Vec<u8>,
-    ) -> Option<&Vec<VersionedValue<Vec<u8>>>> {
+    ) -> Option<&Vec<RowEvent<Vec<u8>>>> {
         self.cache.get(key)
     }
 }
@@ -344,10 +330,6 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
         lsn: Lsn, // Added lsn parameter
     ) -> Result<(), OxidbError> {
         let id = transaction.id.0;
-        // An ID above every successful physical WAL event cannot have any
-        // previous version in the cache. Nonmonotonic and interleaved legacy
-        // writers retain the original reverse search.
-        let first_use = id > self.highest_wal_tx_id;
         if id == 0 {
             if let Some(versions) = self.cache.get(&key) {
                 check_autocommit_barrier(versions, &self.committed)?;
@@ -361,19 +343,7 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
         };
         self.append_wal(&wal_entry)?;
 
-        let versions = self.cache.entry(key.clone()).or_default();
-        if id == 0 {
-            // Every snapshot sees the replacement; the old payloads can go.
-            versions.clear();
-        } else if !first_use {
-            for version in versions.iter_mut().rev() {
-                if version.created_tx_id == id && version.expired_tx_id.is_none() {
-                    version.expired_tx_id = Some(id);
-                    break;
-                }
-            }
-        }
-        versions.push(VersionedValue { value, created_tx_id: id, expired_tx_id: None });
+        append_put(self.cache.entry(key).or_default(), id, value);
 
         Ok(())
     }
@@ -397,7 +367,7 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
         Ok(self
             .cache
             .get(key)
-            .and_then(|versions| visible_version(versions, snapshot_id, committed_ids)))
+            .and_then(|versions| visible_value(versions, snapshot_id, committed_ids)))
     }
 
     fn delete(
@@ -408,15 +378,17 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
         committed_ids: &HashSet<u64>, // Added committed_ids
     ) -> Result<bool, OxidbError> {
         let id = transaction.id.0;
-        let mut was_present = false;
-        if let Some(versions) = self.cache.get(key) {
+        let was_present = if let Some(events) = self.cache.get(key) {
             if id == 0 {
-                check_autocommit_barrier(versions, &self.committed)?;
-                was_present = visible_version(versions, 0, &self.committed).is_some();
+                check_autocommit_barrier(events, &self.committed)?;
+                visible_value(events, 0, &self.committed).is_some()
             } else {
-                check_delete_conflicts(versions, id, committed_ids)?;
+                check_delete_conflicts(events, id, committed_ids, &self.committed)?;
+                visible_value(events, id, committed_ids).is_some()
             }
-        }
+        } else {
+            false
+        };
         let wal_entry = crate::core::storage::engine::wal::WalEntry::Delete {
             lsn,
             transaction_id: id,
@@ -424,15 +396,8 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
         };
         self.append_wal(&wal_entry)?;
 
-        if id == 0 {
-            // Even an already-absent row can contain versions seen by old readers.
-            self.cache.remove(key);
-            return Ok(was_present);
-        }
-        Ok(self
-            .cache
-            .get_mut(key)
-            .is_some_and(|versions| expire_visible_versions(versions, id, committed_ids)))
+        append_delete(&mut self.cache, key, id);
+        Ok(was_present)
     }
 
     #[inline]
@@ -486,7 +451,7 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
             }
             WalEntry::TransactionRollback { transaction_id, .. } if *transaction_id != 0 => {
                 self.retired_uncommitted.insert(*transaction_id);
-                discard_aborted_versions(&mut self.cache, *transaction_id);
+                discard_aborted_events(&mut self.cache, *transaction_id);
             }
             _ => {}
         }
@@ -500,7 +465,7 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
             ));
         }
         let committed = &self.committed;
-        reclaim_obsolete_versions(&mut self.cache, horizon, |id| {
+        reclaim_obsolete_events(&mut self.cache, horizon, |id| {
             committed.contains(&id) && committed_ids.contains(&id)
         });
         Ok(())
@@ -511,19 +476,13 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
         Vec<u8>: Clone, // K: Clone
         Vec<u8>: Clone, // V: Clone
     {
-        let mut results = Vec::new();
-        for (key, versions) in &self.cache {
-            // Find the latest, non-expired version for this key.
-            // This mimics the logic in `get` for snapshot_id = 0 (non-transactional read).
-            for version in versions.iter().rev() {
-                if version.expired_tx_id.is_none() {
-                    // This is the latest live version of the key.
-                    results.push((key.clone(), version.value.clone()));
-                    break; // Move to the next key
-                }
-            }
-        }
-        Ok(results)
+        Ok(self
+            .cache
+            .iter()
+            .filter_map(|(key, events)| {
+                events.last().and_then(RowEvent::value).map(|value| (key.clone(), value.clone()))
+            })
+            .collect())
     }
 
     fn borrowed_visible_rows<'a>(
