@@ -499,18 +499,28 @@ impl Iterator for JsonPathIterator<'_> {
     }
 }
 
-/// Wrapper for VectorData that implements Hash and Eq
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// A vector ordered by dimension and then by its elements as [`OrderedFloat`]s.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HashableVectorData(pub VectorData);
+
+impl HashableVectorData {
+    fn elements(&self) -> impl Iterator<Item = OrderedFloat> + '_ {
+        self.0.data.iter().map(|&value| OrderedFloat(value.into()))
+    }
+}
+
+impl PartialEq for HashableVectorData {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
 
 impl Eq for HashableVectorData {}
 
 impl std::hash::Hash for HashableVectorData {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.0.dimension.hash(state);
-        for &val in &self.0.data {
-            val.to_bits().hash(state);
-        }
+        self.elements().for_each(|value| value.hash(state));
     }
 }
 
@@ -522,20 +532,7 @@ impl PartialOrd for HashableVectorData {
 
 impl Ord for HashableVectorData {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        match self.0.dimension.cmp(&other.0.dimension) {
-            std::cmp::Ordering::Equal => {
-                // Compare data vectors element by element
-                for (a, b) in self.0.data.iter().zip(other.0.data.iter()) {
-                    match a.partial_cmp(b) {
-                        Some(std::cmp::Ordering::Equal) => {}
-                        Some(ord) => return ord,
-                        None => return std::cmp::Ordering::Equal, // Handle NaN
-                    }
-                }
-                self.0.data.len().cmp(&other.0.data.len())
-            }
-            ord => ord,
-        }
+        self.0.dimension.cmp(&other.0.dimension).then_with(|| self.elements().cmp(other.elements()))
     }
 }
 
@@ -1142,6 +1139,30 @@ mod ordered_float_tests {
                 assert_eq!(distinct, if rank_a == rank_b { 1 } else { 2 }, "{a:?} and {b:?}");
             }
         }
+    }
+
+    #[test]
+    fn vectors_follow_the_order_of_their_elements() {
+        let vector = |data: &[f32]| {
+            super::HashableVectorData(super::VectorData {
+                dimension: data.len() as u32,
+                data: data.to_vec(),
+            })
+        };
+        let ascending = [
+            vector(&[9.0]),
+            vector(&[0.0, 1.0]),
+            vector(&[0.0, f32::NAN]),
+            vector(&[1.0, 0.0]),
+            vector(&[f32::NAN, 0.0]),
+        ];
+        for (i, a) in ascending.iter().enumerate() {
+            for (j, b) in ascending.iter().enumerate() {
+                assert_eq!(a.cmp(b), i.cmp(&j), "{a:?} and {b:?}");
+                assert_eq!(a == b, i == j);
+            }
+        }
+        assert_eq!(HashSet::from([vector(&[0.0]), vector(&[-0.0])]).len(), 1);
     }
 
     #[test]

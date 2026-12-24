@@ -26,11 +26,23 @@ pub struct AcidTransactionManager {
     active_transactions: Arc<RwLock<HashMap<TransactionId, TransactionMetadata>>>,
 }
 
-/// Metadata for active transactions
+/// Who may act on a transaction. Every change happens under the write lock of
+/// `active_transactions`, so exactly one caller decides how it ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Phase {
+    /// Takes locks and modifications, and may commit or abort.
+    Active,
+    /// One caller is committing it or undoing its modifications.
+    Ending,
+    /// A commit or an undo failed. Only an abort may continue.
+    MustAbort,
+}
+
 #[derive(Debug, Clone)]
 struct TransactionMetadata {
-    pub modifications: Vec<Modification>,
-    pub isolation_level: IsolationLevel,
+    phase: Phase,
+    modifications: Vec<Modification>,
+    isolation_level: IsolationLevel,
 }
 
 /// Types of modifications for rollback
@@ -77,7 +89,11 @@ impl AcidTransactionManager {
         let tx_id = transaction.id;
 
         // Record transaction metadata
-        let metadata = TransactionMetadata { modifications: Vec::new(), isolation_level };
+        let metadata = TransactionMetadata {
+            phase: Phase::Active,
+            modifications: Vec::new(),
+            isolation_level,
+        };
 
         self.active_transactions.write().unwrap().insert(tx_id, metadata);
 
@@ -95,10 +111,10 @@ impl AcidTransactionManager {
     ) -> Result<(), OxidbError> {
         // Serialize the active-state check and grant with lock release at finish.
         let mut lock_manager = self.lock_manager.lock().unwrap();
-        if !self.active_transactions.read().unwrap().contains_key(&tx_id) {
-            return Err(OxidbError::TransactionNotFound(format!(
-                "Transaction {tx_id:?} not found"
-            )));
+        if self.active_transactions.read().unwrap().get(&tx_id).map(|metadata| metadata.phase)
+            != Some(Phase::Active)
+        {
+            return Err(not_active(tx_id));
         }
         lock_manager.acquire_lock(tx_id.0, &resource.as_bytes().to_vec(), lock_mode)
     }
@@ -114,71 +130,65 @@ impl AcidTransactionManager {
             .write()
             .unwrap()
             .get_mut(&tx_id)
-            .ok_or_else(|| {
-                OxidbError::TransactionNotFound(format!("Transaction {tx_id:?} not found"))
-            })?
+            .filter(|metadata| metadata.phase == Phase::Active)
+            .ok_or_else(|| not_active(tx_id))?
             .modifications
             .push(modification);
         Ok(())
     }
 
-    /// Commit a transaction through the write-ahead log and release its locks
+    /// Commit a transaction through the write-ahead log and release its locks.
+    ///
+    /// # Errors
+    /// If the log write fails, the transaction keeps its locks and
+    /// modifications, and only [`Self::abort_transaction`] can end it.
     pub fn commit_transaction(&self, tx_id: TransactionId) -> Result<(), OxidbError> {
-        if !self.active_transactions.read().unwrap().contains_key(&tx_id) {
-            return Err(OxidbError::TransactionNotFound(format!(
-                "Transaction {tx_id:?} not found"
-            )));
-        }
-
-        // Commit the transaction
+        let ending = self.claim(tx_id, &[Phase::Active])?;
         let mut tx_manager = self.transaction_manager.lock().unwrap();
         tx_manager
             .commit_transaction_by_id(tx_id)
             .map_err(|e| OxidbError::Transaction(format!("Failed to commit transaction: {e}")))?;
-
-        self.finish_lock_ownership(tx_id);
-
+        ending.finish();
         Ok(())
     }
 
     /// Abort a transaction: undo its modifications, newest first, then log the
     /// decision and release its locks.
     ///
-    /// This manager holds no rows, so `undo` must restore each one. The locks
-    /// stay held until the last is restored, and no other transaction sees an
-    /// aborted change.
+    /// This manager holds no rows, so `undo` must restore each one. From the
+    /// first undo to the last, the locks stay held and every other call that
+    /// would commit, abort or extend the transaction is refused.
     ///
     /// # Errors
-    /// If `undo` fails, the transaction stays active with that modification and
-    /// the older ones, and the abort can be repeated. If only the log write
-    /// fails, everything is undone and the transaction has ended.
+    /// If `undo` fails, the locks stay held with that modification and the
+    /// older ones, and only another abort can end the transaction. If just the
+    /// log write fails, everything is undone and the transaction has ended.
     pub fn abort_transaction(
         &self,
         tx_id: TransactionId,
         mut undo: impl FnMut(&Modification) -> Result<(), OxidbError>,
     ) -> Result<(), OxidbError> {
-        let take = || {
-            let mut active = self.active_transactions.write().unwrap();
-            active.get_mut(&tx_id).map(|metadata| std::mem::take(&mut metadata.modifications))
-        };
-        let mut remaining = take().ok_or_else(|| {
-            OxidbError::TransactionNotFound(format!("Transaction {tx_id:?} not found"))
-        })?;
-        while let Some(newest) = remaining.pop() {
-            if let Err(error) = undo(&newest) {
-                remaining.push(newest);
-                if let Some(metadata) = self.active_transactions.write().unwrap().get_mut(&tx_id) {
-                    remaining.append(&mut metadata.modifications);
-                    metadata.modifications = remaining;
-                }
-                return Err(error);
-            }
+        let ending = self.claim(tx_id, &[Phase::Active, Phase::MustAbort])?;
+        while let Some(newest) = ending.newest_modification() {
+            undo(&newest)?;
+            ending.drop_newest_modification();
         }
-
         let mut tx_manager = self.transaction_manager.lock().unwrap();
         let logged = tx_manager.abort_transaction_by_id(tx_id);
-        self.finish_lock_ownership(tx_id);
+        ending.finish();
         logged.map_err(|e| OxidbError::Transaction(format!("Failed to log the abort: {e}")))
+    }
+
+    /// Make the caller the only one that ends the transaction.
+    fn claim(&self, tx_id: TransactionId, from: &[Phase]) -> Result<Ending<'_>, OxidbError> {
+        self.active_transactions
+            .write()
+            .unwrap()
+            .get_mut(&tx_id)
+            .filter(|metadata| from.contains(&metadata.phase))
+            .ok_or_else(|| not_active(tx_id))?
+            .phase = Phase::Ending;
+        Ok(Ending { manager: self, tx_id })
     }
 
     fn finish_lock_ownership(&self, tx_id: TransactionId) {
@@ -209,6 +219,46 @@ impl AcidTransactionManager {
             }
         }
     }
+}
+
+/// The right to end one transaction. Dropped early, by an error or a panic, it
+/// leaves the transaction to a later abort.
+struct Ending<'a> {
+    manager: &'a AcidTransactionManager,
+    tx_id: TransactionId,
+}
+
+impl Ending<'_> {
+    fn newest_modification(&self) -> Option<Modification> {
+        let transactions = self.manager.active_transactions.read().unwrap();
+        transactions.get(&self.tx_id)?.modifications.last().cloned()
+    }
+
+    fn drop_newest_modification(&self) {
+        let mut transactions = self.manager.active_transactions.write().unwrap();
+        if let Some(metadata) = transactions.get_mut(&self.tx_id) {
+            metadata.modifications.pop();
+        }
+    }
+
+    fn finish(self) {
+        self.manager.finish_lock_ownership(self.tx_id);
+    }
+}
+
+impl Drop for Ending<'_> {
+    fn drop(&mut self) {
+        // After `finish` the transaction is gone and nothing remains to do.
+        if let Some(metadata) =
+            self.manager.active_transactions.write().unwrap().get_mut(&self.tx_id)
+        {
+            metadata.phase = Phase::MustAbort;
+        }
+    }
+}
+
+fn not_active(tx_id: TransactionId) -> OxidbError {
+    OxidbError::TransactionNotFound(format!("Transaction {tx_id:?} is not active"))
 }
 
 #[cfg(test)]
@@ -274,6 +324,97 @@ mod tests {
         manager.record_modification(committed, insert(5)).unwrap();
         manager.commit_transaction(committed).unwrap();
         assert!(manager.abort_transaction(committed, undone).is_err());
+    }
+
+    #[test]
+    fn nothing_else_ends_or_extends_a_transaction_during_its_undo() {
+        let temp = tempfile::tempdir().unwrap();
+        let wal = WalWriter::new(temp.path().join("undo.wal"), Default::default());
+        let manager = AcidTransactionManager::new(wal, Arc::new(LogManager::new()));
+        let refused = |result: Result<(), OxidbError>| {
+            assert!(matches!(result, Err(OxidbError::TransactionNotFound(_))), "{result:?}");
+        };
+        let tx = manager.begin_transaction(IsolationLevel::ReadCommitted).unwrap();
+        for key in 1..=3 {
+            manager.record_modification(tx, insert(key)).unwrap();
+        }
+        let mut seen = Vec::new();
+        let interrupted = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            manager.abort_transaction(tx, |modification| {
+                refused(manager.commit_transaction(tx));
+                refused(manager.abort_transaction(tx, undone));
+                refused(manager.record_modification(tx, insert(4)));
+                refused(manager.acquire_lock(tx, "late", LockMode::Shared));
+                assert_ne!(*modification, insert(2), "stop here");
+                seen.push(modification.clone());
+                Ok(())
+            })
+        }));
+        assert!(interrupted.is_err());
+        // Half undone, it can only be aborted, from the change that was interrupted.
+        refused(manager.commit_transaction(tx));
+        refused(manager.record_modification(tx, insert(4)));
+        let rest = manager.abort_transaction(tx, |modification| {
+            seen.push(modification.clone());
+            Ok(())
+        });
+        rest.unwrap();
+        assert_eq!(seen, [insert(3), insert(2), insert(1)]);
+    }
+
+    #[test]
+    fn a_race_of_commit_and_abort_has_one_winner() {
+        let temp = tempfile::tempdir().unwrap();
+        let wal = WalWriter::new(temp.path().join("race.wal"), Default::default());
+        let manager = AcidTransactionManager::new(wal, Arc::new(LogManager::new()));
+        for _ in 0..200 {
+            let tx = manager.begin_transaction(IsolationLevel::ReadCommitted).unwrap();
+            manager.record_modification(tx, insert(1)).unwrap();
+            let start = std::sync::Barrier::new(2);
+            let mut reverted = 0;
+            let (committed, aborted) = std::thread::scope(|scope| {
+                let commit = scope.spawn(|| {
+                    start.wait();
+                    manager.commit_transaction(tx).is_ok()
+                });
+                start.wait();
+                let abort = manager.abort_transaction(tx, |_| {
+                    reverted += 1;
+                    Ok(())
+                });
+                (commit.join().unwrap(), abort.is_ok())
+            });
+            assert_ne!(committed, aborted);
+            assert_eq!(reverted, i32::from(aborted));
+            assert_eq!(manager.transaction_manager.lock().unwrap().is_committed(tx), committed);
+        }
+    }
+
+    #[test]
+    fn a_failed_commit_leaves_the_transaction_to_an_abort() {
+        let temp = tempfile::tempdir().unwrap();
+        let path = temp.path().join("commit.wal");
+        let manager = AcidTransactionManager::new(
+            WalWriter::new(path.clone(), Default::default()),
+            Arc::new(LogManager::new()),
+        );
+        let tx = manager.begin_transaction(IsolationLevel::ReadCommitted).unwrap();
+        manager.acquire_lock(tx, "row", LockMode::Exclusive).unwrap();
+        manager.record_modification(tx, insert(1)).unwrap();
+        std::fs::rename(&path, temp.path().join("begin.wal")).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        assert!(manager.commit_transaction(tx).is_err());
+        assert!(manager.commit_transaction(tx).is_err());
+        let mut seen = Vec::new();
+        // Its log entry is lost with the failed commit, but the rows are restored.
+        let _ = manager.abort_transaction(tx, |modification| {
+            seen.push(modification.clone());
+            Ok(())
+        });
+        assert_eq!(seen, [insert(1)]);
+        std::fs::remove_dir(&path).unwrap();
+        let next = manager.begin_transaction(IsolationLevel::ReadCommitted).unwrap();
+        manager.acquire_lock(next, "row", LockMode::Exclusive).unwrap();
     }
 
     #[test]
