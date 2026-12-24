@@ -7,21 +7,73 @@ use crate::core::storage::engine::{traits::KeyValueStore, InMemoryKvStore};
 use crate::core::types::DataType;
 use std::collections::BTreeMap;
 
-fn file_snapshot(root: &Path) -> BTreeMap<std::path::PathBuf, Vec<u8>> {
-    fn visit(root: &Path, files: &mut BTreeMap<std::path::PathBuf, Vec<u8>>) {
-        for entry in std::fs::read_dir(root).unwrap() {
+#[derive(Debug, PartialEq, Eq)]
+enum FileEvidence {
+    Bytes(Vec<u8>),
+    LeaseMarker { len: u64, modified: std::time::SystemTime },
+}
+
+fn file_snapshot(root: &Path) -> BTreeMap<std::path::PathBuf, FileEvidence> {
+    fn visit(
+        root: &Path,
+        directory: &Path,
+        files: &mut BTreeMap<std::path::PathBuf, FileEvidence>,
+    ) {
+        for entry in std::fs::read_dir(directory).unwrap() {
             let entry = entry.unwrap();
             let kind = entry.file_type().unwrap();
-            if kind.is_dir() {
-                visit(&entry.path(), files);
-            } else if kind.is_file() {
-                files.insert(entry.path(), std::fs::read(entry.path()).unwrap());
+            let is_marker = directory == root
+                && (entry.file_name() == ".kleio-legacy.lock"
+                    || entry.file_name() == "writer.lock");
+            if is_marker {
+                // Windows forbids byte reads of the exclusively locked marker.
+                // Verify its empty regular-file contract without releasing the lease.
+                assert!(kind.is_file());
+                let metadata = entry.metadata().unwrap();
+                assert_eq!(metadata.len(), 0);
+                files.insert(
+                    entry.path(),
+                    FileEvidence::LeaseMarker {
+                        len: metadata.len(),
+                        modified: metadata.modified().unwrap(),
+                    },
+                );
+            } else if kind.is_dir() {
+                visit(root, &entry.path(), files);
+            } else {
+                assert!(kind.is_file(), "unexpected fixture entry: {:?}", entry.path());
+                files.insert(
+                    entry.path(),
+                    FileEvidence::Bytes(std::fs::read(entry.path()).unwrap()),
+                );
             }
         }
     }
     let mut files = BTreeMap::new();
-    visit(root, &mut files);
+    visit(root, root, &mut files);
     files
+}
+
+#[test]
+fn file_snapshot_limits_metadata_to_root_lease_markers() {
+    let dir = tempfile::tempdir().unwrap();
+    for marker in [".kleio-legacy.lock", "writer.lock"] {
+        std::fs::write(dir.path().join(marker), []).unwrap();
+    }
+    let nested = dir.path().join("indexes");
+    std::fs::create_dir(&nested).unwrap();
+    let nested_file = nested.join("writer.lock");
+    std::fs::write(&nested_file, b"first").unwrap();
+    let first = file_snapshot(dir.path());
+    for marker in [".kleio-legacy.lock", "writer.lock"] {
+        assert!(matches!(
+            first[&dir.path().join(marker)],
+            FileEvidence::LeaseMarker { len: 0, .. }
+        ));
+    }
+    assert_eq!(first[&nested_file], FileEvidence::Bytes(b"first".to_vec()));
+    std::fs::write(&nested_file, b"other").unwrap();
+    assert_ne!(file_snapshot(dir.path()), first);
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -30,7 +82,7 @@ struct Authority {
     next_id: TransactionId,
     active: Option<TransactionId>,
     commits: Vec<TransactionId>,
-    files: BTreeMap<std::path::PathBuf, Vec<u8>>,
+    files: BTreeMap<std::path::PathBuf, FileEvidence>,
 }
 
 fn authority(db: &Connection, root: &Path) -> Authority {
