@@ -1,15 +1,15 @@
-use crate::core::common::types::PageId; // Assuming PageId is u64 from common::types::ids
+use crate::core::common::types::PageId;
 use crate::core::common::OxidbError;
 use crate::core::storage::engine::page::PAGE_SIZE;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
 
-/// Manages disk operations for database pages, including reading, writing, and allocating pages.
+/// One coordinated allocator must own each file. Opening a partial final
+/// page fails without repairing or discarding any bytes.
 pub struct DiskManager {
     /// The file handle to the database file.
     db_file: File,
-    // db_path: PathBuf, // Removed unused field
     /// The ID of the next page to be allocated.
     next_page_id: PageId, // To keep track of the next page to allocate
 }
@@ -26,13 +26,11 @@ impl DiskManager {
     /// - File metadata cannot be read
     /// - File I/O operations fail
     pub fn open(db_path: PathBuf) -> Result<Self, OxidbError> {
-        let is_new_db = !db_path.exists();
-
         let db_file = OpenOptions::new()
             .read(true)
             .write(true)
             .create(true)
-            .truncate(is_new_db) // Truncate if we are creating it new
+            .truncate(false)
             .open(&db_path)
             .map_err(|e| {
                 OxidbError::io_error(format!(
@@ -42,29 +40,36 @@ impl DiskManager {
                 ))
             })?;
 
-        let next_page_id = if is_new_db || db_file.metadata()?.len() == 0 {
-            // Also treat empty existing file as new for page counting
-            PageId(0)
-        } else {
-            let metadata = db_file.metadata().map_err(|e| {
-                OxidbError::io_error(format!(
-                    "Failed to read metadata for database file '{}': {}",
-                    db_path.display(),
-                    e
-                ))
-            })?;
-            // Calculate next_page_id based on file size. Each page is PAGE_SIZE bytes.
-            // If metadata.len() is 0, this implies 0 pages.
-            // If metadata.len() is PAGE_SIZE, this implies 1 page (page 0), so next_page_id should be 1.
-            // If metadata.len() is N * PAGE_SIZE, this implies N pages (0 to N-1), so next_page_id should be N.
-            PageId(metadata.len() / (PAGE_SIZE as u64))
-        };
+        let len = db_file.metadata()?.len();
+        if !len.is_multiple_of(PAGE_SIZE as u64) {
+            return Err(std::io::Error::new(
+                ErrorKind::InvalidData,
+                "Incomplete final database page",
+            )
+            .into());
+        }
+        Ok(Self { db_file, next_page_id: PageId(len / PAGE_SIZE as u64) })
+    }
 
-        Ok(Self {
-            db_file,
-            // db_path, // Removed unused field
-            next_page_id,
-        })
+    fn existing(&self, id: PageId) -> Result<(), OxidbError> {
+        if id.0 >= self.next_page_id.0 {
+            return Err(OxidbError::io_error(format!(
+                "Page ID {} out of bounds (next_page_id is {})",
+                id.0, self.next_page_id.0
+            )));
+        }
+        Ok(())
+    }
+
+    fn seek_page(&mut self, id: PageId) -> Result<(), OxidbError> {
+        // Both start and exclusive end must fit a signed OS file offset.
+        let size = PAGE_SIZE as u64;
+        let offset =
+            id.0.checked_mul(size)
+                .filter(|&start| start <= (i64::MAX as u64) - size)
+                .ok_or_else(|| OxidbError::io_error("Page extent overflow".to_owned()))?;
+        self.db_file.seek(SeekFrom::Start(offset))?;
+        Ok(())
     }
 
     /// Writes a page to disk at the specified page ID
@@ -74,7 +79,7 @@ impl DiskManager {
     /// - Page data length doesn't match `PAGE_SIZE`
     /// - File seek operation fails
     /// - File write operation fails
-    /// - File sync operation fails
+    /// - The page has not been allocated or its extent overflows
     pub fn write_page(&mut self, page_id: PageId, page_data: &[u8]) -> Result<(), OxidbError> {
         if page_data.len() != PAGE_SIZE {
             return Err(OxidbError::io_error(format!(
@@ -84,14 +89,13 @@ impl DiskManager {
             )));
         }
 
-        let offset = page_id.0.saturating_mul(PAGE_SIZE as u64);
-        self.db_file.seek(SeekFrom::Start(offset)).map_err(|e| {
-            OxidbError::io_error(format!(
-                "Failed to seek to page {} offset {}: {}",
-                page_id.0, offset, e
-            ))
-        })?;
+        self.existing(page_id)?;
+        self.write_full_page(page_id, page_data)
+    }
 
+    // Only allocate_page may initialize the first unallocated ID.
+    fn write_full_page(&mut self, page_id: PageId, page_data: &[u8]) -> Result<(), OxidbError> {
+        self.seek_page(page_id)?;
         self.db_file.write_all(page_data).map_err(|e| {
             OxidbError::io_error(format!("Failed to write page {}: {}", page_id.0, e))
         })?;
@@ -112,21 +116,8 @@ impl DiskManager {
             )));
         }
 
-        if page_id.0 >= self.next_page_id.0 {
-            return Err(OxidbError::io_error(format!(
-                "Page ID {} out of bounds (next_page_id is {})",
-                page_id.0, self.next_page_id.0
-            )));
-        }
-
-        let offset = page_id.0.saturating_mul(PAGE_SIZE as u64);
-        self.db_file.seek(SeekFrom::Start(offset)).map_err(|e| {
-            OxidbError::io_error(format!(
-                "Failed to seek to page {} offset {}: {}",
-                page_id.0, offset, e
-            ))
-        })?;
-
+        self.existing(page_id)?;
+        self.seek_page(page_id)?;
         match self.db_file.read_exact(page_data_buf) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == ErrorKind::UnexpectedEof => Err(OxidbError::io_error(format!(
@@ -149,8 +140,12 @@ impl DiskManager {
         // Do not consume an identifier when its initialization fails.
         // A partial OS write may still have reached the file; retry uses the
         // same ID and writes the complete zeroed page again.
-        self.write_page(new_page_id, &[0u8; PAGE_SIZE])?;
-        self.next_page_id = PageId(new_page_id.0.saturating_add(1));
+        let next = new_page_id
+            .0
+            .checked_add(1)
+            .ok_or_else(|| OxidbError::io_error("Page ID exhausted".to_owned()))?;
+        self.write_full_page(new_page_id, &[0u8; PAGE_SIZE])?;
+        self.next_page_id = PageId(next);
 
         Ok(new_page_id)
     }
@@ -381,5 +376,55 @@ mod tests {
         assert_eq!(bytes.len(), 2 * PAGE_SIZE);
         assert_eq!(&bytes[..PAGE_SIZE], &[42; PAGE_SIZE]);
         assert_eq!(&bytes[PAGE_SIZE..], &[0; PAGE_SIZE]);
+    }
+
+    #[test]
+    fn reject_unallocated_writes_before_seeking() {
+        for count in [0, 1, 3] {
+            let file = create_temp_db_file();
+            let original = vec![73; PAGE_SIZE * count];
+            std::fs::write(file.path(), &original).unwrap();
+            let mut disk = DiskManager::open(file.path().to_owned()).unwrap();
+            let next = count as u64;
+            for id in [next, next + 7, u64::MAX] {
+                assert!(disk.write_page(PageId(id), &[11; PAGE_SIZE]).is_err());
+                assert_eq!(disk.db_file.stream_position().unwrap(), 0);
+                assert_eq!(disk.next_page_id, PageId(next));
+                assert_eq!(std::fs::read(file.path()).unwrap(), original);
+            }
+            assert_eq!(disk.allocate_page().unwrap(), PageId(next));
+            drop(disk);
+            let mut disk = DiskManager::open(file.path().to_owned()).unwrap();
+            assert_eq!(disk.next_page_id, PageId(next + 1));
+            let mut buf = [1; PAGE_SIZE];
+            disk.read_page(PageId(next), &mut buf).unwrap();
+            assert_eq!(buf, [0; PAGE_SIZE]);
+            assert_eq!(&std::fs::read(file.path()).unwrap()[..original.len()], original);
+        }
+    }
+
+    #[test]
+    fn reject_partial_tail_without_altering_the_file() {
+        for len in [1, PAGE_SIZE - 1, PAGE_SIZE + 1, 3 * PAGE_SIZE - 1] {
+            let file = create_temp_db_file();
+            let original = vec![73; len];
+            std::fs::write(file.path(), &original).unwrap();
+            assert!(matches!(DiskManager::open(file.path().to_owned()),
+                Err(OxidbError::Io(e)) if e.kind() == ErrorKind::InvalidData));
+            assert_eq!(std::fs::read(file.path()).unwrap(), original);
+        }
+    }
+
+    #[test]
+    fn unrepresentable_page_end_never_seeks_or_advances() {
+        let file = create_temp_db_file();
+        let mut disk = DiskManager::open(file.path().to_owned()).unwrap();
+        for id in [i64::MAX as u64 / PAGE_SIZE as u64, u64::MAX / PAGE_SIZE as u64, u64::MAX] {
+            disk.next_page_id = PageId(id);
+            assert!(disk.allocate_page().is_err());
+            assert_eq!(disk.db_file.stream_position().unwrap(), 0);
+            assert_eq!(disk.next_page_id, PageId(id));
+            assert_eq!(file.as_file().metadata().unwrap().len(), 0);
+        }
     }
 }
