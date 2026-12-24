@@ -792,6 +792,7 @@ mod tests {
         let first_dir = first._temporary_directory.as_ref().unwrap().path().to_owned();
         let second_dir = second._temporary_directory.as_ref().unwrap().path().to_owned();
         assert_ne!(first_dir, second_dir);
+        assert_ne!(first_dir.canonicalize()?, second_dir.canonicalize()?);
         for (conn, label) in [(&mut first, "first"), (&mut second, "second")] {
             conn.execute("CREATE TABLE same_table (id INTEGER PRIMARY KEY,name TEXT)")?;
             conn.execute_with_params(
@@ -803,7 +804,12 @@ mod tests {
         for (dir, conn, label) in
             [(&first_dir, &mut first, "first"), (&second_dir, &mut second, "second")]
         {
-            assert_eq!(conn.executor.store.read().unwrap().file_path(), dir.join("rows.db"));
+            // TempDir can retain a short Windows user name or an alias
+            // under /var. Compare the canonical owner and exact file name.
+            let stored = conn.executor.store.read().unwrap().file_path().to_path_buf();
+            assert_eq!(stored, dir.canonicalize()?.join("rows.db"));
+            assert!(stored.is_file());
+            assert_eq!(stored.canonicalize()?, dir.join("rows.db").canonicalize()?);
             assert!(dir.join("rows.db.wal").is_file());
             #[cfg(unix)]
             {
