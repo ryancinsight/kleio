@@ -639,6 +639,81 @@ mod tests {
     }
 
     #[test]
+    fn healthy_wal_growth_bounds_new_receipts_not_prior_observers_or_writers() {
+        use crate::{QueryResult, Value};
+
+        let (dir, mut db) = setup();
+        let profile = dir.path().join("profile");
+        let wal = profile.join("rows.db.wal");
+        let prior = db.committed_snapshot_receipt(&KEY).unwrap();
+        let initial = CommittedSnapshot::open(&profile, &prior, &KEY).unwrap();
+        assert_eq!(memo(&initial), "seed");
+
+        db.begin_transaction().unwrap();
+        db.execute("UPDATE sample SET memo='pending' WHERE id=1").unwrap();
+        let pending = db.committed_snapshot_receipt(&KEY).unwrap();
+        assert_eq!(memo(&CommittedSnapshot::open(&profile, &pending, &KEY).unwrap()), "seed");
+        db.commit().unwrap();
+        let later = db.committed_snapshot_receipt(&KEY).unwrap();
+        let later_snapshot = CommittedSnapshot::open(&profile, &later, &KEY).unwrap();
+        assert_eq!(memo(&later_snapshot), "pending");
+        assert!(later_snapshot.transaction() > initial.transaction());
+
+        // Grow only through acknowledged SQL writes to one synthetic row.
+        // Each individual value remains far below the observer's record cap.
+        let filler = "x".repeat(256 * 1024);
+        let mut updates = 0;
+        let bound = MAX_OBSERVER_WAL_BYTES as u64;
+        while fs::metadata(&wal).unwrap().len() <= bound {
+            assert!(updates < 70, "healthy SQL writes did not grow the WAL as expected");
+            let value = Value::Text(format!("{updates}:{filler}"));
+            db.execute_with_params("UPDATE sample SET memo=? WHERE id=1", &[value]).unwrap();
+            updates += 1;
+        }
+        let large_len = fs::metadata(&wal).unwrap().len();
+        assert!(large_len > bound);
+        let digest = sha256(&fs::read(&wal).unwrap());
+        let refused = db.committed_snapshot_receipt(&KEY).unwrap_err();
+        assert!(refused.to_string().contains("exceeds 16 MiB receipt bound"));
+        assert_eq!(sha256(&fs::read(&wal).unwrap()), digest);
+        assert!(!db.executor.poisoned);
+        for (receipt, expected, tx) in [
+            (&prior, "seed", initial.transaction()),
+            (&pending, "seed", initial.transaction()),
+            (&later, "pending", later_snapshot.transaction()),
+        ] {
+            let old = CommittedSnapshot::open(&profile, receipt, &KEY).unwrap();
+            assert_eq!(memo(&old), expected);
+            assert_eq!(old.transaction(), tx);
+        }
+        assert_eq!(sha256(&fs::read(&wal).unwrap()), digest);
+
+        // Refusing a new observation is not refusal of a later write.
+        db.execute("UPDATE sample SET memo='latest' WHERE id=1").unwrap();
+        let expected = vec![Value::Integer(1), Value::Text("latest".into())];
+        let assert_current = |db: &mut Connection| {
+            let QueryResult::Data(data) =
+                db.query("SELECT id,memo FROM sample WHERE id=1").unwrap()
+            else {
+                panic!("expected one committed row");
+            };
+            assert_eq!(data.rows.len(), 1);
+            assert_eq!(data.rows[0].values, expected);
+        };
+        assert_current(&mut db);
+        drop(db);
+        let mut reopened = Connection::open_indexed_decimal_transactional(&profile).unwrap();
+        assert_current(&mut reopened);
+        assert!(reopened
+            .committed_snapshot_receipt(&KEY)
+            .unwrap_err()
+            .to_string()
+            .contains("exceeds 16 MiB receipt bound"));
+        assert_eq!(memo(&CommittedSnapshot::open(&profile, &prior, &KEY).unwrap()), "seed");
+        assert!(fs::metadata(&wal).unwrap().len() > large_len);
+    }
+
+    #[test]
     fn replacement_and_version_mismatch_and_empty_v3() {
         let (dir, db) = setup();
         let profile = dir.path().join("profile");
