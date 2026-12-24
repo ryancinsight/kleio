@@ -220,7 +220,8 @@ pub(super) fn lock_legacy_directory(
         // Win32 aliases names with trailing spaces or dots to the same entry.
         // Reject the raw caller spelling before it can address a sidecar.
         let normalized = name.to_string_lossy();
-        let normalized = normalized.trim_end_matches(|character| character == ' ' || character == '.');
+        let normalized = normalized
+            .trim_end_matches(|character| character == ' ' || character == '.');
         Path::new(normalized)
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("tmp"))
