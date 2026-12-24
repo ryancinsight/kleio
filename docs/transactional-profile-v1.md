@@ -212,3 +212,34 @@ memory: the prefix capture, version replay, typed rows, schema and
 derived v3 catalog each allocate. The snapshot is read-only and no
 database file contents/paths change, although OS access timestamps
 may change on file reads.
+
+### Storage garbage-collection horizon
+
+The experimental low-level `KeyValueStore::gc` now takes a `GcHorizon`,
+not a numeric oldest-transaction ID. Transaction start order does not establish
+commit visibility: a reader started with an earlier writer still pending may
+continue to exclude that writer after its commit. A numeric cutoff could
+incorrectly remove the reader's historical version.
+
+- `ReadersMayBeActive` is the conservative default for callers without
+  proof of snapshot quiescence. A committed expiration may be reclaimed
+  only when every eligible view necessarily sees it (transaction zero,
+  or the same committed transaction created and expired the version).
+- `Quiescent` requires the exclusive caller to establish that all earlier
+  readers have finished and that future readers include the current
+  committed set. The current internal maintenance handler checks the actual
+  transaction manager's active set and outstanding shared store handles;
+  it does not infer quiescence from the next transaction ID. A pre-reclamation frozen snapshot must not be used
+  after declaring quiescence.
+
+Both modes require authoritative terminal decisions as well as the supplied
+current committed set for nonzero transactions. An unresolved creation or
+expiration is retained until its actual commit/rollback; age alone never
+establishes an abort. Reclamation changes only in-memory version ownership,
+not the WAL, SQL indexes, or legacy on-disk format.
+
+This is an intentional source-level API change in the unpublished Kleio
+development crate. It does not register external low-level readers, establish
+ordinary concurrent independent SQL readers, admit public SQL `VACUUM`, or
+resolve transaction-zero logical delete/replay ownership. Those requirements
+remain separate from this conservative reclamation contract.

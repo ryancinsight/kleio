@@ -2,8 +2,8 @@
 use crate::core::common::types::Lsn; // Added Lsn import
 use crate::core::common::OxidbError;
 use crate::core::storage::engine::traits::{
-    check_delete_conflicts, discard_aborted_versions, expire_visible_versions, visible_version,
-    KeyValueStore, VersionedValue,
+    check_delete_conflicts, discard_aborted_versions, expire_visible_versions,
+    reclaim_expired_versions, visible_version, GcHorizon, KeyValueStore, VersionedValue,
 };
 use crate::core::storage::engine::wal::WalEntry;
 use crate::core::transaction::Transaction;
@@ -12,7 +12,8 @@ use std::collections::{HashMap, HashSet}; // Added HashSet
 #[derive(Debug, Default)] // Added Default
 pub struct InMemoryKvStore {
     pub(super) data: HashMap<Vec<u8>, Vec<VersionedValue<Vec<u8>>>>, // Made pub(super) for GC tests
-    retired: HashSet<u64>,
+    committed: HashSet<u64>,
+    retired_uncommitted: HashSet<u64>,
 }
 
 impl InMemoryKvStore {
@@ -36,7 +37,7 @@ impl InMemoryKvStore {
     }
 
     fn check_transaction(&self, id: u64) -> Result<(), OxidbError> {
-        if id != 0 && self.retired.contains(&id) {
+        if id != 0 && (self.committed.contains(&id) || self.retired_uncommitted.contains(&id)) {
             return Err(OxidbError::Transaction("Transaction ID has already been retired".into()));
         }
         Ok(())
@@ -124,30 +125,18 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for InMemoryKvStore {
         }
         self.check_transaction(id)?;
         if aborted {
+            self.retired_uncommitted.insert(id);
             discard_aborted_versions(&mut self.data, id);
+        } else {
+            self.committed.insert(id);
         }
-        self.retired.insert(id);
         Ok(())
     }
 
-    fn gc(&mut self, low_water_mark: u64, committed_ids: &HashSet<u64>) -> Result<(), OxidbError> {
-        // Changed
-        self.data.retain(|_key, versions| {
-            versions.retain_mut(|v| {
-                let created_by_committed =
-                    v.created_tx_id == 0 || committed_ids.contains(&v.created_tx_id);
-                if !created_by_committed && v.created_tx_id < low_water_mark {
-                    return false;
-                }
-                if created_by_committed && v.expired_tx_id.is_some() {
-                    let etid = v.expired_tx_id.unwrap();
-                    if (etid == 0 || committed_ids.contains(&etid)) && etid < low_water_mark {
-                        return false;
-                    }
-                }
-                true
-            });
-            !versions.is_empty()
+    fn gc(&mut self, horizon: GcHorizon, committed_ids: &HashSet<u64>) -> Result<(), OxidbError> {
+        let committed = &self.committed;
+        reclaim_expired_versions(&mut self.data, horizon, |id| {
+            committed.contains(&id) && committed_ids.contains(&id)
         });
         Ok(())
     }

@@ -677,6 +677,84 @@ mod tests {
     use tempfile::NamedTempFile;
 
     #[test]
+    fn garbage_collection_uses_actual_transaction_admission_and_preserves_indexes() {
+        use crate::core::query::executor::ExecutionResult;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("gc-reader.db");
+        let mut conn = Connection::open(&path).unwrap();
+        conn.execute("CREATE TABLE records (id INTEGER PRIMARY KEY, name TEXT UNIQUE)").unwrap();
+        conn.execute("INSERT INTO records VALUES (1,'gone'),(2,'kept')").unwrap();
+        conn.execute("BEGIN").unwrap();
+        conn.execute("DELETE FROM records WHERE id=1").unwrap();
+        conn.execute("COMMIT").unwrap();
+        let cache_count = |conn: &Connection| -> usize {
+            conn.executor.store.read().unwrap().get_cache_for_test().values().map(Vec::len).sum()
+        };
+        let before = cache_count(&conn);
+        let wal_path = dir.path().join("gc-reader.db.wal");
+        fn index_bytes(
+            path: &std::path::Path,
+        ) -> std::collections::BTreeMap<std::path::PathBuf, Vec<u8>> {
+            fn visit(
+                path: &std::path::Path,
+                files: &mut std::collections::BTreeMap<std::path::PathBuf, Vec<u8>>,
+            ) {
+                for entry in std::fs::read_dir(path).unwrap() {
+                    let entry = entry.unwrap();
+                    let kind = entry.file_type().unwrap();
+                    if kind.is_dir() {
+                        visit(&entry.path(), files);
+                    } else if kind.is_file() {
+                        files.insert(entry.path(), std::fs::read(entry.path()).unwrap());
+                    }
+                }
+            }
+            let mut files = std::collections::BTreeMap::new();
+            visit(path, &mut files);
+            files
+        }
+        let indexes = dir.path().join("oxidb_indexes");
+        conn.execute("BEGIN").unwrap();
+        let wal_before = std::fs::read(&wal_path).unwrap();
+        let indexes_before = index_bytes(&indexes);
+        assert!(matches!(conn.executor.handle_vacuum().unwrap(), ExecutionResult::Success));
+        assert_eq!(cache_count(&conn), before);
+        assert_eq!(std::fs::read(&wal_path).unwrap(), wal_before);
+        assert_eq!(index_bytes(&indexes), indexes_before);
+        assert!(conn.query_all("SELECT id FROM records WHERE id=1").unwrap().is_empty());
+        conn.execute("ROLLBACK").unwrap();
+        let wal_before = std::fs::read(&wal_path).unwrap();
+        let indexes_before = index_bytes(&indexes);
+        let outstanding = std::sync::Arc::clone(&conn.executor.store);
+        assert!(matches!(conn.executor.handle_vacuum().unwrap(), ExecutionResult::Success));
+        assert_eq!(cache_count(&conn), before);
+        assert_eq!(std::fs::read(&wal_path).unwrap(), wal_before);
+        assert_eq!(index_bytes(&indexes), indexes_before);
+        drop(outstanding);
+        assert!(matches!(conn.executor.handle_vacuum().unwrap(), ExecutionResult::Success));
+        assert_eq!(cache_count(&conn), before - 1);
+        assert_eq!(std::fs::read(&wal_path).unwrap(), wal_before);
+        assert_eq!(index_bytes(&indexes), indexes_before);
+        assert!(conn.query_all("SELECT id FROM records WHERE name='gone'").unwrap().is_empty());
+        assert_eq!(
+            conn.query_all("SELECT id FROM records WHERE name='kept'").unwrap()[0].values,
+            [Value::Integer(2)]
+        );
+        conn.execute("INSERT INTO records VALUES (1,'gone')").unwrap();
+        conn.persist().unwrap();
+        drop(conn);
+        let mut reopened = Connection::open(&path).unwrap();
+        assert_eq!(
+            reopened.query_all("SELECT id FROM records WHERE name='gone'").unwrap()[0].values,
+            [Value::Integer(1)]
+        );
+        assert_eq!(
+            reopened.query_all("SELECT id FROM records WHERE id=2").unwrap()[0].values,
+            [Value::Integer(2)]
+        );
+    }
+
+    #[test]
     fn test_connection_open_in_memory() -> Result<(), OxidbError> {
         let _conn = Connection::open_in_memory()?;
         Ok(())

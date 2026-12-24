@@ -1,5 +1,6 @@
 use crate::core::storage::engine::traits::{
-    check_delete_conflicts, discard_aborted_versions, expire_visible_versions, visible_version,
+    check_delete_conflicts, discard_aborted_versions, expire_visible_versions,
+    reclaim_expired_versions, visible_version, GcHorizon,
 };
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -461,31 +462,11 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
         Ok(())
     }
 
-    fn gc(&mut self, low_water_mark: u64, _committed_ids: &HashSet<u64>) -> Result<(), OxidbError> {
-        // Remove versions that are fully obsolete: both the creator and expirer are committed
-        // and the expiring transaction is at or below the low_water_mark.
-        let mut keys_to_remove: Vec<Vec<u8>> = Vec::new();
-        for (key, versions) in self.cache.iter_mut() {
-            versions.retain(|v| {
-                match v.expired_tx_id {
-                    Some(expirer_tx) => {
-                        let creator_committed =
-                            self.committed.contains(&v.created_tx_id) || v.created_tx_id == 0;
-                        let expirer_committed =
-                            self.committed.contains(&expirer_tx) || expirer_tx == 0;
-                        // Safe to drop if fully committed and expirer is not newer than the lowest active transaction
-                        !(creator_committed && expirer_committed && expirer_tx <= low_water_mark)
-                    }
-                    None => true, // Keep latest live versions
-                }
-            });
-            if versions.is_empty() {
-                keys_to_remove.push(key.clone());
-            }
-        }
-        for key in keys_to_remove {
-            self.cache.remove(&key);
-        }
+    fn gc(&mut self, horizon: GcHorizon, committed_ids: &HashSet<u64>) -> Result<(), OxidbError> {
+        let committed = &self.committed;
+        reclaim_expired_versions(&mut self.cache, horizon, |id| {
+            committed.contains(&id) && committed_ids.contains(&id)
+        });
         Ok(())
     }
 

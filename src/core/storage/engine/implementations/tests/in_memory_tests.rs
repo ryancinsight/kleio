@@ -1,5 +1,5 @@
 use crate::core::storage::engine::implementations::in_memory::InMemoryKvStore;
-use crate::core::storage::engine::traits::{KeyValueStore, VersionedValue};
+use crate::core::storage::engine::traits::{GcHorizon, KeyValueStore, VersionedValue};
 use crate::core::storage::engine::wal::WalEntry; // Though not strictly used by InMemory, tests might use it for completeness/shared helpers
 use crate::core::transaction::Transaction;
 use std::collections::HashSet;
@@ -94,7 +94,7 @@ fn tx(id: u64) -> Transaction {
 
 // --- GC Tests ---
 #[test]
-fn test_gc_removes_old_uncommitted_versions() {
+fn test_gc_preserves_undecided_versions_until_authoritative_rollback() {
     let mut store = InMemoryKvStore::new();
     let key = b"key1".to_vec();
     let val1 = VersionedValue {
@@ -110,22 +110,21 @@ fn test_gc_removes_old_uncommitted_versions() {
         expired_tx_id: None,
     };
 
-    store.data.insert(key.clone(), vec![val1, val2.clone(), val3.clone()]);
+    store.data.insert(key.clone(), vec![val1.clone(), val2.clone(), val3.clone()]);
 
-    let low_water_mark = 5; // TX ID 1 is older than LWM
-    let mut committed_ids = HashSet::new();
-    committed_ids.insert(2); // TX ID 2 is committed
-
-    store.gc(low_water_mark, &committed_ids).unwrap();
-
-    let versions = store.data.get(&key).unwrap();
-    assert_eq!(versions.len(), 2);
-    assert_eq!(versions[0], val2); // val2_committed should remain
-    assert_eq!(versions[1], val3); // val3_uncommitted_active should remain (created_tx_id >= LWM)
+    let committed_ids = HashSet::from([2]);
+    store.log_wal_entry(&WalEntry::TransactionCommit { lsn: 1, transaction_id: 2 }).unwrap();
+    store.gc(GcHorizon::ReadersMayBeActive, &committed_ids).unwrap();
+    assert_eq!(store.data[&key], [val1.clone(), val2.clone(), val3.clone()]);
+    store.gc(GcHorizon::Quiescent, &committed_ids).unwrap();
+    assert_eq!(store.data[&key], [val1, val2.clone(), val3.clone()]);
+    store.log_wal_entry(&WalEntry::TransactionRollback { lsn: 2, transaction_id: 1 }).unwrap();
+    store.gc(GcHorizon::Quiescent, &committed_ids).unwrap();
+    assert_eq!(store.data[&key], [val2, val3]);
 }
 
 #[test]
-fn test_gc_removes_old_committed_and_old_expired_versions() {
+fn test_gc_reclaims_expired_commits_only_after_reader_release() {
     let mut store = InMemoryKvStore::new();
     let key = b"key2".to_vec();
 
@@ -150,28 +149,20 @@ fn test_gc_removes_old_committed_and_old_expired_versions() {
         expired_tx_id: Some(11),
     };
 
-    store.data.insert(key.clone(), vec![val1, val2.clone(), val3.clone(), val4.clone()]);
+    store.data.insert(key.clone(), vec![val1.clone(), val2.clone(), val3.clone(), val4.clone()]);
 
-    let low_water_mark = 5;
-    let mut committed_ids = HashSet::new();
-    committed_ids.insert(1);
-    committed_ids.insert(2);
-    committed_ids.insert(3);
-    committed_ids.insert(4);
-    committed_ids.insert(5);
-    committed_ids.insert(10);
-
-    store.gc(low_water_mark, &committed_ids).unwrap();
-
-    let versions = store.data.get(&key).unwrap();
-    assert_eq!(versions.len(), 3);
-    assert_eq!(versions[0], val2);
-    assert_eq!(versions[1], val3);
-    assert_eq!(versions[2], val4);
+    let committed_ids = HashSet::from([1, 2, 3, 4, 5, 10]);
+    for id in [1, 2, 3, 4, 5, 10] {
+        store.log_wal_entry(&WalEntry::TransactionCommit { lsn: id, transaction_id: id }).unwrap();
+    }
+    store.gc(GcHorizon::ReadersMayBeActive, &committed_ids).unwrap();
+    assert_eq!(store.data[&key], [val1, val2.clone(), val3, val4.clone()]);
+    store.gc(GcHorizon::Quiescent, &committed_ids).unwrap();
+    assert_eq!(store.data[&key], [val2, val4]);
 }
 
 #[test]
-fn test_gc_removes_key_if_all_versions_are_gc_ed() {
+fn test_gc_removes_key_after_authoritative_rollback() {
     let mut store = InMemoryKvStore::new();
     let key = b"key3".to_vec();
     let val1 = VersionedValue {
@@ -182,11 +173,11 @@ fn test_gc_removes_key_if_all_versions_are_gc_ed() {
 
     store.data.insert(key.clone(), vec![val1]);
 
-    let low_water_mark = 5;
     let committed_ids = HashSet::new();
-
-    store.gc(low_water_mark, &committed_ids).unwrap();
-
+    store.gc(GcHorizon::ReadersMayBeActive, &committed_ids).unwrap();
+    assert_eq!(store.data[&key].len(), 1);
+    store.log_wal_entry(&WalEntry::TransactionRollback { lsn: 1, transaction_id: 1 }).unwrap();
+    store.gc(GcHorizon::Quiescent, &committed_ids).unwrap();
     assert!(store.data.get(&key).is_none());
 }
 
@@ -202,10 +193,9 @@ fn test_gc_keeps_uncommitted_versions_from_active_transactions() {
 
     store.data.insert(key.clone(), vec![val1.clone()]);
 
-    let low_water_mark = 5;
     let committed_ids = HashSet::new();
 
-    store.gc(low_water_mark, &committed_ids).unwrap();
+    store.gc(GcHorizon::ReadersMayBeActive, &committed_ids).unwrap();
     let versions = store.data.get(&key).unwrap();
     assert_eq!(versions.len(), 1);
     assert_eq!(versions[0], val1);
@@ -401,6 +391,6 @@ fn gc_preserves_legacy_autocommit_rows_without_explicit_commit_id() {
     let key = b"row".to_vec();
     store.put(key.clone(), b"auto".to_vec(), &tx(0), 1).unwrap();
     let committed = HashSet::new();
-    store.gc(2, &committed).unwrap();
+    store.gc(GcHorizon::Quiescent, &committed).unwrap();
     assert_eq!(store.get(&key, 0, &committed).unwrap(), Some(b"auto".to_vec()));
 }

@@ -334,6 +334,11 @@ impl TransactionManager {
         }
     }
 
+    /// Whether this manager still admits an earlier transaction view.
+    pub(crate) fn has_active_transactions(&self) -> bool {
+        !self.active_transactions.is_empty()
+    }
+
     #[must_use]
     pub fn get_oldest_active_tx_id(&self) -> Option<CommonTransactionId> {
         // Use CommonTransactionId
