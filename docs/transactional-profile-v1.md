@@ -121,14 +121,17 @@ does not restrict arbitrary valid read subsets. A DELETE of retained
 history appends a tombstone even when the current row is absent. If there
 is no retained history, a tombstone need not be materialized: there is no
 earlier eligible value to mask, and any later PUT comes after the DELETE.
-The physical DELETE record is still appended. An unresolved no-history
-DELETE has no retained row event; legacy checkpoint admission still does
-not account for every outstanding transaction with no row events.
+The physical DELETE record is still appended. Checkpoint admission tracks
+outstanding nonzero data records independently of retained row events,
+including unresolved no-history DELETEs. Once all such transactions have
+physically synced terminal decisions, legacy checkpointing may retire the
+WAL. Recovery instead retires abandoned IDs from the retained prefix.
+Failed or uncertain WAL writes poison the live handle and retain the WAL;
+leased storage never removes its authoritative WAL during checkpointing.
 After a quiescent collection,
 earlier live views are no longer eligible; WAL-only recovery may reconstruct
 coherent older views until the next collection. These are low-level
-visibility rules, not general concurrent legacy SQL isolation or a
-change to checkpoint admission.
+visibility and checkpoint rules, not general concurrent legacy SQL isolation.
 ## Default legacy reopen and constraints (canonical integer catalog)
 
 The transitional default API now rebuilds in-memory primary and secondary
