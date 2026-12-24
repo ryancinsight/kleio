@@ -66,6 +66,7 @@ impl TransactionManager {
 
     /// Begin a metadata-only transaction. Physical WAL owns all durable decisions.
     pub(crate) fn begin_physical(&mut self) -> Result<Transaction, IoError> {
+        self.log_manager.require_write_capacity()?;
         if self.current_active_transaction_id.is_some() || self.next_transaction_id.0 == u64::MAX {
             return Err(IoError::other("Cannot start nested transaction or exhausted ID epoch"));
         }

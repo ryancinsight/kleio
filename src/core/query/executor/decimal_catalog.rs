@@ -273,7 +273,12 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
                 .store
                 .write()
                 .map_err(|error| OxidbError::LockTimeout(error.to_string()))?
-                .delete(&CATALOG_KEY.to_vec(), &tx, self.log_manager.next_lsn(), &committed)?;
+                .delete(
+                    &CATALOG_KEY.to_vec(),
+                    &tx,
+                    self.log_manager.allocate_physical::<false>()?,
+                    &committed,
+                )?;
             if !deleted {
                 return Err(index_error("Committed catalog record is missing"));
             }

@@ -145,10 +145,8 @@ impl SimpleFileKvStore {
         }
         let mut store = Self::new_with_mode(path, true, false)?;
         store.lease = Some(lease);
-        if !store.wal_healthy.load(Ordering::Acquire) || store.next_recovered_lsn == u64::MAX {
-            return Err(OxidbError::Storage(
-                "Transactional profile requires a healthy WAL with available LSNs".into(),
-            ));
+        if !store.wal_healthy.load(Ordering::Acquire) {
+            return Err(OxidbError::Storage("Transactional profile requires a healthy WAL".into()));
         }
         Ok(store)
     }
@@ -271,7 +269,11 @@ impl SimpleFileKvStore {
             | WalEntry::TransactionRollback { lsn, .. } => *lsn,
         };
         if self.lease.is_some()
-            && (transaction_id == 0 || lsn < self.next_recovered_lsn || lsn == u64::MAX)
+            && (transaction_id == 0
+                || lsn < self.next_recovered_lsn
+                || lsn == u64::MAX
+                || (lsn == u64::MAX - 1
+                    && matches!(entry, WalEntry::Put { .. } | WalEntry::Delete { .. })))
         {
             return Err(OxidbError::Transaction(
                 "Invalid physical authority LSN or transaction ID".into(),

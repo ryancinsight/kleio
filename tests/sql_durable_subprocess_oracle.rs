@@ -394,3 +394,55 @@ fn profile_table_scans_use_exact_canonical_namespace() {
         }
     }
 }
+
+#[test]
+fn exhausted_profile_preserves_last_decision_and_never_wraps() {
+    use kleio::core::storage::engine::wal::{WalEntry, WalWriter};
+    for action in ["commit", "rollback", "overflow"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("leased");
+        let mut db = Connection::open_transactional(&path).unwrap();
+        db.execute("CREATE TABLE durable (id INTEGER PRIMARY KEY,name TEXT)").unwrap();
+        db.execute("INSERT INTO durable VALUES (1,'seed')").unwrap();
+        drop(db);
+        let writer = WalWriter::new(&path.join("rows.db"));
+        writer
+            .log_entry(&WalEntry::TransactionRollback { lsn: u64::MAX - 3, transaction_id: 80 })
+            .unwrap();
+        let mut db = Connection::open_transactional(&path).unwrap();
+        db.execute("BEGIN").unwrap();
+        db.execute("INSERT INTO durable VALUES (2,'last')").unwrap();
+        if action == "overflow" {
+            assert!(db.execute("DELETE FROM durable WHERE id=1").is_err());
+        } else if action == "commit" {
+            db.execute("COMMIT").unwrap();
+        } else {
+            db.execute("ROLLBACK").unwrap();
+        }
+        drop(db);
+        let wal = path.join("rows.db.wal");
+        let before = std::fs::read(&wal).unwrap();
+        let mut db = Connection::open_transactional(&path).unwrap();
+        for command in [
+            "BEGIN",
+            "INSERT INTO durable VALUES (3,'later')",
+            "UPDATE durable SET name='oops' WHERE id=1",
+            "DELETE FROM durable WHERE id=1",
+        ] {
+            assert!(db.execute(command).is_err(), "{action} {command}");
+        }
+        let mut expected = BTreeMap::from([(1, "seed".to_string())]);
+        if action == "commit" {
+            expected.insert(2, "last".to_string());
+        }
+        assert_eq!(rows(&mut db, "SELECT * FROM durable"), expected);
+        assert_eq!(rows(&mut db, "SELECT * FROM durable WHERE id=2").get(&2), expected.get(&2));
+        assert!(!db.committed_snapshot_receipt(&[23; 32]).unwrap().is_empty());
+        drop(db);
+        assert_eq!(std::fs::read(&wal).unwrap(), before);
+        writer
+            .log_entry(&WalEntry::TransactionRollback { lsn: u64::MAX, transaction_id: 99 })
+            .unwrap();
+        assert!(Connection::open_transactional(&path).is_err());
+    }
+}

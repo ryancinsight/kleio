@@ -309,7 +309,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         }
         // Preserve the legacy tx0 data-record contract, but explicit writes
         // must be associated with the transaction that can commit/abort them.
-        let lsn = if tx.id.0 == 0 { 0 } else { self.log_manager.next_lsn() };
+        let lsn = if tx.id.0 == 0 { 0 } else { self.log_manager.allocate_physical::<false>()? };
         self.store
             .write()
             .map_err(|e| OxidbError::LockTimeout(format!("store write: {e}")))?

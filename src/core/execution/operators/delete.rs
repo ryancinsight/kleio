@@ -105,7 +105,12 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> DeleteOperator<
         let mut store =
             self.store.write().map_err(|e| OxidbError::LockTimeout(format!("store write: {e}")))?;
         for (key, bytes) in candidates {
-            if !store.delete(&key, &tx, self.log_manager.next_lsn(), &self.committed_ids)? {
+            if !store.delete(
+                &key,
+                &tx,
+                self.log_manager.allocate_physical::<false>()?,
+                &self.committed_ids,
+            )? {
                 return Err(OxidbError::Storage(
                     "DELETE target disappeared after validation".into(),
                 ));

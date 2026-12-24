@@ -67,7 +67,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         // Use a system transaction (ID 0) for DDL operations like schema storage.
         // LSN generation for DDL is also important.
         let _system_tx = Transaction::new(TransactionId(0));
-        let lsn = self.log_manager.next_lsn();
+        let lsn = self.log_manager.allocate_physical::<false>()?;
 
         // The schema itself is stored as a Vec<u8> value.
         // The `handle_insert` is for DataType values, so use store.put directly.
@@ -255,7 +255,12 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
                 .map_err(|e| OxidbError::LockTimeout(format!("store write: {e}")))?;
             let tx = Transaction::new(TransactionId(0));
             for key in keys_to_delete {
-                if !store.delete(&key, &tx, self.log_manager.next_lsn(), &committed_ids)? {
+                if !store.delete(
+                    &key,
+                    &tx,
+                    self.log_manager.allocate_physical::<false>()?,
+                    &committed_ids,
+                )? {
                     return Err(OxidbError::Storage(
                         "DROP TABLE row disappeared after validation".into(),
                     ));
@@ -264,7 +269,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
             if !store.delete(
                 &Self::schema_key(&table_name),
                 &tx,
-                self.log_manager.next_lsn(),
+                self.log_manager.allocate_physical::<false>()?,
                 &committed_ids,
             )? {
                 return Err(OxidbError::Storage(

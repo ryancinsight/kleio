@@ -496,7 +496,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
                         temp_tx
                     };
                 // Generate LSN for the put operation
-                let new_lsn = self.log_manager.next_lsn();
+                let new_lsn = self.log_manager.allocate_physical::<false>()?;
 
                 // If there's a real active transaction, update its prev_lsn
                 // This check is slightly different from insert/delete as active_tx_mut is already fetched above

@@ -229,7 +229,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         } else {
             None
         };
-        let lsn = self.log_manager.next_lsn();
+        let lsn = self.log_manager.allocate_physical::<true>()?;
         let marker = if committed {
             WalEntry::TransactionCommit { lsn, transaction_id: tx.0 }
         } else {
