@@ -155,6 +155,9 @@ pub(crate) fn reclaim_obsolete_events<K, V>(
     horizon: GcHorizon,
     committed: impl Fn(u64) -> bool,
 ) {
+    if rows.is_empty() {
+        return;
+    }
     let mut last_decision = None;
     let mut settled = |id| {
         if id == 0 {
@@ -169,9 +172,9 @@ pub(crate) fn reclaim_obsolete_events<K, V>(
         last_decision = Some((id, result));
         result
     };
-    // The usual append order has nondecreasing IDs. Only a genuinely
-    // interleaved row needs a scratch set, reused across those rows.
-    let mut seen = HashSet::new();
+    // The usual append order has nondecreasing IDs. Interleaved nearby IDs
+    // can reuse one register; sparse IDs use a lazily allocated scratch set.
+    let mut sparse_seen = None;
     rows.retain(|_, events| {
         if events.is_empty() {
             return false;
@@ -211,11 +214,30 @@ pub(crate) fn reclaim_obsolete_events<K, V>(
                 }
             });
         } else {
-            seen.clear();
-            events.reverse();
-            events.retain(|event| {
-                !settled(event.transaction_id) || seen.insert(event.transaction_id)
+            let first = events[0].transaction_id;
+            let (min, max) = events.iter().fold((first, first), |(min, max), event| {
+                (min.min(event.transaction_id), max.max(event.transaction_id))
             });
+            events.reverse();
+            if max - min < u64::from(u64::BITS) {
+                let mut seen = 0_u64;
+                events.retain(|event| {
+                    let id = event.transaction_id;
+                    if !settled(id) {
+                        return true;
+                    }
+                    let bit = 1_u64 << (id - min);
+                    let newest = seen & bit == 0;
+                    seen |= bit;
+                    newest
+                });
+            } else {
+                let seen = sparse_seen.get_or_insert_with(HashSet::new);
+                seen.clear();
+                events.retain(|event| {
+                    !settled(event.transaction_id) || seen.insert(event.transaction_id)
+                });
+            }
             events.reverse();
         }
         true
