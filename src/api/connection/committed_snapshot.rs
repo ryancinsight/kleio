@@ -413,7 +413,7 @@ mod tests {
             0xe3, 0xfe, 0xce, 0xaf, 0xbc, 0x9a, 0x51, 0xac, 0x7a, 0xf9, 0x59, 0xba, 0xfc, 0xa0,
             0x6a, 0x8e, 0x43, 0xef,
         ];
-        let claim = Claim {
+        let mut claim = Claim {
             format: 1,
             version: ProfileVersion::V3,
             profile: PathBuf::from("fixture"),
@@ -430,6 +430,19 @@ mod tests {
         assert_eq!(sha256(payload), expected_digest);
         assert_eq!(serde_json::to_vec(&claim).unwrap(), br#"{"format":1,"version":"V3","profile":"fixture","identity":{"created_seconds":123,"created_nanos":456,"object":[7,11]},"bytes":33,"latest_commit":19,"next_lsn":23,"sha256":[209,58,30,232,195,105,145,157,238,118,217,195,216,214,236,37,242,192,135,45,250,7,225,236,168,191,157,160,141,170,167,255]}"#);
         assert_eq!(mac(&claim, &KEY).unwrap(), expected_mac);
+        // Windows-style escaped path and absent object identity are also
+        // part of the signed representation; this fixture does no filesystem I/O.
+        claim.profile = PathBuf::from(r"C:\fixture\quote");
+        claim.identity.object = None;
+        assert_eq!(serde_json::to_vec(&claim).unwrap(), br#"{"format":1,"version":"V3","profile":"C:\\fixture\\quote","identity":{"created_seconds":123,"created_nanos":456,"object":null},"bytes":33,"latest_commit":19,"next_lsn":23,"sha256":[209,58,30,232,195,105,145,157,238,118,217,195,216,214,236,37,242,192,135,45,250,7,225,236,168,191,157,160,141,170,167,255]}"#);
+        assert_eq!(
+            mac(&claim, &KEY).unwrap(),
+            [
+                0x14, 0x02, 0x30, 0x5e, 0x7c, 0xbe, 0xa2, 0x1e, 0x3f, 0x12, 0x5d, 0xf1, 0xf9, 0xcd,
+                0x9d, 0xc0, 0x8f, 0x90, 0x96, 0xa9, 0x38, 0xf8, 0x89, 0xc9, 0xd9, 0x0c, 0xcb, 0x30,
+                0x06, 0xe7, 0xf3, 0x91
+            ]
+        );
     }
 
     fn setup() -> (tempfile::TempDir, Connection) {
