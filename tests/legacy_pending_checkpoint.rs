@@ -24,12 +24,13 @@ fn blocked(store: &SimpleFileKvStore, path: &Path) {
     let wal = path.with_extension("db.wal");
     let before = fs::read(&wal).unwrap();
     let checkpoint = fs::read(path).ok();
-    for result in [store.persist(), store.checkpoint()] {
+    for restart in [false, true] {
+        let result = if restart { store.checkpoint() } else { store.persist() };
         assert!(matches!(result, Err(OxidbError::Transaction(_))));
+        assert_eq!(fs::read(&wal).unwrap(), before);
+        assert_eq!(fs::read(path).ok(), checkpoint);
+        assert!(!path.with_extension("tmp").exists());
     }
-    assert_eq!(fs::read(&wal).unwrap(), before);
-    assert_eq!(fs::read(path).ok(), checkpoint);
-    assert!(!path.with_extension("tmp").exists());
 }
 
 #[test]
