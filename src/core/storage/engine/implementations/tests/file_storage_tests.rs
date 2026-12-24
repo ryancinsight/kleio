@@ -1644,29 +1644,55 @@ fn tx_zero_barrier_preserves_nonprefix_views_pending_conflicts_and_reinsert() {
 #[test]
 fn tx_zero_barrier_conflict_and_wal_failure_leave_history_unchanged() {
     let dir = tempdir().unwrap();
-    let path = dir.path().join("unchanged.db");
     let key = b"row".to_vec();
     let tx0 = Transaction::new(TransactionId(0));
     let tx1 = Transaction::new(TransactionId(1));
-    let mut file = SimpleFileKvStore::new(&path).unwrap();
-    file.put(key.clone(), b"seed".to_vec(), &tx0, 1).unwrap();
-    file.put(key.clone(), b"pending".to_vec(), &tx1, 2).unwrap();
-    let wal = derive_wal_path(&path);
-    let before = read(&wal).unwrap();
-    let history = file.get_cache_entry_for_test(&key).unwrap().clone();
-    assert!(file.put(key.clone(), vec![], &tx0, 3).is_err());
-    assert!(file.delete(&key, &tx0, 3, &HashSet::from([1])).is_err());
-    assert_eq!(read(&wal).unwrap(), before);
-    assert_eq!(file.get_cache_entry_for_test(&key).unwrap(), &history);
-    file.log_wal_entry(&WalEntry::TransactionCommit { lsn: 3, transaction_id: 1 }).unwrap();
-    let saved = dir.path().join("saved.wal");
-    std::fs::rename(&wal, &saved).unwrap();
-    std::fs::create_dir(&wal).unwrap();
-    assert!(file.put(key.clone(), vec![], &tx0, 4).is_err());
-    assert!(file.delete(&key, &tx0, 4, &HashSet::from([1])).is_err());
-    assert_eq!(file.get_cache_entry_for_test(&key).unwrap(), &history);
-    std::fs::remove_dir(&wal).unwrap();
-    std::fs::rename(&saved, &wal).unwrap();
+    let committed = HashSet::from([1]);
+    let empty = HashSet::new();
+    for delete_first in [false, true] {
+        let name = if delete_first { "delete" } else { "put" };
+        let path = dir.path().join(format!("{name}.db"));
+        let mut file = SimpleFileKvStore::new(&path).unwrap();
+        file.put(key.clone(), b"seed".to_vec(), &tx0, 1).unwrap();
+        file.put(key.clone(), b"pending".to_vec(), &tx1, 2).unwrap();
+        let wal = derive_wal_path(&path);
+        let before = read(&wal).unwrap();
+        let history = file.get_cache_entry_for_test(&key).unwrap().clone();
+        assert!(matches!(
+            file.put(key.clone(), vec![], &tx0, 3),
+            Err(OxidbError::LockConflict { .. })
+        ));
+        assert!(matches!(
+            file.delete(&key, &tx0, 3, &committed),
+            Err(OxidbError::LockConflict { .. })
+        ));
+        assert_eq!(read(&wal).unwrap(), before);
+        assert_eq!(file.get_cache_entry_for_test(&key).unwrap(), &history);
+        file.log_wal_entry(&WalEntry::TransactionCommit { lsn: 3, transaction_id: 1 }).unwrap();
+        let persisted = read(&wal).unwrap();
+        let saved = dir.path().join(format!("{name}-saved.wal"));
+        std::fs::rename(&wal, &saved).unwrap();
+        std::fs::create_dir(&wal).unwrap();
+        // Each mutation must independently reach the injected I/O failure
+        // while the store is still healthy; it may not publish the barrier.
+        let result = if delete_first {
+            file.delete(&key, &tx0, 4, &committed).map(|_| ())
+        } else {
+            file.put(key.clone(), vec![], &tx0, 4)
+        };
+        assert!(matches!(result, Err(OxidbError::Io(_))));
+        assert_eq!(file.get_cache_entry_for_test(&key).unwrap(), &history);
+        assert_eq!(file.get(&key, 0, &committed).unwrap(), Some(b"pending".to_vec()));
+        assert_eq!(file.get(&key, 2, &empty).unwrap(), Some(b"seed".to_vec()));
+        std::fs::remove_dir(&wal).unwrap();
+        std::fs::rename(&saved, &wal).unwrap();
+        assert_eq!(read(&wal).unwrap(), persisted);
+        drop(file);
+        assert_eq!(read(&wal).unwrap(), persisted);
+        let recovered = SimpleFileKvStore::new(&path).unwrap();
+        assert_eq!(recovered.get(&key, 0, &committed).unwrap(), Some(b"pending".to_vec()));
+        assert_eq!(recovered.get(&key, 2, &empty).unwrap(), Some(b"seed".to_vec()));
+    }
 }
 
 #[test]
@@ -1695,7 +1721,11 @@ fn tx_zero_barriers_reclaim_all_retained_payloads_before_checkpoint() {
     let tx0 = Transaction::new(TransactionId(0));
     let mut file = SimpleFileKvStore::new(&path).unwrap();
     let mut memory = InMemoryKvStore::new();
-    for i in 0..128 {
+    file.put(key.clone(), vec![0; 4096], &tx0, 0).unwrap();
+    memory.put(key.clone(), vec![0; 4096], &tx0, 0).unwrap();
+    let file_capacity = file.get_cache_entry_for_test(&key).unwrap().capacity();
+    let memory_capacity = memory.data.get(&key).unwrap().capacity();
+    for i in 1..128 {
         let value = vec![i; 4096];
         file.put(key.clone(), value.clone(), &tx0, u64::from(i)).unwrap();
         memory.put(key.clone(), value, &tx0, u64::from(i)).unwrap();
@@ -1709,6 +1739,20 @@ fn tx_zero_barriers_reclaim_all_retained_payloads_before_checkpoint() {
     assert_eq!(
         (memory_versions.len(), memory_versions.iter().map(|v| v.value.len()).sum::<usize>()),
         (1, 4096)
+    );
+    let metadata_bytes = |versions: &Vec<
+        crate::core::storage::engine::traits::VersionedValue<Vec<u8>>,
+    >| { versions.capacity() * std::mem::size_of_val(&versions[0]) };
+    // Repeated replacement reuses the small row-version vector. There is no
+    // proportional version metadata retention, or shrink/reallocation churn.
+    assert_eq!(file_versions.capacity(), file_capacity);
+    assert_eq!(memory_versions.capacity(), memory_capacity);
+    println!("RETAINED,file,{},{},{}", file_versions.len(), 4096, metadata_bytes(file_versions));
+    println!(
+        "RETAINED,memory,{},{},{}",
+        memory_versions.len(),
+        4096,
+        metadata_bytes(memory_versions)
     );
     let crash_path = dir.path().join("retained-crash.db");
     std::fs::copy(derive_wal_path(&path), derive_wal_path(&crash_path)).unwrap();

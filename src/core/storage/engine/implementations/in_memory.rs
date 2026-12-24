@@ -3,7 +3,8 @@ use crate::core::common::types::Lsn; // Added Lsn import
 use crate::core::common::OxidbError;
 use crate::core::storage::engine::traits::{
     check_autocommit_barrier, check_delete_conflicts, discard_aborted_versions,
-    expire_visible_versions, reclaim_expired_versions, visible_version, GcHorizon, KeyValueStore, VersionedValue,
+    expire_visible_versions, reclaim_expired_versions, visible_version, GcHorizon, KeyValueStore,
+    VersionedValue,
 };
 use crate::core::storage::engine::wal::WalEntry;
 use crate::core::transaction::Transaction;
