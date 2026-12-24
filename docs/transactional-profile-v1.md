@@ -88,6 +88,17 @@ historical
 autocommit/secondary-index persistence is not proven to be authoritative.
 Use the detached reviewed-snapshot migration for the narrowly qualified
 leased profile. Do not read a concurrently written legacy database.
+At the raw legacy store boundary, transaction zero is an always-visible
+autocommit barrier. A successful PUT replaces all previous row history, and
+a DELETE removes that history even if the current physically committed state
+is already absent. DELETE's Boolean result uses that current state, not an
+older caller-supplied read snapshot. Both mutations reject undecided row
+creators or expirations using physical commit authority before changing the
+WAL or in-memory state. Readers may still supply older or nonprefix commit
+sets; they cannot see through the transaction-zero barrier. WAL replay applies
+the same barrier in record order. The leased profile still rejects transaction
+zero. This does not establish arbitrary concurrent legacy SQL or general
+nonzero tombstone semantics.
 ## Default legacy reopen and constraints (canonical integer catalog)
 
 The transitional default API now rebuilds in-memory primary and secondary

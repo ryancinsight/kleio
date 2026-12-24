@@ -34,6 +34,24 @@ fn transaction_visible(id: u64, snapshot_id: u64, committed_ids: &HashSet<u64>) 
     id == 0 || id == snapshot_id || committed_ids.contains(&id)
 }
 
+/// Transaction zero is visible to every reader, so a successful write is a
+/// permanent barrier across all earlier versions. Never destroy a pending
+/// creator or expiration: only the store's physical decisions are authority.
+pub(crate) fn check_autocommit_barrier<V>(
+    versions: &[VersionedValue<V>],
+    committed: &HashSet<u64>,
+) -> Result<(), OxidbError> {
+    let decided = |id| id == 0 || committed.contains(&id);
+    if versions.iter().any(|version| {
+        !decided(version.created_tx_id) || version.expired_tx_id.is_some_and(|id| !decided(id))
+    }) {
+        return Err(OxidbError::LockConflict {
+            message: "Cannot autocommit a key with an undecided writer".into(),
+        });
+    }
+    Ok(())
+}
+
 /// The legacy committed-set-only interface cannot distinguish an abandoned
 /// writer from an active writer. Require explicit rollback before reusing
 /// its row versions; never overwrite its still-undecided expiration.
@@ -153,6 +171,8 @@ pub(crate) fn reclaim_expired_versions<K, V>(
 pub trait KeyValueStore<K, V>: Send + Sync + 'static {
     /// Inserts a key-value pair into the store.
     /// If the key already exists, its value is updated.
+    /// Legacy transaction-zero writes are globally visible barriers. They must
+    /// reject undecided writes on the row before discarding earlier history.
     fn put(
         &mut self,
         key: K,
@@ -172,6 +192,9 @@ pub trait KeyValueStore<K, V>: Send + Sync + 'static {
 
     /// Deletes a key-value pair from the store.
     /// Returns `Ok(true)` if the key was found and deleted, `Ok(false)` otherwise.
+    /// A legacy transaction-zero delete is globally visible even if the most
+    /// recent physically committed state is already absent. Its result uses
+    /// that state (not an older supplied snapshot), and undecided writes conflict.
     fn delete(
         &mut self,
         key: &K,

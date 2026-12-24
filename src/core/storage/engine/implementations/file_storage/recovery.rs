@@ -151,7 +151,11 @@ fn replay_prefix_into_cache<R: Read + Seek>(
         )? {
             WalEntry::Put { key, value, transaction_id, .. } if eligible(transaction_id) => {
                 let versions = cache.entry(key).or_default();
-                expire_version(versions, transaction_id, &committed);
+                if transaction_id == 0 {
+                    versions.clear();
+                } else {
+                    expire_version(versions, transaction_id, &committed);
+                }
                 versions.push(VersionedValue {
                     value,
                     created_tx_id: transaction_id,
@@ -159,7 +163,11 @@ fn replay_prefix_into_cache<R: Read + Seek>(
                 });
             }
             WalEntry::Delete { key, transaction_id, .. } if eligible(transaction_id) => {
-                if let Some(versions) = cache.get_mut(&key) {
+                if transaction_id == 0 {
+                    // Transaction zero is visible in every snapshot, including
+                    // those excluding an earlier nonzero expiration.
+                    cache.remove(&key);
+                } else if let Some(versions) = cache.get_mut(&key) {
                     expire_version(versions, transaction_id, &committed);
                 }
             }

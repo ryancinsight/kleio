@@ -2,8 +2,8 @@
 use crate::core::common::types::Lsn; // Added Lsn import
 use crate::core::common::OxidbError;
 use crate::core::storage::engine::traits::{
-    check_delete_conflicts, discard_aborted_versions, expire_visible_versions,
-    reclaim_expired_versions, visible_version, GcHorizon, KeyValueStore, VersionedValue,
+    check_autocommit_barrier, check_delete_conflicts, discard_aborted_versions,
+    expire_visible_versions, reclaim_expired_versions, visible_version, GcHorizon, KeyValueStore, VersionedValue,
 };
 use crate::core::storage::engine::wal::WalEntry;
 use crate::core::transaction::Transaction;
@@ -52,13 +52,22 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for InMemoryKvStore {
         transaction: &Transaction,
         _lsn: Lsn, // Added _lsn, unused in this implementation
     ) -> Result<(), OxidbError> {
-        self.check_transaction(transaction.id.0)?;
+        let id = transaction.id.0;
+        self.check_transaction(id)?;
+        if id == 0 {
+            if let Some(versions) = self.data.get(&key) {
+                check_autocommit_barrier(versions, &self.committed)?;
+            }
+        }
         let versions = self.data.entry(key).or_default();
-        // Mark the latest existing visible version (if any) as expired by this transaction.
-        for version in versions.iter_mut().rev() {
-            if version.expired_tx_id.is_none() {
-                version.expired_tx_id = Some(transaction.id.0); // Use .0
-                break; // Only expire the most recent version
+        if id == 0 {
+            versions.clear();
+        } else {
+            for version in versions.iter_mut().rev() {
+                if version.expired_tx_id.is_none() {
+                    version.expired_tx_id = Some(id);
+                    break;
+                }
             }
         }
 
@@ -84,12 +93,19 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for InMemoryKvStore {
         _lsn: Lsn, // _lsn is unused in InMemoryKvStore but required by trait
         committed_ids: &HashSet<u64>, // Added committed_ids
     ) -> Result<bool, OxidbError> {
-        self.check_transaction(transaction.id.0)?;
+        let id = transaction.id.0;
+        self.check_transaction(id)?;
         let Some(versions) = self.data.get_mut(key) else {
             return Ok(false);
         };
-        check_delete_conflicts(versions, transaction.id.0, committed_ids)?;
-        Ok(expire_visible_versions(versions, transaction.id.0, committed_ids))
+        if id == 0 {
+            check_autocommit_barrier(versions, &self.committed)?;
+            let was_present = visible_version(versions, 0, &self.committed).is_some();
+            self.data.remove(key);
+            return Ok(was_present);
+        }
+        check_delete_conflicts(versions, id, committed_ids)?;
+        Ok(expire_visible_versions(versions, id, committed_ids))
     }
 
     #[inline]
