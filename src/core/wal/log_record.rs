@@ -95,6 +95,24 @@ pub enum LogRecord {
     },
 }
 
+impl LogRecord {
+    /// Extract LSN from a log record
+    pub(crate) const fn lsn(&self) -> Lsn {
+        match self {
+            LogRecord::BeginTransaction { lsn, .. }
+            | LogRecord::CommitTransaction { lsn, .. }
+            | LogRecord::AbortTransaction { lsn, .. }
+            | LogRecord::InsertRecord { lsn, .. }
+            | LogRecord::DeleteRecord { lsn, .. }
+            | LogRecord::UpdateRecord { lsn, .. }
+            | LogRecord::NewPage { lsn, .. }
+            | LogRecord::CompensationLogRecord { lsn, .. }
+            | LogRecord::CheckpointBegin { lsn, .. }
+            | LogRecord::CheckpointEnd { lsn, .. } => *lsn,
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

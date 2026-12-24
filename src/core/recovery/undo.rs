@@ -19,7 +19,7 @@ use crate::core::storage::engine::buffer_pool_manager::BufferPoolManager;
 use crate::core::wal::log_record::LogRecord;
 use crate::core::wal::reader::WalReader;
 use crate::core::wal::writer::{WalWriter, WalWriterConfig};
-use std::collections::HashMap;
+
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -91,6 +91,13 @@ impl UndoPhase {
         self.state = RecoveryState::Undo;
         self.statistics = UndoStatistics::new();
         self.statistics.state = RecoveryState::Undo;
+        let result = self.undo_active(wal_path.as_ref());
+        self.state = if result.is_ok() { RecoveryState::Completed } else { RecoveryState::Failed };
+        self.statistics.state = self.state.clone();
+        result
+    }
+
+    fn undo_active(&mut self, path: &Path) -> Result<(), RecoveryError> {
         let mut work = std::collections::BTreeMap::new();
         let invalid =
             || RecoveryError::UndoError("Missing, foreign or nondecreasing undo link".into());
@@ -100,19 +107,12 @@ impl UndoPhase {
             }
         }
         if !work.is_empty() {
-            let path = wal_path.as_ref();
             let reader = WalReader::with_defaults(path);
-            let mut records = HashMap::new();
-            let mut high = 0;
-            for entry in
-                reader.iter_records().map_err(|e| RecoveryError::WalError(e.to_string()))?
-            {
-                let record = entry.map_err(|e| RecoveryError::WalError(e.to_string()))?;
-                high = self.extract_lsn(&record);
-                if records.insert(high, record).is_some() {
-                    return Err(invalid());
-                }
-            }
+            let map_error = |e: crate::core::wal::reader::WalReaderError| {
+                RecoveryError::WalError(e.to_string())
+            };
+            let mut records = reader.recovery_index().map_err(map_error)?;
+            let mut high = records.last_lsn().ok_or_else(invalid)?;
             let mut writer = WalWriter::new(path.to_path_buf(), WalWriterConfig::default());
             let mut append = |record: &LogRecord| -> Result<(), RecoveryError> {
                 writer.add_record(record)?;
@@ -120,7 +120,7 @@ impl UndoPhase {
                 Ok(())
             };
             while let Some((cursor, (tx_id, mut head))) = work.pop_last() {
-                let record = records.get(&cursor).ok_or_else(invalid)?;
+                let record = &records.get(cursor).map_err(map_error)?;
                 if !self.record_belongs_to_transaction(record, tx_id) {
                     return Err(invalid());
                 }
@@ -136,7 +136,7 @@ impl UndoPhase {
                         undone_lsn,
                         ..
                     } => {
-                        let original = records.get(undone_lsn).ok_or_else(invalid)?;
+                        let original = &records.get(*undone_lsn).map_err(map_error)?;
                         let pool = self.buffer_pool.as_ref().ok_or_else(invalid)?;
                         RedoPhase::compensate(pool, original, record, false)?;
                         *next
@@ -151,13 +151,12 @@ impl UndoPhase {
                         })?;
                         let prev = self
                             .extract_prev_lsn(record)
-                            .filter(|p| {
-                                *p < cursor
-                                    && records.get(p).is_some_and(|r| {
-                                        self.record_belongs_to_transaction(r, tx_id)
-                                    })
-                            })
+                            .filter(|p| *p < cursor)
                             .ok_or_else(invalid)?;
+                        let prior = records.get(prev).map_err(map_error)?;
+                        if !self.record_belongs_to_transaction(&prior, tx_id) {
+                            return Err(invalid());
+                        }
                         let data = match record {
                             LogRecord::UpdateRecord { old_record_data, .. }
                             | LogRecord::DeleteRecord { old_record_data, .. } => {
@@ -195,8 +194,7 @@ impl UndoPhase {
                 }
             }
         }
-        self.state = RecoveryState::Completed;
-        self.statistics.state = RecoveryState::Completed;
+
         Ok(())
     }
 
@@ -214,22 +212,6 @@ impl UndoPhase {
                 *record_tx_id == tx_id
             }
             LogRecord::CheckpointBegin { .. } | LogRecord::CheckpointEnd { .. } => false,
-        }
-    }
-
-    /// Extracts the LSN from a log record.
-    const fn extract_lsn(&self, record: &LogRecord) -> Lsn {
-        match record {
-            LogRecord::BeginTransaction { lsn, .. }
-            | LogRecord::CommitTransaction { lsn, .. }
-            | LogRecord::AbortTransaction { lsn, .. }
-            | LogRecord::InsertRecord { lsn, .. }
-            | LogRecord::DeleteRecord { lsn, .. }
-            | LogRecord::UpdateRecord { lsn, .. }
-            | LogRecord::NewPage { lsn, .. }
-            | LogRecord::CompensationLogRecord { lsn, .. }
-            | LogRecord::CheckpointBegin { lsn, .. }
-            | LogRecord::CheckpointEnd { lsn, .. } => *lsn,
         }
     }
 
@@ -495,9 +477,6 @@ mod tests {
 
     #[test]
     fn test_extract_lsn() {
-        let transaction_table = TransactionTable::new();
-        let undo_phase = UndoPhase::new(transaction_table);
-
         let record = LogRecord::InsertRecord {
             lsn: 42,
             tx_id: TransactionId(1),
@@ -507,7 +486,7 @@ mod tests {
             prev_lsn: 0,
         };
 
-        assert_eq!(undo_phase.extract_lsn(&record), 42);
+        assert_eq!(record.lsn(), 42);
     }
 
     #[test]

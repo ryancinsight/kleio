@@ -68,7 +68,12 @@ impl RedoPhase {
     /// * `Err(RecoveryError)` if an error occurred during redo
     pub fn redo<P: AsRef<Path>>(&mut self, wal_path: P) -> Result<(), RecoveryError> {
         self.state = RecoveryState::Redo;
+        let result = self.replay(wal_path.as_ref());
+        self.state = if result.is_ok() { RecoveryState::Completed } else { RecoveryState::Failed };
+        result
+    }
 
+    fn replay(&mut self, wal_path: &Path) -> Result<(), RecoveryError> {
         // If there's no redo LSN, no redo is needed
         let redo_lsn = if let Some(lsn) = self.redo_lsn {
             lsn
@@ -80,7 +85,7 @@ impl RedoPhase {
         // log::info!("Starting redo phase from LSN {}", redo_lsn);
 
         // Create WAL reader from path
-        let reader = WalReader::with_defaults(wal_path.as_ref());
+        let reader = WalReader::with_defaults(wal_path);
         let iterator = reader
             .iter_records()
             .map_err(|e| RecoveryError::WalError(format!("Failed to create WAL iterator: {e}")))?;
@@ -92,38 +97,26 @@ impl RedoPhase {
         for result in iterator {
             let log_record = result
                 .map_err(|e| RecoveryError::WalError(format!("Failed to read WAL record: {e}")))?;
-            let record_lsn = self.get_record_lsn(&log_record);
+            let record_lsn = log_record.lsn();
             if record_lsn >= redo_lsn {
                 if let LogRecord::CompensationLogRecord { page_id, undone_lsn, .. } = &log_record {
                     if !self.requires_redo(*page_id, record_lsn) {
                         continue;
                     }
-                    if source_records.is_none() {
-                        let mut records = std::collections::HashMap::new();
-                        for result in reader
-                            .iter_records()
-                            .map_err(|e| RecoveryError::WalError(e.to_string()))?
-                        {
-                            let item =
-                                result.map_err(|e| RecoveryError::WalError(e.to_string()))?;
-                            if records.insert(self.get_record_lsn(&item), item).is_some() {
-                                return Err(RecoveryError::RedoError(
-                                    "Ambiguous compensation history".into(),
-                                ));
-                            }
-                        }
-                        source_records = Some(records);
-                    }
-                    let original =
-                        source_records.as_ref().and_then(|r| r.get(undone_lsn)).ok_or_else(
-                            || RecoveryError::RedoError("Missing compensated operation".into()),
-                        )?;
+                    let map_error = |e: crate::core::wal::reader::WalReaderError| {
+                        RecoveryError::WalError(e.to_string())
+                    };
+                    let sources = match &mut source_records {
+                        Some(index) => index,
+                        None => source_records.insert(reader.recovery_index().map_err(map_error)?),
+                    };
+                    let original = sources.get(*undone_lsn).map_err(map_error)?;
                     let pool = self.buffer_pool.as_ref().ok_or_else(|| {
                         RecoveryError::RedoError(
                             "Compensation requires the recovered buffer pool".into(),
                         )
                     })?;
-                    Self::compensate(pool, original, &log_record, false)?;
+                    Self::compensate(pool, &original, &log_record, false)?;
                 } else {
                     self.process_log_record(&log_record)?;
                 }
@@ -398,27 +391,6 @@ impl RedoPhase {
             dirty_pages_count: self.dirty_page_table.len(),
             cached_pages_count: self.cache_size(),
             state: self.state.clone(),
-        }
-    }
-
-    /// Extracts the LSN from a log record.
-    const fn get_record_lsn(&self, record: &LogRecord) -> Lsn {
-        self.extract_lsn(record)
-    }
-
-    /// Extract LSN from a log record
-    const fn extract_lsn(&self, record: &LogRecord) -> Lsn {
-        match record {
-            LogRecord::BeginTransaction { lsn, .. }
-            | LogRecord::CommitTransaction { lsn, .. }
-            | LogRecord::AbortTransaction { lsn, .. }
-            | LogRecord::InsertRecord { lsn, .. }
-            | LogRecord::DeleteRecord { lsn, .. }
-            | LogRecord::UpdateRecord { lsn, .. }
-            | LogRecord::NewPage { lsn, .. }
-            | LogRecord::CompensationLogRecord { lsn, .. }
-            | LogRecord::CheckpointBegin { lsn, .. }
-            | LogRecord::CheckpointEnd { lsn, .. } => *lsn,
         }
     }
 }

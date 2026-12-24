@@ -136,7 +136,7 @@ impl<'a> AnalysisPhase<'a> {
         let mut last = None;
         for item in records {
             let record = item.map_err(|e| RecoveryError::WalError(e.to_string()))?;
-            let lsn = self.get_record_lsn(&record);
+            let lsn = record.lsn();
             if last.is_some_and(|prior| prior >= lsn) {
                 return Err(RecoveryError::WalError("Ambiguous recovery LSN order".into()));
             }
@@ -196,22 +196,6 @@ impl<'a> AnalysisPhase<'a> {
     fn determine_redo_lsn(&mut self) {
         // The redo LSN is the minimum recovery LSN from the dirty page table
         self.result.redo_lsn = self.result.dirty_page_table.min_recovery_lsn();
-    }
-
-    /// Extracts the LSN from a log record.
-    const fn get_record_lsn(&self, record: &LogRecord) -> Lsn {
-        match record {
-            LogRecord::BeginTransaction { lsn, .. }
-            | LogRecord::CommitTransaction { lsn, .. }
-            | LogRecord::AbortTransaction { lsn, .. }
-            | LogRecord::InsertRecord { lsn, .. }
-            | LogRecord::DeleteRecord { lsn, .. }
-            | LogRecord::UpdateRecord { lsn, .. }
-            | LogRecord::NewPage { lsn, .. }
-            | LogRecord::CompensationLogRecord { lsn, .. }
-            | LogRecord::CheckpointBegin { lsn, .. }
-            | LogRecord::CheckpointEnd { lsn, .. } => *lsn,
-        }
     }
 }
 
