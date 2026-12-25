@@ -26,7 +26,8 @@ files remain outside this profile; the explicit reviewed-snapshot migration belo
 - Supported initial SQL subset: simple alphanumeric identifiers, one integer
   primary key, integer/text payloads, typed INSERT (including multi-row batch
   validation), CREATE TABLE, SELECT of all rows or primary-key equality,
-  non-primary-key UPDATE by equality, DELETE by primary-key equality, and
+  UPDATE of non-key columns by primary-key equality, DELETE by primary-key
+  equality, and
   BEGIN/COMMIT/ROLLBACK. Text primary keys, generated keys, unique secondary
   columns, complex predicates, ordering, limits, DROP, VACUUM, and similarity
   search are outside the profile. Preflight rejections do not mutate an active

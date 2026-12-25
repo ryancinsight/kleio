@@ -860,7 +860,8 @@ fn indexed_select_matches_active_scan_independent_integer_oracle_and_typed_order
     db.execute("CREATE INDEX AmountIndex ON Ledger (amount)").unwrap();
     let wal = path.join("rows.db.wal");
     let before = std::fs::read(&wal).unwrap();
-    let mut queries: Vec<(String, Vec<(i64, Option<i128>, &str)>)> = Vec::new();
+    type LedgerRow<'a> = (i64, Option<i128>, &'a str);
+    let mut queries: Vec<(String, Vec<LedgerRow>)> = Vec::new();
     for (op, predicate) in [
         ("=", (|a, b| a == b) as fn(i128, i128) -> bool),
         ("!=", (|a, b| a != b)),
@@ -909,8 +910,7 @@ fn indexed_select_matches_active_scan_independent_integer_oracle_and_typed_order
         let sql=format!("SELECT memo,amount,id,amount FROM Ledger WHERE {where_clause} ORDER BY amount DESC,id ASC");
         let result = db.query(&sql).unwrap();
         let crate::api::types::QueryResult::Data(data) = result else {
-            assert!(false, "expected indexed data");
-            continue;
+            panic!("expected indexed data")
         };
         assert_eq!(data.columns, ["memo", "amount", "id", "amount"]);
         assert_eq!(data.rows.len(), expected.len(), "{where_clause}");
@@ -923,7 +923,7 @@ fn indexed_select_matches_active_scan_independent_integer_oracle_and_typed_order
                         assert_eq!((value.coefficient(), value.scale()), (*coefficient, 4));
                     }
                     (Value::Null, None) => {}
-                    _ => assert!(false, "unexpected typed cell"),
+                    _ => panic!("unexpected typed cell"),
                 }
             }
         }
@@ -944,7 +944,7 @@ fn indexed_select_matches_active_scan_independent_integer_oracle_and_typed_order
                     assert_eq!((value.coefficient(), value.scale()), (*coefficient, 4))
                 }
                 (Value::Null, None) => {}
-                _ => assert!(false, "unexpected scan cell"),
+                _ => panic!("unexpected scan cell"),
             }
         }
     }
@@ -958,8 +958,7 @@ fn indexed_select_matches_active_scan_independent_integer_oracle_and_typed_order
         )
         .unwrap();
     let crate::api::types::QueryResult::Data(prepared) = prepared else {
-        assert!(false, "expected result");
-        return;
+        panic!("expected result")
     };
     assert_eq!(prepared.rows[0].values[0], Value::Integer(i64::MAX));
     assert_eq!(prepared.rows[1].values[0], Value::Integer(7));
@@ -1095,7 +1094,7 @@ fn all_indexed_mutation_comparisons_match_independent_coefficients() {
                     assert_eq!((value.coefficient(), value.scale()), (c, 4))
                 }
                 (Value::Null, None) => {}
-                _ => assert!(false, "incorrect typed cell"),
+                _ => panic!("incorrect typed cell"),
             }
             assert_eq!(
                 row.values[2],
@@ -1135,12 +1134,12 @@ fn all_indexed_mutation_comparisons_match_independent_coefficients() {
         let amount = Value::Decimal(Decimal::from_coefficient(threshold, 5).unwrap());
         let update = format!("UPDATE Ledger SET memo='changed' WHERE amount{op}?");
         assert_eq!(
-            db.execute_with_params(&update, &[amount.clone()]).unwrap().row_count(),
+            db.execute_with_params(&update, std::slice::from_ref(&amount)).unwrap().row_count(),
             matching.len()
         );
         check(&mut db, &matching, false);
         let reset = format!("UPDATE Ledger SET memo='seed' WHERE amount{op}?");
-        db.execute_with_params(&reset, &[amount.clone()]).unwrap();
+        db.execute_with_params(&reset, std::slice::from_ref(&amount)).unwrap();
         let delete = format!("DELETE FROM Ledger WHERE amount{op}?");
         assert_eq!(db.execute_with_params(&delete, &[amount]).unwrap().row_count(), matching.len());
         check(&mut db, &matching, true);
@@ -1268,12 +1267,10 @@ fn named_select_fails_closed_if_authoritative_selected_point_is_missing_or_misma
     let mut corrupt = original.clone();
     let row = corrupt.last_mut().unwrap();
     let crate::core::storage::engine::traits::RowMutation::Put(value) = &mut row.mutation else {
-        assert!(false, "expected value event");
-        return;
+        panic!("expected value event")
     };
     let DataType::Map(mut map) = deserialize_data_type(value).unwrap() else {
-        assert!(false, "row not map");
-        return;
+        panic!("row not map")
     };
     map.0.insert(b"amount".to_vec(), DataType::Decimal(exact("2.0000")));
     *value = serialize_data_type(&DataType::Map(map)).unwrap();
@@ -1283,12 +1280,10 @@ fn named_select_fails_closed_if_authoritative_selected_point_is_missing_or_misma
     let mut wrong_owner = original.clone();
     let row = wrong_owner.last_mut().unwrap();
     let crate::core::storage::engine::traits::RowMutation::Put(value) = &mut row.mutation else {
-        assert!(false, "expected value event");
-        return;
+        panic!("expected value event")
     };
     let DataType::Map(mut map) = deserialize_data_type(value).unwrap() else {
-        assert!(false, "row not map");
-        return;
+        panic!("row not map")
     };
     map.0.insert(b"id".to_vec(), DataType::Integer(333));
     *value = serialize_data_type(&DataType::Map(map)).unwrap();

@@ -165,7 +165,7 @@ fn test_gc_removes_key_after_authoritative_rollback() {
     assert_eq!(store.data[&key].len(), 1);
     store.log_wal_entry(&WalEntry::TransactionRollback { lsn: 1, transaction_id: 1 }).unwrap();
     store.gc(GcHorizon::Quiescent, &committed_ids).unwrap();
-    assert!(store.data.get(&key).is_none());
+    assert!(!store.data.contains_key(&key));
 }
 
 #[test]

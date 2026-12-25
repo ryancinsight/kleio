@@ -1,7 +1,7 @@
 use crate::core::common::serialization::deserialize_bounded_bytes;
 use crate::core::common::traits::DataSerializer;
 use crate::core::common::OxidbError; // Changed
-use crate::core::storage::engine::traits::{visible_value, RowEvent};
+use crate::core::storage::engine::traits::{visible_value, RawRows, RowEvent};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{rename, File, OpenOptions};
 use std::io::{BufRead, BufReader, BufWriter, ErrorKind, Read, Write};
@@ -141,7 +141,7 @@ fn reject_snapshot_sidecars(path: &Path) -> Result<(), OxidbError> {
 /// store (which may promote temporary files or checkpoint on Drop). The
 /// format lacks historical transaction authority; caller supplies the
 /// reviewed committed-row snapshot, not a live database or WAL.
-pub(super) fn read_reviewed_snapshot(path: &Path) -> Result<Vec<(Vec<u8>, Vec<u8>)>, OxidbError> {
+pub(super) fn read_reviewed_snapshot(path: &Path) -> Result<RawRows, OxidbError> {
     const MAX_SNAPSHOT: u64 = 64 * 1024 * 1024;
     if !std::fs::symlink_metadata(path)?.file_type().is_file() {
         return Err(OxidbError::Storage("Reviewed legacy snapshot must be a regular file".into()));

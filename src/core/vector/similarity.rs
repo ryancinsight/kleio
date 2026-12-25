@@ -134,7 +134,7 @@ mod tests {
                 assert_eq!(dim1, 2);
                 assert_eq!(dim2, 3);
             }
-            _ => assert!(false, "Expected VectorDimensionMismatch"),
+            _ => panic!("Expected VectorDimensionMismatch"),
         }
     }
 
@@ -167,7 +167,7 @@ mod tests {
         // Magnitude v1 = sqrt(1^2 + 2^2) = sqrt(1 + 4) = sqrt(5)
         // Magnitude v2 = sqrt(3^2 + 4^2) = sqrt(9 + 16) = sqrt(25) = 5
         // Cosine similarity = 11 / (sqrt(5) * 5) = 11 / (2.236067977 * 5) = 11 / 11.180339887 = 0.98386991
-        assert_relative_eq!(cosine_similarity(&v1, &v2).unwrap(), 0.983_869_91, epsilon = 1e-6);
+        assert_relative_eq!(cosine_similarity(&v1, &v2).unwrap(), 0.983_869_9, epsilon = 1e-6);
     }
 
     #[test]
@@ -179,7 +179,7 @@ mod tests {
                 assert_eq!(dim1, 2);
                 assert_eq!(dim2, 3);
             }
-            _ => assert!(false, "Expected VectorDimensionMismatch"),
+            _ => panic!("Expected VectorDimensionMismatch"),
         }
     }
 
@@ -189,7 +189,7 @@ mod tests {
         let v2 = [1.0, 2.0];
         match cosine_similarity(&v1, &v2) {
             Err(OxidbError::VectorMagnitudeZero) => {}
-            _ => assert!(false, "Expected VectorMagnitudeZero"),
+            _ => panic!("Expected VectorMagnitudeZero"),
         }
     }
 
@@ -199,7 +199,7 @@ mod tests {
         let v2 = [0.0, 0.0];
         match cosine_similarity(&v1, &v2) {
             Err(OxidbError::VectorMagnitudeZero) => {}
-            _ => assert!(false, "Expected VectorMagnitudeZero"),
+            _ => panic!("Expected VectorMagnitudeZero"),
         }
     }
 
@@ -209,10 +209,7 @@ mod tests {
         let v2: [f32; 0] = [];
         match cosine_similarity(&v1, &v2) {
             Err(OxidbError::VectorMagnitudeZero) => {} // Or handle as 1.0 or error, depending on definition for empty vectors
-            _ => assert!(
-                false,
-                "Expected VectorMagnitudeZero for empty vectors or specific handling"
-            ),
+            _ => panic!("Expected VectorMagnitudeZero for empty vectors or specific handling"),
         }
     }
 }

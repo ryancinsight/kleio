@@ -72,9 +72,7 @@ impl<S: KeyValueStore<Key, Vec<u8>> + 'static> ExecutionOperator for TableScanOp
             }
 
             // Exact schema-owned locator prefix, not a bare table-name prefix.
-            let Some(suffix) = key_bytes.strip_prefix(prefix.as_bytes()) else {
-                return None;
-            };
+            let suffix = key_bytes.strip_prefix(prefix.as_bytes())?;
             if primary.is_none()
                 && std::str::from_utf8(suffix)
                     .ok()

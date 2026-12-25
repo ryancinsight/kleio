@@ -66,6 +66,7 @@ pub struct ParameterizedCommand {
 /// Enum defining the different types of commands the database can execute.
 /// These are internal representations, not directly parsed from strings yet.
 #[derive(Debug, PartialEq, Clone)] // For testing and inspection
+#[expect(clippy::large_enum_variant, reason = "one statement is alive at a time")]
 pub enum Command {
     // Transaction control commands
     BeginTransaction,
@@ -124,16 +125,6 @@ pub enum Command {
         parameters: Vec<ParamValue>,
     },
 }
-
-// Example of how these might be constructed (not strictly part of this file,
-// but for conceptual clarity - API layer will do this)
-// pub fn create_insert_command(key: Key, value: Value) -> Command {
-//     Command::Insert { key, value }
-// }
-//
-// pub fn create_get_command(key: Key) -> Command {
-//     Command::Get { key }
-// }
 
 impl Command {
     /// This command representation carries order and limit for compatibility,

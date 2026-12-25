@@ -212,10 +212,19 @@ impl TransactionManager {
     /// - Transaction not found in active transactions
     /// - Writing the COMMIT record to the WAL fails
     pub fn commit_transaction(&mut self) -> Result<(), IoError> {
-        self.current_active_transaction_id
-            .map_or(Ok(()), |tx_id| self.commit_transaction_by_id(tx_id))
+        let Some(tx_id) = self.current_active_transaction_id else {
+            return Ok(());
+        };
+        let result = self.commit_transaction_by_id(tx_id);
+        if result.is_err() {
+            // Implicit statements all use ID 0. A failed one must not block the next.
+            self.active_transactions.remove(&tx_id);
+        }
+        result
     }
 
+    /// Commit one transaction. After a failed log write it stays active, so that
+    /// an abort can log its own decision.
     pub(crate) fn commit_transaction_by_id(
         &mut self,
         tx_id: CommonTransactionId,
@@ -231,14 +240,19 @@ impl TransactionManager {
             prev_lsn: transaction.prev_lsn, // Use the LSN of the prior record for this txn
         };
 
-        // Attempt to write to WAL.
-        self.wal_writer
+        let logged = self
+            .wal_writer
             .as_mut()
-            .ok_or_else(|| IoError::other("No logical WAL in physical authority"))?
-            .add_record(&commit_log_record)?;
-
-        // If WAL write is successful, then proceed to update transaction state
+            .ok_or_else(|| IoError::other("No logical WAL in physical authority"))
+            .and_then(|writer| writer.add_record(&commit_log_record));
         transaction.prev_lsn = lsn; // Update transaction's prev_lsn to this commit record's LSN
+        if let Err(error) = logged {
+            // The writer keeps the record and writes it with the next flush. An
+            // abort must still be able to log its own decision after it.
+            self.active_transactions.insert(tx_id, transaction);
+            return Err(error);
+        }
+
         transaction.set_state(TransactionState::Committed);
         self.add_committed_tx_id(tx_id);
 
@@ -464,12 +478,12 @@ mod tests {
         let records = read_records_from_file(&wal_path).expect("Should read WAL records");
         assert_eq!(records.len(), 1, "Should be one BeginTransaction log record");
 
-        match records.get(0) {
+        match records.first() {
             Some(LogRecord::BeginTransaction { lsn, tx_id }) => {
                 assert_eq!(*lsn, 0, "LSN of BeginTransaction should be 0");
                 assert_eq!(*tx_id, tx_id_val, "Transaction ID should match"); // tx_id_val is TransactionId
             }
-            other => assert!(false, "Expected BeginTransaction, got {:?}", other),
+            other => panic!("Expected BeginTransaction, got {:?}", other),
         }
         cleanup_dir(&test_dir_path);
     }
@@ -488,12 +502,12 @@ mod tests {
         let records = read_records_from_file(&wal_path).expect("Should read WAL records");
         assert_eq!(records.len(), 2, "Should be two log records: Begin and Commit");
 
-        match records.get(0) {
+        match records.first() {
             Some(LogRecord::BeginTransaction { lsn, tx_id }) => {
                 assert_eq!(*lsn, begin_lsn);
                 assert_eq!(*tx_id, tx_id_val); // Compare TransactionId with TransactionId
             }
-            other => assert!(false, "Expected BeginTransaction at index 0, got {:?}", other),
+            other => panic!("Expected BeginTransaction at index 0, got {:?}", other),
         }
 
         match records.get(1) {
@@ -502,7 +516,7 @@ mod tests {
                 assert_eq!(*tx_id, tx_id_val); // Compare TransactionId
                 assert_eq!(*prev_lsn, begin_lsn, "Commit's prev_lsn should be Begin's LSN");
             }
-            other => assert!(false, "Expected CommitTransaction at index 1, got {:?}", other),
+            other => panic!("Expected CommitTransaction at index 1, got {:?}", other),
         }
 
         assert!(manager.is_committed(tx_id_val)); // Pass TransactionId
@@ -529,10 +543,10 @@ mod tests {
                 assert_eq!(*tx_id, tx_id_val); // Compare TransactionId
                 assert_eq!(*prev_lsn, begin_lsn, "Abort's prev_lsn should be Begin's LSN");
             }
-            other => assert!(false, "Expected AbortTransaction at index 1, got {:?}", other),
+            other => panic!("Expected AbortTransaction at index 1, got {:?}", other),
         }
         assert!(!manager.is_committed(tx_id_val)); // Pass TransactionId
-        assert!(manager.active_transactions.get(&tx_id_val).is_none()); // Use TransactionId for get
+        assert!(!manager.active_transactions.contains_key(&tx_id_val)); // Use TransactionId for get
         cleanup_dir(&test_dir_path);
     }
 
@@ -558,16 +572,25 @@ mod tests {
 
         // Begin transaction might also fail if it tries to flush to a directory
         let begin_result = manager.begin_transaction();
-        if begin_result.is_ok() {
-            let tx_id_val = begin_result.unwrap().id;
+        if let Ok(transaction) = begin_result {
+            let tx_id_val = transaction.id;
             let commit_result = manager.commit_transaction();
             assert!(commit_result.is_err(), "Commit should fail due to WAL write error");
             assert!(!manager.is_committed(tx_id_val));
-        } else {
-            // This path is more likely if WalWriter::new doesn't fail but flush does.
-            assert!(begin_result.is_err(), "Begin transaction should fail if WAL is broken.");
         }
         cleanup_dir(&test_specific_dir); // Clean up the created directory
+    }
+
+    #[test]
+    fn a_failed_implicit_commit_does_not_block_the_next_statement() {
+        // A directory in the log's place makes every write fail.
+        let directory = tempfile::tempdir().unwrap();
+        let writer = WalWriter::new(directory.path().to_path_buf(), Default::default());
+        let mut manager = TransactionManager::new(writer, Arc::new(LogManager::new()));
+        for _ in 0..2 {
+            manager.begin_transaction_with_id(CommonTransactionId(0)).unwrap();
+            assert!(manager.commit_transaction().is_err());
+        }
     }
 
     #[test]

@@ -1036,8 +1036,7 @@ mod tests {
         advance_clock(&mut writer, flush_interval_ms / 2);
 
         let LogRecord::BeginTransaction { lsn: prev_lsn_for_commit, .. } = record1 else {
-            assert!(false, "Expected BeginTransaction record for record1");
-            unreachable!()
+            panic!("Expected BeginTransaction record for record1")
         };
         let record_commit = LogRecord::CommitTransaction {
             lsn: next_lsn(),
@@ -1126,8 +1125,7 @@ mod tests {
 
         // A commit takes priority even if periodic flushing is due; both records flush together.
         let LogRecord::BeginTransaction { lsn: prev_lsn_for_commit2, .. } = record1 else {
-            assert!(false, "Expected BeginTransaction record for record1");
-            unreachable!()
+            panic!("Expected BeginTransaction record for record1")
         };
         let record_commit = LogRecord::CommitTransaction {
             lsn: next_lsn(),
@@ -1226,8 +1224,7 @@ mod tests {
         );
 
         let LogRecord::BeginTransaction { lsn: prev_lsn_for_commit3, .. } = record1 else {
-            assert!(false, "Expected BeginTransaction record for record1");
-            unreachable!()
+            panic!("Expected BeginTransaction record for record1")
         };
         let record_commit = LogRecord::CommitTransaction {
             lsn: next_lsn(),

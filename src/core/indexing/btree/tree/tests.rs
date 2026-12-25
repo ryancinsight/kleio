@@ -94,7 +94,7 @@ fn test_new_tree_creation() {
         assert!(keys.is_empty());
         assert!(values.is_empty());
     } else {
-        assert!(false, "Root should be an empty leaf node");
+        panic!("Root should be an empty leaf node");
     }
 }
 
@@ -168,7 +168,7 @@ fn test_insert_multiple_no_split_and_find() {
         assert_eq!(keys[2], k("mango"));
         assert!(keys.len() == tree.order - 1);
     } else {
-        assert!(false, "Root should be a leaf node");
+        panic!("Root should be a leaf node");
     }
 }
 
@@ -210,7 +210,7 @@ fn test_insert_causing_leaf_split_and_new_root() {
             assert_eq!(l_values, vec![vec![pk("v_a")]]);
             assert_eq!(l_next, Some(child1_page_id));
         } else {
-            assert!(false, "Child 0 is not a Leaf as expected");
+            panic!("Child 0 is not a Leaf as expected");
         }
         let right_leaf = tree.read_node(child1_page_id).expect("Read child1 failed");
         if let BPlusTreeNode::Leaf {
@@ -227,10 +227,10 @@ fn test_insert_causing_leaf_split_and_new_root() {
             assert_eq!(rl_values, vec![vec![pk("v_b")], vec![pk("v_c")], vec![pk("v_d")]]);
             assert_eq!(rl_next, None);
         } else {
-            assert!(false, "Child 1 is not a Leaf as expected");
+            panic!("Child 1 is not a Leaf as expected");
         }
     } else {
-        assert!(false, "New root is not an Internal node as expected");
+        panic!("New root is not an Internal node as expected");
     }
     assert_eq!(tree.find_primary_keys(&k("d")).expect("Find d failed"), Some(vec![pk("v_d")]));
 }
@@ -252,7 +252,7 @@ fn test_delete_from_leaf_no_underflow() {
     if let BPlusTreeNode::Leaf { keys, .. } = root_node {
         assert_eq!(keys, vec![k("a"), k("c")]);
     } else {
-        assert!(false, "Should be leaf root");
+        panic!("Should be leaf root");
     }
 }
 
@@ -295,7 +295,7 @@ fn test_delete_causing_underflow_simple_root_empty() {
     if let BPlusTreeNode::Leaf { keys, .. } = root_node {
         assert!(keys.is_empty(), "Root leaf should be empty but not removed");
     } else {
-        assert!(false, "Root should remain a leaf");
+        panic!("Root should remain a leaf");
     }
 }
 
@@ -318,8 +318,7 @@ fn test_delete_leaf_borrow_from_right_sibling() -> Result<(), OxidbError> {
             (children[0], children[1])
         }
         _ => {
-            assert!(false, "Root should be internal");
-            (0, 0) // This will never be reached
+            panic!("Root should be internal")
         }
     };
 
@@ -333,8 +332,7 @@ fn test_delete_leaf_borrow_from_right_sibling() -> Result<(), OxidbError> {
             (children[0], children[1])
         }
         _ => {
-            assert!(false, "Root should remain internal");
-            (0, 0) // This will never be reached
+            panic!("Root should remain internal")
         }
     };
 
@@ -348,7 +346,7 @@ fn test_delete_leaf_borrow_from_right_sibling() -> Result<(), OxidbError> {
             assert_eq!(*parent_page_id, Some(root_pid));
             assert_eq!(next_leaf, &Some(final_l2_pid));
         }
-        _ => assert!(false, "L1 should be a Leaf node"),
+        _ => panic!("L1 should be a Leaf node"),
     }
 
     let final_l2_node = tree.read_node(final_l2_pid)?;
@@ -358,7 +356,7 @@ fn test_delete_leaf_borrow_from_right_sibling() -> Result<(), OxidbError> {
             assert_eq!(*parent_page_id, Some(root_pid));
             assert_eq!(next_leaf, &None);
         }
-        _ => assert!(false, "L2 should be a Leaf node"),
+        _ => panic!("L2 should be a Leaf node"),
     }
     Ok(())
 }
@@ -504,7 +502,7 @@ fn test_delete_internal_borrow_from_right_sibling() -> Result<(), OxidbError> {
                 "Root children incorrect"
             );
         }
-        _ => assert!(false, "Root not internal"),
+        _ => panic!("Root not internal"),
     }
 
     let il0_node_after = tree.read_node(page_internal_left)?;
@@ -519,7 +517,7 @@ fn test_delete_internal_borrow_from_right_sibling() -> Result<(), OxidbError> {
             let merged_l0l1_node = tree.read_node(merged_l0l1_page_id)?;
             assert_eq!(merged_l0l1_node.get_keys().as_slice(), &[k("02")]); // L0 was [k("00")], L1 was [k("02")]. After deleting k("00"), L0 merges L1.
         }
-        _ => assert!(false, "IL0 not internal"),
+        _ => panic!("IL0 not internal"),
     }
 
     let il1_node_after = tree.read_node(page_internal_right)?;
@@ -528,7 +526,7 @@ fn test_delete_internal_borrow_from_right_sibling() -> Result<(), OxidbError> {
             assert_eq!(keys.as_slice(), &[k("12")]);
             assert_eq!(children.as_slice(), &[page_leaf_3, page_leaf_4]);
         }
-        _ => assert!(false, "IL1 not internal"),
+        _ => panic!("IL1 not internal"),
     }
     Ok(())
 }
@@ -642,8 +640,7 @@ fn test_delete_internal_merge_with_left_sibling() -> Result<(), OxidbError> {
             assert_eq!(merged_l0l1.get_keys().as_slice(), &[k("01")]); // L0 got k00, L1 got k01, merged L0L1 on L0 gets k01
         }
         _ => {
-            assert!(false, "New root is not internal as expected after merge cascade");
-            unreachable!()
+            panic!("New root is not internal as expected after merge cascade")
         }
     }
     Ok(())
@@ -754,8 +751,7 @@ fn test_delete_internal_merge_with_right_sibling() -> Result<(), OxidbError> {
     match &root_node_after {
         Internal { children, .. } => assert_eq!(children.as_slice(), &[IL0_PID, IL2_PID]),
         _ => {
-            assert!(false, "Root not internal");
-            unreachable!()
+            panic!("Root not internal")
         }
     }
 
@@ -783,8 +779,7 @@ fn test_delete_recursive_จน_root_is_leaf() -> Result<(), OxidbError> {
     match final_root_node {
         Leaf { keys, .. } => assert_eq!(keys, vec![k("3")]),
         _ => {
-            assert!(false, "Root should be leaf at the end");
-            unreachable!()
+            panic!("Root should be leaf at the end")
         }
     }
     Ok(())

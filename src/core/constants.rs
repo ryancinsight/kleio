@@ -1,7 +1,4 @@
-/// Database configuration constants following domain-driven design principles
-///
-/// This module centralizes all configurable constants to avoid magic numbers
-/// throughout the codebase and enable easy tuning for different deployment scenarios.
+//! Tunable limits, sizes and timeouts of the engine.
 
 // === Storage Layer Constants ===
 
@@ -49,7 +46,7 @@ pub const HASH_INDEX_DEFAULT_BUCKETS: usize = 1024;
 pub const HNSW_DEFAULT_MAX_CONNECTIONS: usize = 16;
 
 /// HNSW construction parameter for layer selection
-pub const HNSW_DEFAULT_ML: f64 = 1.4426950408889634; // 1.0 / ln(2.0)
+pub const HNSW_DEFAULT_ML: f64 = std::f64::consts::LOG2_E; // 1.0 / ln(2.0)
 
 // === Vector Operations Constants ===
 
@@ -156,60 +153,14 @@ pub const HEARTBEAT_INTERVAL_MS: u64 = 1_000;
 
 // === Configuration Validation ===
 
-/// Validate that critical constants are within reasonable bounds
-pub const fn validate_constants() {
-    // Ensure page size is power of 2 and reasonable
-    assert!(PAGE_SIZE.is_power_of_two());
-    assert!(PAGE_SIZE >= 1024 && PAGE_SIZE <= 65536);
-
-    // Ensure buffer pool sizes are reasonable
-    assert!(DEFAULT_BUFFER_POOL_SIZE <= MAX_BUFFER_POOL_SIZE);
-
-    // Ensure timeouts are reasonable
-    assert!(DEFAULT_QUERY_TIMEOUT_MS >= 1000); // At least 1 second
+const _: () = {
+    assert!(PAGE_SIZE.is_power_of_two() && PAGE_SIZE >= 1024 && PAGE_SIZE <= 65536);
+    // The buffer pool holds at least ten pages.
+    assert!(DEFAULT_BUFFER_POOL_SIZE >= 10 && DEFAULT_BUFFER_POOL_SIZE <= MAX_BUFFER_POOL_SIZE);
+    assert!(DEFAULT_QUERY_TIMEOUT_MS >= 1000);
     assert!(DEFAULT_TRANSACTION_TIMEOUT_MS >= 1000);
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_constants_validation() {
-        validate_constants();
-    }
-
-    #[test]
-    fn test_page_size_alignment() {
-        assert_eq!(PAGE_SIZE % 1024, 0); // Should be KB-aligned
-        assert!(PAGE_SIZE.is_power_of_two()); // Should be power of 2
-    }
-
-    #[test]
-    fn test_buffer_pool_constraints() {
-        assert!(DEFAULT_BUFFER_POOL_SIZE > 0);
-        assert!(DEFAULT_BUFFER_POOL_SIZE <= MAX_BUFFER_POOL_SIZE);
-
-        // Buffer pool should be able to hold at least 10 pages
-        assert!(DEFAULT_BUFFER_POOL_SIZE >= 10);
-    }
-
-    #[test]
-    fn test_timeout_reasonableness() {
-        // Timeouts should be at least 1 second
-        assert!(DEFAULT_QUERY_TIMEOUT_MS >= 1000);
-        assert!(DEFAULT_TRANSACTION_TIMEOUT_MS >= 1000);
-        assert!(DEFAULT_LOCK_TIMEOUT_MS >= 1000);
-
-        // Connection timeouts should be reasonable
-        assert!(DEFAULT_CONNECTION_IDLE_TIMEOUT_MS >= 60_000); // At least 1 minute
-    }
-
-    #[test]
-    fn test_vector_constraints() {
-        assert!(MAX_VECTOR_DIMENSION > 0);
-        assert!(MAX_VECTOR_DIMENSION <= 10_000); // Reasonable upper bound
-        assert!(DEFAULT_SIMILARITY_SEARCH_K > 0);
-        assert!(DEFAULT_SIMILARITY_SEARCH_K <= 1000); // Reasonable upper bound
-    }
-}
+    assert!(DEFAULT_LOCK_TIMEOUT_MS >= 1000);
+    assert!(DEFAULT_CONNECTION_IDLE_TIMEOUT_MS >= 60_000);
+    assert!(MAX_VECTOR_DIMENSION > 0 && MAX_VECTOR_DIMENSION <= 10_000);
+    assert!(DEFAULT_SIMILARITY_SEARCH_K > 0 && DEFAULT_SIMILARITY_SEARCH_K <= 1000);
+};

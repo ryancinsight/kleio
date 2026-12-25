@@ -3,7 +3,7 @@
 *   **Status:** Proposed
 *   **Date:** $(date +'%Y-%m-%d')
 *   **Deciders:** AI Architect
-*   **Context:** The Oxidb cathedral requires a persistent storage mechanism to store and retrieve data. This is a foundational component for all database operations. The `progress_ledger.md` indicates the Storage Engine is "Under Construction," but no formal ADR exists to guide its development.
+*   **Context:** The Oxidb cathedral requires a persistent storage mechanism to store and retrieve data. This is a foundational component for all database operations.
 *   **Decision:** We will design and implement a Storage Engine based on a Key-Value abstraction. The initial implementation will be a simple, single-file based Key-Value store to facilitate rapid prototyping and establish core interfaces. Future ADRs may propose more sophisticated storage mechanisms (e.g., LSM Trees, B-Trees, page-based storage).
 
 ## Requirements

@@ -6,7 +6,6 @@ use std::io::Cursor;
 
 // Constants for TablePage layout within Page.data buffer
 // The Page.data buffer is PAGE_SIZE - PAGE_HEADER_SIZE bytes long.
-// pub(crate) const PAGE_DATA_SIZE_FOR_TESTING: usize = PAGE_SIZE - PAGE_HEADER_SIZE; // Removed, use PAGE_DATA_AREA_SIZE
 
 // Offset for the number of records (u16)
 pub(crate) const NUM_RECORDS_METADATA_OFFSET: usize = 0;
@@ -241,7 +240,9 @@ impl TablePage {
         let mut reusable = None;
         let mut first_live = None::<usize>;
         for (index, bytes) in page_data[SLOTS_ARRAY_DATA_OFFSET..old_directory_end]
-            .chunks_exact(Slot::SERIALIZED_SIZE)
+            .as_chunks::<{ Slot::SERIALIZED_SIZE }>()
+            .0
+            .iter()
             .enumerate()
         {
             let slot = Slot::deserialize(bytes)?;
@@ -284,7 +285,8 @@ impl TablePage {
         if let Some(start) = first_live.filter(|_| shift != 0) {
             page_data.copy_within(start..frontier, start + shift);
             for bytes in page_data[SLOTS_ARRAY_DATA_OFFSET..old_directory_end]
-                .chunks_exact_mut(Slot::SERIALIZED_SIZE)
+                .as_chunks_mut::<{ Slot::SERIALIZED_SIZE }>()
+                .0
             {
                 let slot = Slot::deserialize(bytes)?;
                 if slot.length != 0 {
@@ -319,8 +321,9 @@ impl TablePage {
             return Err(invalid());
         }
         let mut occupied = [0u64; PAGE_SIZE / 64];
-        for bytes in
-            page_data[SLOTS_ARRAY_DATA_OFFSET..directory_end].chunks_exact(Slot::SERIALIZED_SIZE)
+        for bytes in page_data[SLOTS_ARRAY_DATA_OFFSET..directory_end]
+            .as_chunks::<{ Slot::SERIALIZED_SIZE }>()
+            .0
         {
             let slot = Slot::deserialize(bytes)?;
             if slot.length == 0 {

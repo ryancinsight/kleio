@@ -35,8 +35,6 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
             active_tx.redo_log.clear();
             active_tx.undo_log.clear();
 
-            // let lsn = self.log_manager.next_lsn(); // This LSN was for the store's WAL entry, now removed.
-            // active_tx.prev_lsn = lsn; // DO NOT UPDATE prev_lsn here with this.
             // TM::commit_transaction will use the existing active_tx.prev_lsn
             // (set by the last data op) and then update it to the commit record's LSN.
 

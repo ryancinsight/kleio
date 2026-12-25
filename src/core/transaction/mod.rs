@@ -109,11 +109,6 @@ impl Transaction {
 pub mod acid_manager; // Comprehensive ACID transaction manager
 pub mod lock_manager;
 pub mod manager;
-// pub mod transaction; // This line is removed
-// pub mod types; // Assuming types.rs might be added later or was a misunderstanding
 
 pub use lock_manager::{LockManager, LockType};
 pub use manager::TransactionManager;
-// pub use transaction::{Transaction, TransactionState}; // This line is removed - already defined above
-// TransactionError is now part of the main OxidbError enum
-// pub use crate::core::common::error::TransactionError;

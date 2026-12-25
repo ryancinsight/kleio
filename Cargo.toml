@@ -67,6 +67,13 @@ members = [
 ]
 resolver = "2"
 
+[workspace.lints.clippy]
+todo = "deny"
+unimplemented = "deny"
+
+[lints]
+workspace = true
+
 [[bench]]
 name = "database_benchmarks"
 harness = false

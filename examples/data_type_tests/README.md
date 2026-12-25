@@ -43,7 +43,7 @@ The application will:
 3. Execute a series of tests, printing output for each operation (CREATE TABLE, INSERT, SELECT).
 4. Report successes, errors, and retrieved data to standard output.
 
-Observe the output to understand how `oxidb` handles each test case. The full output of a test run has been saved to `test_output.log`.
+Observe the output to understand how `oxidb` handles each test case.
 
 ## Test Results and Observations (from run on [Date of Test])
 

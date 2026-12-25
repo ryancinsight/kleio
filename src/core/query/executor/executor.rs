@@ -179,7 +179,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         table_column: &str,
         value: i64,
     ) -> Result<(), OxidbError> {
-        if value < 0 || value > MAX_AUTO_INCREMENT_VALUE {
+        if !(0..=MAX_AUTO_INCREMENT_VALUE).contains(&value) {
             return Err(OxidbError::InvalidAutoIncrementValue {
                 value,
                 max_allowed: MAX_AUTO_INCREMENT_VALUE,
@@ -215,7 +215,6 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
     }
 
     /// Get the index base path
-    #[must_use]
     pub fn index_base_path(&self) -> Result<PathBuf, OxidbError> {
         Ok(self
             .index_manager

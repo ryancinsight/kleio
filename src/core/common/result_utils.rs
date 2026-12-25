@@ -67,10 +67,7 @@ impl<T> TestResultExt<T> for Result<T, OxidbError> {
         match self {
             Ok(val) => val,
             Err(e) => {
-                // Use assert! for test failures instead of panic!
-                assert!(false, "Test failed with error: {:?}", e);
-                // This line will never be reached due to the assert! above
-                unreachable!()
+                panic!("Test failed with error: {:?}", e)
             }
         }
     }
@@ -79,10 +76,7 @@ impl<T> TestResultExt<T> for Result<T, OxidbError> {
         match self {
             Ok(val) => val,
             Err(e) => {
-                // Use assert! for test failures instead of panic!
-                assert!(false, "Test failed: {}: {:?}", msg, e);
-                // This line will never be reached due to the assert! above
-                unreachable!()
+                panic!("Test failed: {}: {:?}", msg, e)
             }
         }
     }
@@ -94,10 +88,7 @@ impl<T> TestResultExt<T> for Option<T> {
         match self {
             Some(val) => val,
             None => {
-                // Use assert! for test failures instead of panic!
-                assert!(false, "Test failed: Option was None");
-                // This line will never be reached due to the assert! above
-                unreachable!()
+                panic!("Test failed: Option was None")
             }
         }
     }
@@ -106,10 +97,7 @@ impl<T> TestResultExt<T> for Option<T> {
         match self {
             Some(val) => val,
             None => {
-                // Use assert! for test failures instead of panic!
-                assert!(false, "Test failed: {}: Option was None", msg);
-                // This line will never be reached due to the assert! above
-                unreachable!()
+                panic!("Test failed: {}: Option was None", msg)
             }
         }
     }

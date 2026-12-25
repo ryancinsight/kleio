@@ -11,7 +11,3 @@ pub use log_manager::LogManager;
 pub use log_record::{ActiveTransactionInfo, DirtyPageInfo, LogRecord, PageType};
 pub use reader::{WalReader, WalReaderConfig, WalReaderError, WalRecordIterator, WalStatistics};
 pub use writer::{WalWriter, WalWriterConfig};
-
-// Potentially other modules related to WAL in the future:
-// pub mod wal_manager;
-// pub mod recovery_manager;

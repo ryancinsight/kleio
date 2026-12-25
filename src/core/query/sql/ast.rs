@@ -160,6 +160,7 @@ pub struct DeleteStatement {
 }
 
 #[derive(Debug, PartialEq, Clone)]
+#[expect(clippy::large_enum_variant, reason = "one statement is alive at a time")]
 pub enum Statement {
     Select(SelectStatement),
     Update(UpdateStatement),

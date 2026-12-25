@@ -392,9 +392,9 @@ where
                 }
             }
 
-            match self.iter.next() {
-                Some(row) => self.current = Some((self.flat_map_fn)(row).into_iter()),
-                None => return None,
+            {
+                let row = self.iter.next()?;
+                self.current = Some((self.flat_map_fn)(row).into_iter())
             }
         }
     }

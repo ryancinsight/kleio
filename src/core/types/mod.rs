@@ -36,9 +36,6 @@ pub mod row {
     pub use crate::core::common::types::row::*;
 }
 
-// Define SimpleMap type alias - This will be replaced by JsonSafeMap structure
-// pub type SimpleMap = HashMap<Vec<u8>, DataType>;
-
 #[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JsonSafeMap(
@@ -101,17 +98,30 @@ pub enum DataType {
     Decimal(crate::core::common::types::Decimal),
 }
 
-/// Wrapper for f64 that implements Eq and Hash for use in DataType
-#[derive(Debug, Clone, Copy, PartialEq, PartialOrd, Serialize, Deserialize)]
+/// An `f64` with a total order: every NaN equals every other and follows all
+/// numbers, and the two zeros are equal. Equality and hashing agree with it.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub struct OrderedFloat(pub f64);
-
-impl Eq for OrderedFloat {}
 
 impl Ord for OrderedFloat {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        self.partial_cmp(other).unwrap_or(std::cmp::Ordering::Equal)
+        self.0.partial_cmp(&other.0).unwrap_or_else(|| self.0.is_nan().cmp(&other.0.is_nan()))
     }
 }
+
+impl PartialOrd for OrderedFloat {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl PartialEq for OrderedFloat {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for OrderedFloat {}
 
 impl std::fmt::Display for OrderedFloat {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -119,15 +129,11 @@ impl std::fmt::Display for OrderedFloat {
     }
 }
 
-/// Implements `Hash` for `OrderedFloat`.
-///
-/// This implementation uses the bit representation of the floating-point value
-/// to compute the hash. As a result, `NaN` values are treated as equal if they
-/// have the same bit representation. This behavior is consistent with the IEEE 754
-/// standard but may differ from how `NaN` values are treated in other contexts.
 impl std::hash::Hash for OrderedFloat {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.0.to_bits().hash(state);
+        // Equal values need equal hashes: one bit pattern for NaN and one for zero.
+        let canonical = if self.0.is_nan() { f64::NAN } else { self.0 + 0.0 };
+        canonical.to_bits().hash(state);
     }
 }
 
@@ -493,18 +499,28 @@ impl Iterator for JsonPathIterator<'_> {
     }
 }
 
-/// Wrapper for VectorData that implements Hash and Eq
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// A vector ordered by dimension and then by its elements as [`OrderedFloat`]s.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HashableVectorData(pub VectorData);
+
+impl HashableVectorData {
+    fn elements(&self) -> impl Iterator<Item = OrderedFloat> + '_ {
+        self.0.data.iter().map(|&value| OrderedFloat(value.into()))
+    }
+}
+
+impl PartialEq for HashableVectorData {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
 
 impl Eq for HashableVectorData {}
 
 impl std::hash::Hash for HashableVectorData {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         self.0.dimension.hash(state);
-        for &val in &self.0.data {
-            val.to_bits().hash(state);
-        }
+        self.elements().for_each(|value| value.hash(state));
     }
 }
 
@@ -516,20 +532,7 @@ impl PartialOrd for HashableVectorData {
 
 impl Ord for HashableVectorData {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        match self.0.dimension.cmp(&other.0.dimension) {
-            std::cmp::Ordering::Equal => {
-                // Compare data vectors element by element
-                for (a, b) in self.0.data.iter().zip(other.0.data.iter()) {
-                    match a.partial_cmp(b) {
-                        Some(std::cmp::Ordering::Equal) => {}
-                        Some(ord) => return ord,
-                        None => return std::cmp::Ordering::Equal, // Handle NaN
-                    }
-                }
-                self.0.data.len().cmp(&other.0.data.len())
-            }
-            ord => ord,
-        }
+        self.0.dimension.cmp(&other.0.dimension).then_with(|| self.elements().cmp(other.elements()))
     }
 }
 
@@ -580,13 +583,6 @@ impl VectorData {
         if self.dimension != other.dimension || self.dimension == 0 {
             return None;
         }
-        // VectorData::new should ensure self.data.len() == self.dimension,
-        // but an explicit check here could be added for robustness if VectorData instances
-        // could be created without ::new (e.g. direct struct instantiation).
-        // Assuming ::new is the canonical way, this check is redundant:
-        // if self.data.len() != self.dimension as usize || other.data.len() != other.dimension as usize {
-        //     return None;
-        // }
 
         let mut sum_sq_diff = 0.0;
         for i in 0..self.dimension as usize {
@@ -1114,6 +1110,65 @@ mod json_value_benchmarks {
     }
 }
 
-// Tests module (if any specific to types/mod.rs, otherwise it's usually in individual type files)
-// #[cfg(test)]
-// mod tests; // Removed as src/core/types/tests.rs does not exist
+#[cfg(test)]
+mod ordered_float_tests {
+    use super::OrderedFloat;
+    use std::cmp::Ordering;
+    use std::collections::HashSet;
+
+    #[test]
+    fn order_equality_and_hash_agree() {
+        // Two NaN bit patterns and both zeros. Equal values share a rank.
+        let ranked = [
+            (f64::NEG_INFINITY, 0),
+            (-1.0, 1),
+            (-0.0, 2),
+            (0.0, 2),
+            (f64::MIN_POSITIVE, 3),
+            (f64::INFINITY, 4),
+            (f64::NAN, 5),
+            (-f64::from_bits(f64::NAN.to_bits() | 1), 5),
+        ];
+        for (a, rank_a) in ranked {
+            for (b, rank_b) in ranked {
+                let (x, y) = (OrderedFloat(a), OrderedFloat(b));
+                assert_eq!(x.cmp(&y), rank_a.cmp(&rank_b), "{a:?} and {b:?}");
+                assert_eq!(x.partial_cmp(&y), Some(x.cmp(&y)));
+                assert_eq!(x == y, x.cmp(&y) == Ordering::Equal);
+                let distinct = HashSet::from([x, y]).len();
+                assert_eq!(distinct, if rank_a == rank_b { 1 } else { 2 }, "{a:?} and {b:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn vectors_follow_the_order_of_their_elements() {
+        let vector = |data: &[f32]| {
+            super::HashableVectorData(super::VectorData {
+                dimension: data.len() as u32,
+                data: data.to_vec(),
+            })
+        };
+        let ascending = [
+            vector(&[9.0]),
+            vector(&[0.0, 1.0]),
+            vector(&[0.0, f32::NAN]),
+            vector(&[1.0, 0.0]),
+            vector(&[f32::NAN, 0.0]),
+        ];
+        for (i, a) in ascending.iter().enumerate() {
+            for (j, b) in ascending.iter().enumerate() {
+                assert_eq!(a.cmp(b), i.cmp(&j), "{a:?} and {b:?}");
+                assert_eq!(a == b, i == j);
+            }
+        }
+        assert_eq!(HashSet::from([vector(&[0.0]), vector(&[-0.0])]).len(), 1);
+    }
+
+    #[test]
+    fn a_nan_does_not_disturb_a_sort() {
+        let mut values = [3.0, f64::NAN, 1.0, f64::NAN, 2.0].map(OrderedFloat);
+        values.sort();
+        assert_eq!(values, [1.0, 2.0, 3.0, f64::NAN, f64::NAN].map(OrderedFloat));
+    }
+}

@@ -83,7 +83,7 @@ mod tests {
                 assert_eq!(columns.len(), 2);
                 assert_eq!(rows.len(), 1);
             }
-            other => assert!(false, "Unexpected result: {:?}", other),
+            other => panic!("Unexpected result: {:?}", other),
         }
         Ok(())
     }

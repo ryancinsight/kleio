@@ -391,8 +391,8 @@ mod tests {
             Err(OxidbError::Io(e)) if e.kind() == std::io::ErrorKind::UnexpectedEof => {
                 // This is the expected outcome
             }
-            Ok(entry) => assert!(false, "Expected EOF error, but got an entry: {:?}", entry),
-            Err(e) => assert!(false, "Expected EOF error, but got a different error: {:?}", e),
+            Ok(entry) => panic!("Expected EOF error, but got an entry: {:?}", entry),
+            Err(e) => panic!("Expected EOF error, but got a different error: {:?}", e),
         }
     }
 }
@@ -445,7 +445,7 @@ impl WalWriter {
         if let Err(e) = &file_result {
             eprintln!(
                 "[engine::wal::WalWriter::log_entry] Error opening file {:?}: {}",
-                &self.wal_file_path, e
+                self.wal_file_path, e
             );
         }
         let file = file_result.map_err(OxidbError::Io)?;

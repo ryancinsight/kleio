@@ -352,7 +352,7 @@ mod tests {
 
     #[test]
     fn test_slice_based_search() {
-        let vectors = vec![vec![1.0, 0.0], vec![0.0, 1.0]];
+        let vectors = [vec![1.0, 0.0], vec![0.0, 1.0]];
         let vector_slices: Vec<&[f32]> = vectors.iter().map(|v| v.as_slice()).collect();
         let data = vec![TestValue("x".to_string()), TestValue("y".to_string())];
 

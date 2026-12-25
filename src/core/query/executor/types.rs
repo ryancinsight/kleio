@@ -26,10 +26,9 @@ impl<'a> ParameterContext<'a> {
         index: u32,
     ) -> Result<&crate::core::common::types::Value, OxidbError> {
         let idx = index as usize;
-        self.parameters.get(idx).ok_or_else(|| OxidbError::ParameterIndexOutOfBounds {
-            index: idx,
-            max: self.parameters.len(),
-        })
+        self.parameters
+            .get(idx)
+            .ok_or(OxidbError::ParameterIndexOutOfBounds { index: idx, max: self.parameters.len() })
     }
 
     /// Get total number of parameters

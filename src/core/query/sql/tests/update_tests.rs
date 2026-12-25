@@ -1,6 +1,6 @@
 //! UPDATE statement parser tests
 
-use super::common::tokenize_str;
+use super::tokenize::tokenize_str;
 use crate::core::query::sql::errors::SqlParseError;
 use crate::core::query::sql::parser::SqlParser;
 
@@ -18,7 +18,7 @@ fn test_update_missing_set_keyword() {
         assert!(expected.to_lowercase().contains("set"));
         assert!(found.to_lowercase().contains("identifier(\"field\")"));
     } else {
-        assert!(false, "Wrong error type: {:?}", result);
+        panic!("Wrong error type: {:?}", result);
     }
 }
 
@@ -37,13 +37,9 @@ fn test_update_empty_set_clause() {
         assert_eq!(found.to_lowercase(), "semicolon");
     } else if let Err(SqlParseError::UnexpectedEOF) = result {
         // also possible, if input is just "UPDATE table SET"
-        assert!(false, "UnexpectedEOF, expected UnexpectedToken for 'UPDATE table SET;'");
+        panic!("UnexpectedEOF, expected UnexpectedToken for 'UPDATE table SET;'");
     } else {
-        assert!(
-            false,
-            "Wrong error type for empty SET clause: {:?}, expected UnexpectedToken",
-            result
-        );
+        panic!("Wrong error type for empty SET clause: {:?}, expected UnexpectedToken", result);
     }
 }
 
@@ -66,7 +62,7 @@ fn test_update_missing_value_in_assignment() {
     } else if let Err(SqlParseError::UnexpectedEOF) = result {
         // also possible
     } else {
-        assert!(false, "Wrong error type for missing value in assignment: {:?}", result);
+        panic!("Wrong error type for missing value in assignment: {:?}", result);
     }
 }
 
@@ -87,7 +83,7 @@ fn test_update_missing_equals_in_assignment() {
         );
         assert!(found.to_lowercase().contains("stringliteral(\"value\")"));
     } else {
-        assert!(false, "Wrong error type for missing equals in assignment: {:?}", result);
+        panic!("Wrong error type for missing equals in assignment: {:?}", result);
     }
 }
 

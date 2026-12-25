@@ -28,7 +28,7 @@ mod tests {
             QueryPlanNode::TableScan { table_name, .. } => {
                 assert_eq!(table_name, "test_table");
             }
-            _ => assert!(false, "Expected TableScan after removing no-op filter"),
+            _ => panic!("Expected TableScan after removing no-op filter"),
         }
     }
 
@@ -56,7 +56,7 @@ mod tests {
             QueryPlanNode::Filter { predicate, .. } => {
                 assert!(matches!(predicate, Expression::BinaryOp { .. }));
             }
-            _ => assert!(false, "Expected Filter to remain for meaningful predicate"),
+            _ => panic!("Expected Filter to remain for meaningful predicate"),
         }
     }
 
@@ -87,7 +87,7 @@ mod tests {
             QueryPlanNode::TableScan { table_name, .. } => {
                 assert_eq!(table_name, "test_table");
             }
-            _ => assert!(false, "Expected TableScan after removing 'OR true' filter"),
+            _ => panic!("Expected TableScan after removing 'OR true' filter"),
         }
     }
 
@@ -118,7 +118,7 @@ mod tests {
             QueryPlanNode::TableScan { table_name, .. } => {
                 assert_eq!(table_name, "test_table");
             }
-            _ => assert!(false, "Expected TableScan after removing 'true OR' filter"),
+            _ => panic!("Expected TableScan after removing 'true OR' filter"),
         }
     }
 
@@ -144,7 +144,7 @@ mod tests {
             QueryPlanNode::TableScan { table_name, .. } => {
                 assert_eq!(table_name, "test_table");
             }
-            _ => assert!(false, "Expected TableScan after removing 'NOT false' filter"),
+            _ => panic!("Expected TableScan after removing 'NOT false' filter"),
         }
     }
 
@@ -181,7 +181,7 @@ mod tests {
             QueryPlanNode::TableScan { table_name, .. } => {
                 assert_eq!(table_name, "test_table");
             }
-            _ => assert!(false, "Expected TableScan after removing recursive true filter"),
+            _ => panic!("Expected TableScan after removing recursive true filter"),
         }
     }
 }

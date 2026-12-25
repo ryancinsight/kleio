@@ -63,13 +63,13 @@ fn hex_char_to_nibble(c: u8) -> Result<u8, OxidbError> {
 
 /// Internal decoding implementation
 fn decode_to_slice_inner(data: &[u8]) -> Result<Vec<u8>, OxidbError> {
-    if data.len() % 2 != 0 {
+    if !data.len().is_multiple_of(2) {
         return Err(OxidbError::Deserialization("Odd number of hex characters".to_string()));
     }
 
     let mut result = Vec::with_capacity(data.len() / 2);
 
-    for chunk in data.chunks_exact(2) {
+    for chunk in data.as_chunks::<2>().0 {
         let high = hex_char_to_nibble(chunk[0])?;
         let low = hex_char_to_nibble(chunk[1])?;
         result.push((high << 4) | low);

@@ -549,7 +549,7 @@ mod tests {
                 // Changed
                 assert!(msg.contains("Cannot parse numeric literal 'abc'"));
             }
-            _ => assert!(false, "Expected SqlParsing error for unparsable number string."), // Changed
+            _ => panic!("Expected SqlParsing error for unparsable number string."), // Changed
         }
     }
 
@@ -561,7 +561,7 @@ mod tests {
                 // Changed
                 assert!(msg.contains("Cannot parse numeric literal '123xyz'"));
             }
-            _ => assert!(false, "Expected SqlParsing error for unparsable number string."), // Changed
+            _ => panic!("Expected SqlParsing error for unparsable number string."), // Changed
         }
     }
 
@@ -603,7 +603,7 @@ mod tests {
             &mut Binder { params: None::<&[Value]>, bound: 0, allow_decimal_predicate: false },
         ) {
             Ok(res_cond_tree) => assert_eq!(res_cond_tree, expected_sql_cond_tree),
-            Err(e) => assert!(false, "Translation failed: {:?}", e),
+            Err(e) => panic!("Translation failed: {:?}", e),
         }
     }
 
@@ -625,7 +625,7 @@ mod tests {
             &mut Binder { params: None::<&[Value]>, bound: 0, allow_decimal_predicate: false },
         ) {
             Ok(res_cond_tree) => assert_eq!(res_cond_tree, expected_sql_cond_tree),
-            Err(e) => assert!(false, "Translation failed: {:?}", e),
+            Err(e) => panic!("Translation failed: {:?}", e),
         }
     }
 
@@ -647,7 +647,7 @@ mod tests {
             &mut Binder { params: None::<&[Value]>, bound: 0, allow_decimal_predicate: false },
         ) {
             Ok(res_cond_tree) => assert_eq!(res_cond_tree, expected_sql_cond_tree),
-            Err(e) => assert!(false, "Translation failed: {:?}", e),
+            Err(e) => panic!("Translation failed: {:?}", e),
         }
     }
 
@@ -742,7 +742,7 @@ mod tests {
                 assert!(order_by.is_none()); // Added
                 assert!(limit.is_none()); // Added
             }
-            _ => assert!(false, "Expected Command::Select"),
+            _ => panic!("Expected Command::Select"),
         }
     }
 
@@ -785,12 +785,12 @@ mod tests {
                         commands::ConditionValue::Literal(DataType::Integer(101))
                     );
                 } else {
-                    assert!(false, "Expected Comparison condition tree variant");
+                    panic!("Expected Comparison condition tree variant");
                 }
                 assert!(order_by.is_none());
                 assert!(limit.is_none());
             }
-            _ => assert!(false, "Expected Command::Select"),
+            _ => panic!("Expected Command::Select"),
         }
     }
 
@@ -830,10 +830,10 @@ mod tests {
                         commands::ConditionValue::Literal(DataType::String("XYZ123".to_string()))
                     );
                 } else {
-                    assert!(false, "Expected Comparison condition tree variant for Update");
+                    panic!("Expected Comparison condition tree variant for Update");
                 }
             }
-            _ => assert!(false, "Expected Command::Update"),
+            _ => panic!("Expected Command::Update"),
         }
     }
 }

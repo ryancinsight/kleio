@@ -11,13 +11,11 @@
 //! - Dependency Inversion: Depends on abstractions, not concrete implementations
 
 pub mod similarity;
-// pub mod search;  // Temporarily disabled due to compilation issues
 pub mod storage;
 pub mod transaction; // Added ACID transaction support
 
 // Re-export key types and functions for convenience
 pub use similarity::{cosine_similarity, dot_product, SimilarityMetric};
-// pub use search::{VectorSearchEngine, SearchResult};  // Temporarily disabled
 pub use storage::{VectorEntry, VectorStore};
 pub use transaction::{TransactionId, VectorTransactionManager};
 

@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use crate::core::common::types::Lsn; // Added Lsn
 use crate::core::common::OxidbError;
 use crate::core::storage::engine::lease::WriterLease;
-use crate::core::storage::engine::traits::{KeyValueStore, RowEvent};
+use crate::core::storage::engine::traits::{KeyValueStore, RawRows, RowEvent};
 use crate::core::storage::engine::wal::WalWriter;
 use crate::core::transaction::Transaction;
 use std::collections::HashSet;
@@ -163,9 +163,7 @@ impl SimpleFileKvStore {
     }
 
     /// Read a detached reviewed legacy snapshot without opening a writer.
-    pub(crate) fn read_reviewed_legacy_snapshot(
-        path: &Path,
-    ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, OxidbError> {
+    pub(crate) fn read_reviewed_legacy_snapshot(path: &Path) -> Result<RawRows, OxidbError> {
         persistence::read_reviewed_snapshot(path)
     }
     /// Versioned profile retains the entire physical WAL and holds the writer

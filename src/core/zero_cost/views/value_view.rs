@@ -234,10 +234,10 @@ mod tests {
 
     #[test]
     fn test_value_view_from_float() {
-        let value = Value::Float(3.14);
+        let value = Value::Float(2.5);
         let view = ValueView::from_value(&value);
 
-        assert_eq!(view.as_float(), Some(3.14));
+        assert_eq!(view.as_float(), Some(2.5));
         assert!(!view.is_null());
         assert!(view.is_numeric());
         assert_eq!(view.type_name(), "Float");
