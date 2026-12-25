@@ -254,9 +254,11 @@ boundary after later appends, rollback, abandonment, or uncertainty.
 New profiles sync the empty WAL before writing the manifest.
 Established profiles require that WAL, including historical v1/v2 directories
 that might have been empty. Restore a known original WAL or use a separate,
-reviewed export. Never substitute an empty log. A directory containing both
-`writer.lock` and `rows.db.wal` is reserved even if the manifest is damaged
-or missing. These checks cannot detect replacement by a valid shorter WAL. An offline observer also requires
+reviewed export. Never substitute an empty log. A directory containing
+`writer.lock` and any of `rows.db.wal`, `checkpoint.snap`,
+`checkpoint.snap.tmp`, or `rows.db.wal.next` is reserved against legacy
+admission and nested imports even if the manifest or active WAL is
+damaged or missing. The guard does not restore or reinterpret an artifact. These checks cannot detect replacement by a valid shorter WAL. An offline observer also requires
 a previously issued receipt; it cannot certify arbitrary disk bytes.
 
 The observer captures exactly the authenticated same-file prefix once
