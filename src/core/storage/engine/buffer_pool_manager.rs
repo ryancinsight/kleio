@@ -139,15 +139,25 @@ impl BufferPoolManager {
         ownership.try_lock().map_err(|error| admission_error("ownership", error))
     }
 
-    fn ensure_active(&self) -> Result<(), OxidbError> {
-        let ownership = self.ownership_handle()?;
-        let current = Self::lock_ownership(&ownership)?;
-        if current.epoch != self.disk_epoch {
+    // Borrow just the token for resident operations. Keep its guard through
+    // pin publication so handoff cannot race the epoch check.
+    fn lock_active(
+        ownership: Option<&Arc<Mutex<BufferPoolOwnership>>>,
+        epoch: u64,
+    ) -> Result<MutexGuard<'_, BufferPoolOwnership>, OxidbError> {
+        let current = Self::lock_ownership(ownership.ok_or_else(|| OxidbError::LockConflict {
+            message: "Buffer pool has not claimed its disk".into(),
+        })?)?;
+        if current.epoch != epoch {
             return Err(OxidbError::LockConflict {
                 message: "Buffer pool ownership changed".into(),
             });
         }
-        Ok(())
+        Ok(current)
+    }
+
+    fn ensure_active(&self) -> Result<(), OxidbError> {
+        Self::lock_active(self.ownership.as_ref(), self.disk_epoch).map(drop)
     }
 
     /// Apply a bounded, failure-atomic edit to an existing page. A hit
@@ -460,15 +470,8 @@ impl BufferPoolManager {
         &mut self,
         page_id: CommonPageId,
     ) -> Result<Arc<RwLock<[u8; PAGE_SIZE]>>, OxidbError> {
-        self.ensure_claimed()?;
         if let Some(&frame_idx) = self.page_table.get(&page_id) {
-            let ownership = self.ownership_handle()?;
-            let mut ownership_guard = Self::lock_ownership(&ownership)?;
-            if ownership_guard.epoch != self.disk_epoch {
-                return Err(OxidbError::LockConflict {
-                    message: "Buffer pool ownership changed".into(),
-                });
-            }
+            let mut ownership_guard = Self::lock_active(self.ownership.as_ref(), self.disk_epoch)?;
             let mut frame = self.frames[frame_idx]
                 .try_lock()
                 .map_err(|error| admission_error("frame metadata", error))?;
@@ -523,14 +526,7 @@ impl BufferPoolManager {
                 page_id.0
             )));
         };
-        let ownership = self.ownership_handle()?;
-        let mut ownership_guard = Self::lock_ownership(&ownership)?;
-        if ownership_guard.epoch != self.disk_epoch {
-            return Err(OxidbError::LockConflict {
-                message: "Buffer pool ownership changed".into(),
-            });
-        }
-
+        let mut ownership_guard = Self::lock_active(self.ownership.as_ref(), self.disk_epoch)?;
         let mut frame = self.frames[*frame_idx]
             .try_lock()
             .map_err(|error| admission_error("frame metadata", error))?;
