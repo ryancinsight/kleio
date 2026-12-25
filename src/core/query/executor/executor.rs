@@ -656,10 +656,10 @@ mod tests {
         let insert = Command::SqlInsert {
             table_name: "safe".into(),
             columns: None,
-            values: vec![vec![
+            values: crate::core::query::row_batch::RowBatch::from_single(vec![
                 DataType::Integer(1),
                 DataType::Decimal(spec.parse_exact("1.0000").unwrap()),
-            ]],
+            ]),
         };
         assert!(insert.process(&mut executor).is_err());
         assert!(executor

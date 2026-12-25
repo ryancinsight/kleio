@@ -382,7 +382,7 @@ fn contains_sql_decimal(command: &Command) -> bool {
             columns.iter().any(|col| matches!(col.data_type, ColumnType::Decimal(_)))
         }
         Command::SqlInsert { values, .. } => {
-            values.iter().flatten().any(|value| matches!(value, DataType::Decimal(_)))
+            values.cells().iter().any(|value| matches!(value, DataType::Decimal(_)))
         }
         Command::Select { condition, .. } | Command::SqlDelete { condition, .. } => {
             condition.as_ref().is_some_and(condition_has_decimal)

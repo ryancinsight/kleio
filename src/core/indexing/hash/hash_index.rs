@@ -4,6 +4,7 @@ use std::io::{BufReader, BufWriter};
 use std::path::{Path, PathBuf}; // For persistence
 
 use crate::core::common::OxidbError; // Changed
+use crate::core::indexing::primary_keys::PrimaryKeyList;
 use crate::core::indexing::traits::Index;
 use crate::core::query::commands::{Key as PrimaryKey, Value}; // Value is Vec<u8>
 
@@ -15,7 +16,7 @@ pub struct HashIndex {
     /// The name of the index, used for identification and file naming.
     name: String,
     /// The in-memory store for the index, mapping indexed values to lists of primary keys.
-    store: HashMap<Value, Vec<PrimaryKey>>,
+    store: HashMap<Value, PrimaryKeyList>,
     /// The file system path where this index is persisted.
     file_path: PathBuf, // Path for persistence
 }
@@ -62,7 +63,7 @@ impl Index for HashIndex {
         // Changed
         let primary_keys = self.store.entry(value.clone()).or_default();
         if !primary_keys.contains(primary_key) {
-            primary_keys.push(primary_key.clone());
+            primary_keys.push(primary_key);
         }
         // For now, persistence on every insert might be too slow.
         // Consider batching or explicit save calls.
@@ -78,7 +79,7 @@ impl Index for HashIndex {
         // Changed
         if let Some(primary_keys) = self.store.get_mut(value) {
             if let Some(pk_to_delete) = primary_key {
-                primary_keys.retain(|pk| pk != pk_to_delete);
+                primary_keys.retain(|pk| pk != pk_to_delete.as_slice());
                 if primary_keys.is_empty() {
                     self.store.remove(value);
                 }
@@ -93,7 +94,7 @@ impl Index for HashIndex {
 
     fn find(&self, value: &Value) -> Result<Option<Vec<PrimaryKey>>, OxidbError> {
         // Changed
-        Ok(self.store.get(value).cloned())
+        Ok(self.store.get(value).map(PrimaryKeyList::to_primary_keys))
     }
 
     fn save(&self) -> Result<(), OxidbError> {

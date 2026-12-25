@@ -319,11 +319,11 @@ impl Connection {
 
         let query_result = match result {
             ExecutionResult::Query { columns, rows } => {
-                // Convert Vec<Vec<DataType>> rows to Value rows
+                // Convert query rows to Value rows
                 let converted_rows = rows
                     .into_iter()
                     .map(|row_values| Row {
-                        values: row_values.into_iter().map(data_type_to_value).collect(),
+                        values: row_values.into_vec().into_iter().map(data_type_to_value).collect(),
                     })
                     .collect();
 
@@ -405,7 +405,7 @@ impl Connection {
                 let converted_rows = rows
                     .into_iter()
                     .map(|row_values| Row {
-                        values: row_values.into_iter().map(data_type_to_value).collect(),
+                        values: row_values.into_vec().into_iter().map(data_type_to_value).collect(),
                     })
                     .collect();
                 QueryResult::Data(DataSet::new(columns, converted_rows))
@@ -1051,7 +1051,7 @@ mod tests {
             )?,
             ExecutionResult::Query {
                 columns: vec!["id".into(), "name".into()],
-                rows: vec![vec![DataType::Integer(exact), DataType::Null]],
+                rows: vec![vec![DataType::Integer(exact), DataType::Null].into_boxed_slice()],
             }
         );
         Ok(())

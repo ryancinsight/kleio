@@ -25,7 +25,7 @@ impl BPlusTreeIndex {
                 if let Ok(idx) = keys.binary_search(key_to_delete) {
                     if let Some(pk_ref) = pk_to_remove {
                         let original_pk_count = values[idx].len();
-                        values[idx].retain(|p| p != pk_ref);
+                        values[idx].retain(|p| p != pk_ref.as_slice());
                         if values[idx].len() < original_pk_count {
                             modification_made = true;
                             if values[idx].is_empty() {

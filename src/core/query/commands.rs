@@ -1,6 +1,7 @@
 // src/core/query/commands.rs
 
 use crate::core::common::types::Value as ParamValue;
+use crate::core::query::row_batch::RowBatch;
 use crate::core::query::sql::ast::Statement;
 use crate::core::types::{DataType, VectorData}; // Added VectorData
 
@@ -103,7 +104,7 @@ pub enum Command {
         // For SQL INSERT INTO table (cols) VALUES (vals)
         table_name: String,
         columns: Option<Vec<String>>, // None if columns are not specified
-        values: Vec<Vec<DataType>>,   // Outer Vec for rows, inner Vec for values in a row
+        values: RowBatch<DataType>,   // Contiguous row batch for INSERT VALUES
     },
     SqlDelete {
         table_name: String,

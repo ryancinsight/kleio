@@ -238,28 +238,6 @@ impl Deserialize for Vec<DirtyPageInfo> {
     }
 }
 
-// Vec<Vec<u8>> implementation for HashMap values
-impl Serialize for Vec<Vec<u8>> {
-    fn serialize<W: Write>(&self, writer: &mut W) -> Result<(), OxidbError> {
-        (self.len() as u64).serialize(writer)?;
-        for item in self {
-            item.serialize(writer)?;
-        }
-        Ok(())
-    }
-}
-
-impl Deserialize for Vec<Vec<u8>> {
-    fn deserialize<R: Read>(reader: &mut R) -> Result<Self, OxidbError> {
-        let len = u64::deserialize(reader)? as usize;
-        let mut vec = Vec::with_capacity(len);
-        for _ in 0..len {
-            vec.push(Vec::<u8>::deserialize(reader)?);
-        }
-        Ok(vec)
-    }
-}
-
 // Vec<f32> implementation for Vector values
 impl Serialize for Vec<f32> {
     fn serialize<W: Write>(&self, writer: &mut W) -> Result<(), OxidbError> {

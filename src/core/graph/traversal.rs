@@ -3,7 +3,7 @@
 //! This module provides various graph traversal strategies and algorithms.
 //! Following SOLID principles with extensible traversal strategies.
 
-use super::types::{EdgeId, NodeId};
+use super::types::{EdgeId, NodeGroups, NodeId};
 use crate::core::common::OxidbError;
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -46,7 +46,7 @@ pub trait GraphTraversal {
     ) -> Result<Vec<NodeId>, OxidbError>;
 
     /// Get all connected components
-    fn connected_components(&self) -> Result<Vec<Vec<NodeId>>, OxidbError>;
+    fn connected_components(&self) -> Result<NodeGroups, OxidbError>;
 }
 
 /// Traversal visitor pattern for custom operations during traversal
@@ -296,18 +296,22 @@ impl TraversalEngine {
     pub fn connected_components<F>(
         all_nodes: Vec<NodeId>,
         get_neighbors: F,
-    ) -> Result<Vec<Vec<NodeId>>, OxidbError>
+    ) -> Result<NodeGroups, OxidbError>
     where
         F: Fn(NodeId) -> Result<Vec<NodeId>, OxidbError>,
     {
-        let mut components = Vec::new();
+        let mut components = NodeGroups::new();
         let mut global_visited = HashSet::new();
+        let mut component = Vec::new();
+        let mut stack = Vec::new();
+        let mut local_visited = HashSet::new();
 
         for &node in &all_nodes {
             if !global_visited.contains(&node) {
-                let mut component = Vec::new();
-                let mut stack = vec![node];
-                let mut local_visited = HashSet::new();
+                component.clear();
+                local_visited.clear();
+                stack.clear();
+                stack.push(node);
 
                 while let Some(current) = stack.pop() {
                     if local_visited.contains(&current) {
@@ -328,7 +332,7 @@ impl TraversalEngine {
 
                 if !component.is_empty() {
                     component.sort_unstable();
-                    components.push(component);
+                    components.push_group(&component);
                 }
             }
         }
@@ -496,7 +500,7 @@ mod tests {
         let components = TraversalEngine::connected_components(all_nodes, get_neighbors).unwrap();
 
         assert_eq!(components.len(), 2);
-        assert!(components.contains(&vec![1, 2]));
-        assert!(components.contains(&vec![3, 4]));
+        assert!(components.contains(&[1, 2]));
+        assert!(components.contains(&[3, 4]));
     }
 }

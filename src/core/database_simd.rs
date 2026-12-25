@@ -94,15 +94,59 @@ fn cosine_similarity_vectorized(a: &[f32], b: &[f32]) -> Result<f32, VectorError
     }
 }
 
+/// Flat CSR-backed result sets for [`bulk_similarity_search`].
+#[derive(Debug, Clone)]
+pub struct BulkSimilarityResults<T> {
+    entries: Vec<SimilarityResult<T>>,
+    offsets: Vec<usize>,
+}
+
+impl<T> BulkSimilarityResults<T> {
+    /// Number of query result sets.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+
+    /// Whether there are no query result sets.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Borrow the results for query `index`.
+    #[must_use]
+    pub fn get(&self, index: usize) -> Option<&[SimilarityResult<T>]> {
+        let start = *self.offsets.get(index)?;
+        let end = *self.offsets.get(index + 1)?;
+        Some(&self.entries[start..end])
+    }
+}
+
+impl<T> std::ops::Index<usize> for BulkSimilarityResults<T> {
+    type Output = [SimilarityResult<T>];
+
+    fn index(&self, index: usize) -> &Self::Output {
+        self.get(index).expect("query result index out of bounds")
+    }
+}
+
 /// Parallel bulk processing using iterator patterns
 /// Processes multiple similarity comparisons in parallel
 pub fn bulk_similarity_search<T: DatabaseValue>(
     queries: &[Vec<f32>],
     database: &VectorIndex<T>,
     k: usize,
-) -> Result<Vec<Vec<SimilarityResult<T>>>, VectorError> {
-    // Use iterator pipeline for parallel processing
-    queries.iter().map(|query| similarity_search(query, database, k)).collect()
+) -> Result<BulkSimilarityResults<T>, VectorError> {
+    let per_query = k.min(database.vectors().len());
+    let mut entries = Vec::with_capacity(queries.len().saturating_mul(per_query));
+    let mut offsets = Vec::with_capacity(queries.len() + 1);
+    offsets.push(0);
+    for query in queries {
+        entries.extend(similarity_search(query, database, k)?);
+        offsets.push(entries.len());
+    }
+    Ok(BulkSimilarityResults { entries, offsets })
 }
 
 /// Zero-copy slice-based operations for efficient data access
@@ -166,9 +210,47 @@ pub enum OperationResult {
     SearchResults(usize),
 }
 
-/// Vector index for efficient similarity search
+/// Borrowed view over fixed-dimension vectors stored contiguously in [`VectorIndex`].
+#[derive(Debug, Clone, Copy)]
+pub struct VectorSlices<'a> {
+    data: &'a [f32],
+    dimension: usize,
+    count: usize,
+}
+
+impl<'a> VectorSlices<'a> {
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.count
+    }
+
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.count == 0
+    }
+
+    #[must_use]
+    pub fn get(&self, index: usize) -> Option<&'a [f32]> {
+        if index >= self.count {
+            return None;
+        }
+        let start = index * self.dimension;
+        Some(&self.data[start..start + self.dimension])
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &'a [f32]> {
+        let data = self.data;
+        let dimension = self.dimension;
+        (0..self.count).map(move |i| {
+            let start = i * dimension;
+            &data[start..start + dimension]
+        })
+    }
+}
+
+/// Vector index for efficient similarity search backed by a flat contiguous buffer.
 pub struct VectorIndex<T: DatabaseValue> {
-    vectors: Vec<Vec<f32>>,
+    vectors: Vec<f32>,
     data: Vec<T>,
     dimension: usize,
 }
@@ -184,7 +266,7 @@ impl<T: DatabaseValue> VectorIndex<T> {
         if vector.len() != self.dimension {
             return Err(VectorError::DimensionMismatch);
         }
-        self.vectors.push(vector);
+        self.vectors.extend_from_slice(&vector);
         self.data.push(data);
         Ok(())
     }
@@ -194,9 +276,9 @@ impl<T: DatabaseValue> VectorIndex<T> {
         self.dimension
     }
 
-    /// Get all vectors
-    pub fn vectors(&self) -> &[Vec<f32>] {
-        &self.vectors
+    /// Get a borrowed view over all stored vectors
+    pub fn vectors(&self) -> VectorSlices<'_> {
+        VectorSlices { data: &self.vectors, dimension: self.dimension, count: self.data.len() }
     }
 
     /// Get data at index
@@ -206,7 +288,7 @@ impl<T: DatabaseValue> VectorIndex<T> {
 
     /// Reserve capacity for efficient bulk loading
     pub fn reserve(&mut self, additional: usize) {
-        self.vectors.reserve(additional);
+        self.vectors.reserve(additional.saturating_mul(self.dimension));
         self.data.reserve(additional);
     }
 
@@ -348,6 +430,11 @@ mod tests {
         assert_eq!(results.len(), 2);
         assert_eq!(results[0].len(), 1); // Each query returns 1 result
         assert_eq!(results[1].len(), 1);
+
+        let all = bulk_similarity_search(&queries, &index, usize::MAX).unwrap();
+        assert_eq!(all.len(), 2);
+        assert_eq!(all[0].len(), 2);
+        assert_eq!(all[1].len(), 2);
     }
 
     #[test]

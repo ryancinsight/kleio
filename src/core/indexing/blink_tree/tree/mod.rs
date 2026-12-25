@@ -115,7 +115,7 @@ impl BlinkTreeIndex {
                 // Search within this node
                 for (i, key) in keys.iter().enumerate() {
                     if key == search_key {
-                        return Ok(Some(values[i].clone()));
+                        return Ok(Some(values[i].to_primary_keys()));
                     }
                 }
 

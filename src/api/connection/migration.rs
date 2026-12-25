@@ -64,7 +64,7 @@ pub(super) fn write_import_transaction(
                 db.query_command(Command::SqlInsert {
                     table_name: name.clone(),
                     columns: None,
-                    values: vec![row.clone()],
+                    values: crate::core::query::row_batch::RowBatch::from_single(row.clone()),
                 })?;
                 count = count
                     .checked_add(1)

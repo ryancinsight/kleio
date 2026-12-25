@@ -103,7 +103,7 @@ pub enum ExecutionResult {
     Values(Vec<DataType>),
     Updated { count: usize },
     RankedResults(Vec<(f32, Vec<DataType>)>), // For similarity search results (distance, row_data)
-    Query { columns: Vec<String>, rows: Vec<Vec<DataType>> },
+    Query { columns: Vec<String>, rows: Vec<Box<[DataType]>> },
 }
 
 impl ExecutionResult {
@@ -178,7 +178,7 @@ mod tests {
 
         let query = ExecutionResult::Query {
             columns: vec!["id".to_string()],
-            rows: vec![vec![DataType::Integer(1)]],
+            rows: vec![vec![DataType::Integer(1)].into_boxed_slice()],
         };
         assert!(!query.is_success());
         assert_eq!(query.affected_rows(), 0);

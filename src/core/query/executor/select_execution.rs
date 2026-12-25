@@ -18,8 +18,8 @@ fn decimal_sort_bound_error() -> OxidbError {
 }
 
 fn push_decimal_sort_row(
-    rows: &mut Vec<Vec<DataType>>,
-    row: Vec<DataType>,
+    rows: &mut Vec<Box<[DataType]>>,
+    row: Box<[DataType]>,
 ) -> Result<(), OxidbError> {
     if rows.len() >= MAX_DECIMAL_SORT_ROWS {
         return Err(decimal_sort_bound_error());
@@ -98,7 +98,7 @@ impl DecimalOrder {
         Ok(Self { key, descending, primary })
     }
 
-    fn sort(&self, rows: &mut [Vec<DataType>]) -> Result<(), OxidbError> {
+    fn sort(&self, rows: &mut [Box<[DataType]>]) -> Result<(), OxidbError> {
         use std::cmp::Ordering;
         if rows.len() > MAX_DECIMAL_SORT_ROWS {
             return Err(decimal_sort_bound_error());
@@ -259,7 +259,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
         )?; // Pass snapshot_id.0 (u64)
 
         let results_iter = execution_tree_root.execute()?;
-        let mut rows: Vec<Vec<DataType>> = Vec::new();
+        let mut rows: Vec<Box<[DataType]>> = Vec::new();
 
         for tuple_result in results_iter {
             let tuple = tuple_result?;
@@ -270,10 +270,11 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
                     columns.len()
                 )));
             }
+            let row = tuple.into_boxed_slice();
             if order.is_some() {
-                push_decimal_sort_row(&mut rows, tuple)?;
+                push_decimal_sort_row(&mut rows, row)?;
             } else {
-                rows.push(tuple);
+                rows.push(row);
             }
         }
 
@@ -346,9 +347,9 @@ mod decimal_order_tests {
         let d = DataType::Decimal(Decimal::parse_literal("1").unwrap());
         let equivalent = DataType::Decimal(Decimal::parse_literal("1.000").unwrap());
         let mut rows = vec![
-            vec![d, DataType::Integer(2)],
-            vec![equivalent, DataType::Integer(1)],
-            vec![DataType::Null, DataType::Integer(3)],
+            vec![d, DataType::Integer(2)].into_boxed_slice(),
+            vec![equivalent, DataType::Integer(1)].into_boxed_slice(),
+            vec![DataType::Null, DataType::Integer(3)].into_boxed_slice(),
         ];
         order.sort(&mut rows).unwrap();
         assert_eq!(
@@ -357,17 +358,20 @@ mod decimal_order_tests {
         );
         let mut capped = Vec::new();
         for _ in 0..MAX_DECIMAL_SORT_ROWS {
-            push_decimal_sort_row(&mut capped, Vec::new()).unwrap();
+            push_decimal_sort_row(&mut capped, Vec::new().into_boxed_slice()).unwrap();
             assert!(capped.capacity() <= MAX_DECIMAL_SORT_ROWS);
         }
         assert_eq!(capped.len(), MAX_DECIMAL_SORT_ROWS);
         let capacity = capped.capacity();
-        assert!(push_decimal_sort_row(&mut capped, Vec::new()).is_err());
+        assert!(push_decimal_sort_row(&mut capped, Vec::new().into_boxed_slice()).is_err());
         assert_eq!((capped.len(), capped.capacity()), (MAX_DECIMAL_SORT_ROWS, capacity));
-        let mut oversized = vec![vec![]; MAX_DECIMAL_SORT_ROWS + 1];
+        let mut oversized = vec![Vec::new().into_boxed_slice(); MAX_DECIMAL_SORT_ROWS + 1];
         assert!(matches!(order.sort(&mut oversized), Err(OxidbError::NotImplemented { .. })));
-        assert!(oversized.iter().all(Vec::is_empty));
-        let mut invalid = vec![vec![DataType::Integer(2)], vec![DataType::Null]];
+        assert!(oversized.iter().all(|row| row.is_empty()));
+        let mut invalid = vec![
+            vec![DataType::Integer(2)].into_boxed_slice(),
+            vec![DataType::Null].into_boxed_slice(),
+        ];
         let before = invalid.clone();
         assert!(order.sort(&mut invalid).is_err());
         assert_eq!(invalid, before);
