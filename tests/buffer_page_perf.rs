@@ -135,3 +135,41 @@ fn buffer_busy_rejection_cost() {
     assert_eq!(std::fs::read(file.path()).unwrap(), before);
     assert_eq!(pool.new_page().unwrap().0, PageId(target.0 + 1));
 }
+
+#[test]
+fn warmed_flush_paths_do_not_allocate_page_lists() {
+    calibrate_counter();
+    let (file, _disk, pool) = setup();
+    let pool = Mutex::new(pool);
+    // Set up through the caller's mutex so its first use is part of setup.
+    let id = {
+        let mut guard = pool.lock().unwrap();
+        let (id, data) = guard.new_page().unwrap();
+        data.write().unwrap()[0] = 17;
+        guard.unpin_page(id, true).unwrap();
+        id
+    };
+    let mut guard = pool.lock().unwrap();
+    guard.fetch_page(id).unwrap().write().unwrap()[0] = 42;
+    guard.unpin_page(id, true).unwrap();
+    let (result, counts) = measure(|| guard.flush_all_pages());
+    result.unwrap();
+    assert_eq!(counts, (0, 0));
+    assert_eq!(std::fs::read(file.path()).unwrap()[0], 42);
+}
+
+#[test]
+fn fresh_page_admission_has_no_retained_generation_allocation() {
+    calibrate_counter();
+    let (_file, disk, mut pool) = setup();
+    // Include the very first fetch, then distinct misses at fixed capacity.
+    for byte in 1..=128 {
+        let id = disk.lock().unwrap().allocate_page().unwrap();
+        disk.lock().unwrap().write_page(id, &[byte; PAGE_SIZE]).unwrap();
+        let (result, counts) = measure(|| pool.fetch_page(id));
+        let page = result.unwrap();
+        assert_eq!(page.read().unwrap()[0], byte);
+        assert_eq!(counts, (0, 0));
+        pool.unpin_page(id, false).unwrap();
+    }
+}
