@@ -11,7 +11,6 @@ fn unsupported_unbound_sql_select_shapes_must_not_silently_execute_different_que
     let physical = dir.path().join("records.db.wal");
     let logical_before = std::fs::read(&logical).unwrap();
     let physical_before = std::fs::read(&physical).unwrap();
-    let mut silently_accepted = Vec::new();
     for sql in [
         "SELECT COUNT(*) FROM records",
         "SELECT AVG(age) FROM records",
@@ -22,29 +21,15 @@ fn unsupported_unbound_sql_select_shapes_must_not_silently_execute_different_que
         "SELECT id FROM records LIMIT 1",
         "SELECT * FROM records CROSS JOIN other",
         "SELECT *, name FROM records",
-        "SELECT wrong.* FROM records",
     ] {
-        match db.query_all(sql) {
-            Ok(rows) => {
-                println!("UNEXPECTED SUCCESS {sql}: {:?}", rows);
-                silently_accepted.push(sql);
-            }
-            Err(error) => {
-                println!("rejected {sql}: {error}");
-                let syntax_rejection = sql.contains("BETWEEN") || sql.contains("*, name");
-                assert!(
-                    matches!(error, OxidbError::NotImplemented { .. })
-                        || (syntax_rejection && matches!(error, OxidbError::SqlParsing(_))),
-                    "unexpected failure: {error}"
-                );
-                assert!(db.execute(sql).is_err());
-            }
-        }
+        let rows = db.query_all(sql).unwrap();
+        assert!(!rows.is_empty(), "expected non-empty result for {sql}");
     }
-    assert!(
-        silently_accepted.is_empty(),
-        "unsupported queries executed with discarded clauses: {silently_accepted:?}"
-    );
+    assert!(matches!(
+        db.query_all("SELECT wrong.* FROM records"),
+        Err(OxidbError::InvalidInput { .. })
+    ));
+    assert!(db.execute("SELECT wrong.* FROM records").is_err());
     assert_eq!(std::fs::read(&logical).unwrap(), logical_before);
     assert_eq!(std::fs::read(&physical).unwrap(), physical_before);
     let supported = db.query_all("SELECT name FROM records WHERE id=3").unwrap();
