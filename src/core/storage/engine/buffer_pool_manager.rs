@@ -43,6 +43,8 @@ pub struct BufferPoolManager {
     free_list: VecDeque<usize>,               // List of frame indices that are free
     replacer_queue: VecDeque<usize>, // Frame indices considered for replacement (FIFO for unpinned frames)
     disk_manager: Arc<Mutex<DiskManager>>,
+    owned_pins: usize,
+    dirty_count: usize,
     // pool_size: usize, // Removed unused field
 }
 
@@ -80,7 +82,11 @@ impl BufferPoolManager {
         let mut frames = Vec::with_capacity(pool_size);
         let mut free_list = VecDeque::with_capacity(pool_size);
         for i in 0..pool_size {
-            frames.push(Mutex::new(Frame::new()));
+            let frame = Mutex::new(Frame::new());
+            // Some targets allocate native mutex storage on first use. Pay
+            // that fixed per-frame cost here, before admitting any page.
+            drop(frame.try_lock());
+            frames.push(frame);
             free_list.push_back(i);
         }
 
@@ -90,6 +96,8 @@ impl BufferPoolManager {
             free_list,
             replacer_queue: VecDeque::with_capacity(pool_size),
             disk_manager,
+            owned_pins: 0,
+            dirty_count: 0,
             // pool_size, // Removed unused field
         }
     }
@@ -105,7 +113,7 @@ impl BufferPoolManager {
         map_error: impl Fn(OxidbError) -> E,
     ) -> Result<(), E> {
         let lock = || owner.try_lock().map_err(|e| map_error(admission_error("manager", e)));
-        let pool = lock()?;
+        let mut pool = lock()?;
         if let Some(&slot) = pool.page_table.get(&id) {
             let mut frame = pool.frames[slot]
                 .try_lock()
@@ -118,7 +126,18 @@ impl BufferPoolManager {
             }
             let mut bytes =
                 data.try_write().map_err(|e| map_error(admission_error("page data", e)))?;
-            *is_dirty |= edit(&mut bytes)?;
+            let changed = edit(&mut bytes)?;
+            let became_dirty = changed && !*is_dirty;
+            if became_dirty {
+                *is_dirty = true;
+            }
+            drop(bytes);
+            drop(frame);
+            if became_dirty {
+                pool.dirty_count = pool.dirty_count.checked_add(1).ok_or_else(|| {
+                    map_error(OxidbError::BufferPool("Dirty frame count exhausted".into()))
+                })?;
+            }
             return Ok(());
         }
         let disk = Arc::clone(&pool.disk_manager);
@@ -126,7 +145,7 @@ impl BufferPoolManager {
             Self::find_victim_frame(&pool.frames, &pool.free_list, &pool.replacer_queue)
                 .map_err(&map_error)?;
         let old = frame.page_id;
-        let dirty = frame.is_dirty;
+        let mut dirty = frame.is_dirty;
         if frame.pin_count != 0
             || dirty && old.is_none()
             || old.is_none() != matches!(source, VictimSource::Free)
@@ -142,18 +161,58 @@ impl BufferPoolManager {
             disk.try_lock().map_err(|e| map_error(admission_error("disk manager", e)))?;
         let mut staged = [0; PAGE_SIZE];
         device.read_page(id, &mut staged).map_err(&map_error)?;
-        if let (true, Some(key)) = (dirty, old) {
+        let wrote = if let (true, Some(key)) = (dirty, old) {
             device.write_page(key, &*bytes).map_err(&map_error)?;
-        }
+            true
+        } else {
+            false
+        };
         let mut pool = lock()?;
         // No operation can have replaced these latched bytes. Recheck
         // eligibility because another caller may have acquired a pin or
         // changed queue order during I/O. Never overwrite newer metadata.
-        let Self { frames, free_list, replacer_queue, page_table, disk_manager } = &mut *pool;
+        let Self {
+            frames,
+            free_list,
+            replacer_queue,
+            page_table,
+            disk_manager,
+            owned_pins: _,
+            dirty_count,
+        } = &mut *pool;
+        if !Arc::ptr_eq(disk_manager, &disk) {
+            return Err(map_error(OxidbError::LockConflict {
+                message: "Recovery owner changed during I/O".into(),
+            }));
+        }
+        if wrote {
+            let mut written = frames
+                .get(slot)
+                .ok_or_else(|| {
+                    map_error(OxidbError::LockConflict {
+                        message: "Recovery owner no longer has the victim slot".into(),
+                    })
+                })?
+                .try_lock()
+                .map_err(|e| map_error(admission_error("frame metadata", e)))?;
+            if written.page_id != old
+                || old.is_some_and(|key| page_table.get(&key) != Some(&slot))
+                || !Arc::ptr_eq(&written.data, &data)
+                || written.is_dirty != dirty
+            {
+                return Err(map_error(OxidbError::LockConflict {
+                    message: "Recovery victim changed after writeback".into(),
+                }));
+            }
+            written.is_dirty = false;
+            *dirty_count = dirty_count.checked_sub(1).ok_or_else(|| {
+                map_error(OxidbError::BufferPool("Dirty frame count underflow".into()))
+            })?;
+            dirty = false;
+        }
         let (now, current, mut frame) =
             Self::find_victim_frame(frames, free_list, replacer_queue).map_err(&map_error)?;
-        if !Arc::ptr_eq(disk_manager, &disk)
-            || slot != now
+        if slot != now
             || !Arc::ptr_eq(&data, &frame.data)
             || frame.page_id != old
             || frame.is_dirty != dirty
@@ -192,6 +251,11 @@ impl BufferPoolManager {
         *bytes = staged;
         frame.page_id = Some(id);
         frame.is_dirty = changed;
+        if changed {
+            *dirty_count = dirty_count.checked_add(1).ok_or_else(|| {
+                map_error(OxidbError::BufferPool("Dirty frame count exhausted".into()))
+            })?;
+        }
         page_table.insert(id, slot);
         replacer_queue.push_back(slot);
         Ok(())
@@ -244,15 +308,27 @@ impl BufferPoolManager {
         if let PageRequest::Existing(requested) = request {
             disk.read_page(requested, &mut incoming)?;
         }
-        if let (true, Some(old)) = (*is_dirty, *page_id) {
+        let wrote_dirty = if let (true, Some(old)) = (*is_dirty, *page_id) {
             disk.write_page(old, &*current)?;
-        }
+            true
+        } else {
+            false
+        };
         let new_page_id = match request {
             PageRequest::Existing(requested) => requested,
-            // Allocation initializes the new disk page to zero. Admission
-            // precedes allocation; no redundant read of its known zeros.
             PageRequest::New => disk.allocate_page()?,
         };
+        if wrote_dirty {
+            self.dirty_count = self
+                .dirty_count
+                .checked_sub(1)
+                .ok_or_else(|| OxidbError::BufferPool("Dirty frame count underflow".into()))?;
+            *is_dirty = false;
+        }
+        self.owned_pins = self
+            .owned_pins
+            .checked_add(1)
+            .ok_or_else(|| OxidbError::BufferPool("Ownership pin count exhausted".into()))?;
         drop(disk);
 
         // After successful I/O, publish once while retaining the data guard.
@@ -308,6 +384,10 @@ impl BufferPoolManager {
                 }
             }
             frame.pin_count = pins;
+            self.owned_pins = self
+                .owned_pins
+                .checked_add(1)
+                .ok_or_else(|| OxidbError::BufferPool("Ownership pin count exhausted".into()))?;
             return Ok(Arc::clone(&frame.data));
         }
         self.install_page(PageRequest::Existing(page_id)).map(|(_, data)| data)
@@ -323,13 +403,12 @@ impl BufferPoolManager {
     /// - Page is not found in the buffer pool
     /// - Page pin count is already zero
     pub fn unpin_page(&mut self, page_id: CommonPageId, is_dirty: bool) -> Result<(), OxidbError> {
-        let frame_idx = self.page_table.get(&page_id).ok_or_else(|| {
-            OxidbError::BufferPool(format!(
+        let Some(frame_idx) = self.page_table.get(&page_id) else {
+            return Err(OxidbError::BufferPool(format!(
                 "Page {} not found in buffer pool page_table",
                 page_id.0
-            ))
-        })?;
-
+            )));
+        };
         let mut frame = self.frames[*frame_idx]
             .try_lock()
             .map_err(|error| admission_error("frame metadata", error))?;
@@ -341,8 +420,17 @@ impl BufferPoolManager {
             )));
         }
 
+        let remaining_pool_pins = self
+            .owned_pins
+            .checked_sub(1)
+            .ok_or_else(|| OxidbError::BufferPool("Ownership pin count underflow".into()))?;
         frame.pin_count -= 1;
-        if is_dirty {
+        self.owned_pins = remaining_pool_pins;
+        if is_dirty && !frame.is_dirty {
+            self.dirty_count = self
+                .dirty_count
+                .checked_add(1)
+                .ok_or_else(|| OxidbError::BufferPool("Dirty frame count exhausted".into()))?;
             frame.is_dirty = true;
         }
 
@@ -366,6 +454,10 @@ impl BufferPoolManager {
     /// A dirty page held by a writer returns LockConflict without clearing
     /// its dirty bit; a poisoned page lock is a distinct Lock error.
     pub fn flush_page(&mut self, page_id: CommonPageId) -> Result<(), OxidbError> {
+        self.flush_resident(page_id)
+    }
+
+    fn flush_resident(&mut self, page_id: CommonPageId) -> Result<(), OxidbError> {
         if let Some(&frame_idx) = self.page_table.get(&page_id) {
             let mut frame = self.frames[frame_idx]
                 .try_lock()
@@ -386,6 +478,10 @@ impl BufferPoolManager {
                     .map_err(|error| admission_error("disk manager", error))?
                     .write_page(page_id, &*data_guard)?;
                 // Publish clean status while the bytes remain read-locked.
+                self.dirty_count = self
+                    .dirty_count
+                    .checked_sub(1)
+                    .ok_or_else(|| OxidbError::BufferPool("Dirty frame count underflow".into()))?;
                 *is_dirty = false;
             }
         }
@@ -411,13 +507,15 @@ impl BufferPoolManager {
     }
 
     pub fn flush_all_pages(&mut self) -> Result<(), OxidbError> {
-        // Collect all page IDs currently in the buffer pool.
-        // Cloning is important here to avoid issues with borrowing self.page_table
-        // while calling self.flush_page (which also borrows self).
-        let page_ids: Vec<CommonPageId> = self.page_table.keys().copied().collect();
-
-        for page_id in page_ids {
-            self.flush_page(page_id)?;
+        // Walk preallocated frame metadata without allocating a page-ID list.
+        for frame_idx in 0..self.frames.len() {
+            let page_id = self.frames[frame_idx]
+                .try_lock()
+                .map_err(|error| admission_error("frame metadata", error))?
+                .page_id;
+            if let Some(page_id) = page_id {
+                self.flush_resident(page_id)?;
+            }
         }
         Ok(())
     }
