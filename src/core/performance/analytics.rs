@@ -54,7 +54,7 @@ impl PerformanceAnalyzer {
             } else {
                 query_metrics.min_execution_time
             },
-            queries_per_second: if query_metrics.total_execution_time.as_secs() > 0 {
+            queries_per_second: if !query_metrics.total_execution_time.is_zero() {
                 query_metrics.total_queries as f64
                     / query_metrics.total_execution_time.as_secs_f64()
             } else {
@@ -375,5 +375,19 @@ mod tests {
 
         assert!(report.query_analysis.slow_queries_detected);
         assert!(report.bottlenecks.severity >= BottleneckSeverity::High);
+    }
+
+    #[test]
+    fn test_subsecond_and_zero_qps() {
+        let analyzer = PerformanceAnalyzer::new();
+
+        let empty = PerformanceMetrics::new();
+        assert_eq!(analyzer.analyze(&empty).query_analysis.queries_per_second, 0.0);
+
+        let mut subsec = PerformanceMetrics::new();
+        subsec.record_query("SELECT 1", Duration::from_millis(250), 1);
+        subsec.record_query("SELECT 2", Duration::from_millis(250), 1);
+        let qps = analyzer.analyze(&subsec).query_analysis.queries_per_second;
+        assert!((qps - 4.0).abs() < 1e-9, "expected 4.0 QPS, got {qps}");
     }
 }

@@ -222,4 +222,23 @@ mod tests {
         let score = cosine_similarity(&[0.5, 0.5], &[0.5, 0.5]).unwrap();
         assert_relative_eq!(score, 1.0, epsilon = 1e-6);
     }
+
+    #[tokio::test]
+    async fn test_in_memory_retriever_nan_scores_sort_last() {
+        let documents = vec![
+            Document::new("nan1".to_string(), "nan".to_string())
+                .with_embedding(Embedding::from(vec![f32::NAN, 0.0])),
+            Document::new("hi".to_string(), "hi".to_string())
+                .with_embedding(Embedding::from(vec![1.0, 0.0])),
+            Document::new("nan2".to_string(), "neg nan".to_string())
+                .with_embedding(Embedding::from(vec![-f32::NAN, 0.0])),
+            Document::new("lo".to_string(), "lo".to_string())
+                .with_embedding(Embedding::from(vec![0.0, 1.0])),
+        ];
+        let retriever = InMemoryRetriever::new(documents);
+        let query = Embedding::from(vec![1.0, 0.0]);
+        let results = retriever.retrieve(&query, 4, SimilarityMetric::DotProduct).await.unwrap();
+        let ids: Vec<&str> = results.iter().map(|d| d.id.as_str()).collect();
+        assert_eq!(ids, vec!["hi", "lo", "nan1", "nan2"]);
+    }
 }

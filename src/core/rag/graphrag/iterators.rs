@@ -223,3 +223,18 @@ where
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::TopK;
+
+    #[test]
+    fn test_top_k_nan_sorts_last() {
+        let items = vec![(1, f64::NAN), (2, 0.5), (3, -f64::NAN), (4, 0.9), (5, 0.1)];
+        let top: Vec<(u64, f64)> = TopK::new(items.into_iter(), 3).collect();
+        assert_eq!(top.len(), 3);
+        assert_eq!(top[0].0, 4);
+        assert_eq!(top[1].0, 2);
+        assert_eq!(top[2].0, 5);
+    }
+}
