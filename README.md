@@ -55,3 +55,12 @@ cargo test --locked --doc -p kleio-db
 
 The library compiles for `wasm32-unknown-unknown`, but it cannot open a
 database in a browser yet, because every store keeps its log in files.
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.
