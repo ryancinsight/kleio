@@ -220,7 +220,9 @@ impl SqlParser {
             let mut elements = Vec::new();
             if self.peek() != Some(&Token::RBracket) {
                 loop {
-                    elements.push(self.parse_literal_value("Expected value in vector literal")?);
+                    elements.push(self.with_depth(|parser| {
+                        parser.parse_literal_value("Expected value in vector literal")
+                    })?);
                     if self.peek() == Some(&Token::RBracket) {
                         break;
                     }

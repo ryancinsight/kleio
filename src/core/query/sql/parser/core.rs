@@ -1,22 +1,41 @@
 use crate::core::query::sql::errors::SqlParseError;
 use crate::core::query::sql::tokenizer::Token;
 
+pub(super) const MAX_PARSE_DEPTH: usize = 128;
+
 #[derive(Debug)] // Added Debug as it's useful
 pub struct SqlParser {
     pub(super) tokens: Vec<Token>, // pub(super) for access from statement.rs and expression.rs
     pub(super) current: usize,     // pub(super)
     pub(super) decimal_profile: bool,
     pub(super) parameter_count: u32, // Track parameter placeholders for indexing
+    pub(super) parse_depth: usize,
 }
 
 impl SqlParser {
     #[must_use]
     pub const fn new(tokens: Vec<Token>) -> Self {
-        Self { tokens, current: 0, decimal_profile: false, parameter_count: 0 }
+        Self { tokens, current: 0, decimal_profile: false, parameter_count: 0, parse_depth: 0 }
     }
 
     pub(crate) const fn new_decimal_profile(tokens: Vec<Token>) -> Self {
-        Self { tokens, current: 0, decimal_profile: true, parameter_count: 0 }
+        Self { tokens, current: 0, decimal_profile: true, parameter_count: 0, parse_depth: 0 }
+    }
+
+    pub(super) fn with_depth<T>(
+        &mut self,
+        f: impl FnOnce(&mut Self) -> Result<T, SqlParseError>,
+    ) -> Result<T, SqlParseError> {
+        if self.parse_depth >= MAX_PARSE_DEPTH {
+            return Err(SqlParseError::InvalidExpression(
+                self.current_token_pos(),
+                format!("Maximum expression nesting depth ({MAX_PARSE_DEPTH}) exceeded"),
+            ));
+        }
+        self.parse_depth += 1;
+        let result = f(self);
+        self.parse_depth -= 1;
+        result
     }
 
     pub(crate) const fn parameter_count(&self) -> usize {

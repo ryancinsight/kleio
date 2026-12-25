@@ -152,29 +152,42 @@ impl CentralityCalculator {
                 let neighbors = get_neighbors(current)?;
 
                 for neighbor in neighbors {
+                    let Some(&current_dist) = distances.get(&current) else {
+                        continue;
+                    };
+                    let next_dist = current_dist.saturating_add(1);
+                    let neighbor_dist = *distances.entry(neighbor).or_insert(-1);
                     // First time we encounter this neighbor?
-                    if distances[&neighbor] < 0 {
+                    if neighbor_dist < 0 {
                         queue.push_back(neighbor);
-                        distances.insert(neighbor, distances[&current].saturating_add(1));
+                        distances.insert(neighbor, next_dist);
                     }
 
                     // Is this a shortest path to neighbor?
-                    if distances[&neighbor] == distances[&current].saturating_add(1) {
-                        *sigma.get_mut(&neighbor).unwrap() += sigma[&current];
-                        predecessors.get_mut(&neighbor).unwrap().push(current);
+                    if distances.get(&neighbor) == Some(&next_dist) {
+                        let current_sigma = sigma.get(&current).copied().unwrap_or(0.0);
+                        *sigma.entry(neighbor).or_insert(0.0) += current_sigma;
+                        predecessors.entry(neighbor).or_default().push(current);
                     }
                 }
             }
 
             // Accumulation phase
             while let Some(node) = stack.pop() {
-                for &pred in &predecessors[&node] {
-                    let contribution = (sigma[&pred] / sigma[&node]) * (1.0 + delta[&node]);
-                    *delta.get_mut(&pred).unwrap() += contribution;
+                let sigma_node = sigma.get(&node).copied().unwrap_or(0.0);
+                let delta_node = delta.get(&node).copied().unwrap_or(0.0);
+                if let Some(preds) = predecessors.get(&node) {
+                    for &pred in preds {
+                        if sigma_node > 0.0 {
+                            let sigma_pred = sigma.get(&pred).copied().unwrap_or(0.0);
+                            let contribution = (sigma_pred / sigma_node) * (1.0 + delta_node);
+                            *delta.entry(pred).or_insert(0.0) += contribution;
+                        }
+                    }
                 }
 
                 if node != source {
-                    *centrality.get_mut(&node).unwrap() += delta[&node];
+                    *centrality.entry(node).or_insert(0.0) += delta_node;
                 }
             }
         }

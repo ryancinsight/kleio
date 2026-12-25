@@ -280,8 +280,16 @@ fn compute_aggregates_with_group(
     let mut groups: HashMap<Vec<DataType>, Vec<&Tuple>> = HashMap::new();
 
     for row in rows {
-        let key: Vec<DataType> =
-            group_by_indices.iter().filter_map(|&idx| row.get(idx).cloned()).collect();
+        let mut key = Vec::with_capacity(group_by_indices.len());
+        for &idx in group_by_indices {
+            let value = row.get(idx).cloned().ok_or_else(|| {
+                OxidbError::Execution(format!(
+                    "GROUP BY column index {idx} out of bounds for row of length {}",
+                    row.len()
+                ))
+            })?;
+            key.push(value);
+        }
         groups.entry(key).or_default().push(row);
     }
 
