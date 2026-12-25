@@ -5,6 +5,23 @@ use std::time::Instant;
 
 use crate::core::wal::log_record::LogRecord;
 
+// Measure with the wire codec before cloning or publishing a record. A rejected
+// record must never strand already buffered records behind a failing flush.
+struct RecordBudget(usize);
+
+impl Write for RecordBudget {
+    fn write(&mut self, bytes: &[u8]) -> Result<usize, IoError> {
+        self.0 = self.0.checked_sub(bytes.len()).ok_or_else(|| {
+            IoError::new(IoErrorKind::InvalidData, "Logical WAL record too large")
+        })?;
+        Ok(bytes.len())
+    }
+
+    fn flush(&mut self) -> Result<(), IoError> {
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy)]
 pub struct WalWriterConfig {
     pub max_buffer_size: usize,
@@ -84,9 +101,13 @@ impl WalWriter {
     /// # Errors
     ///
     /// Returns `IoError` if:
+    /// - The encoded record exceeds the reader limit
     /// - Automatic flush is triggered and fails
     /// - File system errors occur during write operations
     pub fn add_record(&mut self, record: &LogRecord) -> Result<(), IoError> {
+        let mut budget = RecordBudget(super::MAX_RECORD_SIZE as usize);
+        crate::core::common::bincode_compat::serialize(record, &mut budget)
+            .map_err(|e| IoError::new(IoErrorKind::InvalidData, e))?;
         self.buffer.push(record.clone());
 
         // Check if we need to flush based on various criteria
@@ -149,17 +170,10 @@ impl WalWriter {
                 )
             })?;
 
-            // Use safe conversion for length
-            let len = u32::try_from(serialized_record.len()).map_err(|_| {
-                let actual_size = serialized_record.len();
-                let max_size = u32::MAX as usize;
-                IoError::new(
-                    IoErrorKind::InvalidData,
-                    format!(
-                        "Record too large: actual size is {actual_size} bytes, but the maximum allowed size is {max_size} bytes"
-                    ),
-                )
-            })?;
+            let len = u32::try_from(serialized_record.len())
+                .ok()
+                .filter(|len| *len <= super::MAX_RECORD_SIZE)
+                .ok_or_else(|| IoError::new(IoErrorKind::InvalidData, "WAL record too large"))?;
 
             file.write_all(&len.to_be_bytes())?;
             file.write_all(&serialized_record)?;
@@ -259,6 +273,40 @@ mod tests {
         "test_last_flush_time_update_size_based.log";
     const TEST_LAST_FLUSH_TIME_UPDATE_COMMIT_BASED_FILE: &str =
         "test_last_flush_time_update_commit_based.log";
+
+    #[test]
+    fn reader_limit_is_enforced_before_buffering_or_appending() {
+        use crate::core::common::bincode_compat::serialize_to_vec;
+        use crate::core::common::types::ids::{PageId, SlotId};
+        use crate::core::wal::{WalReader, MAX_RECORD_SIZE};
+
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("bounded.wal");
+        let config = WalWriterConfig { max_buffer_size: 2, flush_interval_ms: None };
+        let mut writer = WalWriter::new(path.clone(), config);
+        let tx_id = TransactionId(1);
+        let begin = LogRecord::BeginTransaction { lsn: 1, tx_id };
+        let insert = |size| LogRecord::InsertRecord {
+            lsn: 2,
+            tx_id,
+            page_id: PageId(1),
+            slot_id: SlotId(1),
+            record_data: vec![42; size],
+            prev_lsn: 1,
+        };
+        let room = MAX_RECORD_SIZE as usize - serialize_to_vec(&insert(0)).unwrap().len();
+        writer.add_record(&begin).unwrap();
+        let error = writer.add_record(&insert(room + 1)).unwrap_err();
+        assert_eq!(error.kind(), IoErrorKind::InvalidData);
+        assert!(!path.exists());
+        assert_eq!(writer.buffer.len(), 1);
+
+        let exact = insert(room);
+        writer.add_record(&exact).unwrap();
+        assert!(writer.buffer.is_empty());
+        let reader = WalReader::with_defaults(&path);
+        assert_eq!(reader.read_all_records().unwrap(), [begin, exact]);
+    }
 
     #[test]
     fn test_wal_writer_initialization() {
