@@ -36,7 +36,7 @@ pub mod wasm;
 pub use crate::core::common::types::Value;
 pub use api::{
     CheckpointReceipt, CommittedSnapshot, Connection, DecimalIndexSnapshot, LegacyMigrationReceipt,
-    QueryResult, Row, VendorMigrationReceipt,
+    QueryResult, Row, SnapshotReader, VendorMigrationReceipt,
 };
 
 // Core module exports for advanced users

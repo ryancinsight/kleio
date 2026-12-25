@@ -238,7 +238,7 @@ pub(crate) fn eval_expr(
     }
 }
 
-pub(super) fn eval_predicate(expr: &ScalarExpr, ctx: &EvalCtx<'_>) -> Result<bool, OxidbError> {
+pub(crate) fn eval_predicate(expr: &ScalarExpr, ctx: &EvalCtx<'_>) -> Result<bool, OxidbError> {
     let mut cursor = 0;
     match eval_expr(expr, ctx, &mut cursor)? {
         DataType::Boolean(b) => Ok(b),

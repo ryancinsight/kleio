@@ -42,7 +42,7 @@ pub(super) fn write_seq<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'stat
 }
 
 /// Allocate the next sequence value durably under `sys:seq:<table>.<col>`.
-pub(super) fn next_seq<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
+pub(crate) fn next_seq<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
     executor: &mut super::super::QueryExecutor<S>,
     table: &str,
     col: &str,
@@ -60,7 +60,7 @@ pub(super) fn next_seq<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'stati
 }
 
 /// Advance the sequence if an explicit inserted/updated value exceeds it.
-pub(super) fn observe_seq<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
+pub(crate) fn observe_seq<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
     executor: &mut super::super::QueryExecutor<S>,
     table: &str,
     col: &str,
@@ -74,7 +74,7 @@ pub(super) fn observe_seq<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'st
 }
 
 /// Delete sequence metadata belonging to `table`.
-pub(super) fn drop_table_seqs<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
+pub(crate) fn drop_table_seqs<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
     executor: &mut super::super::QueryExecutor<S>,
     table: &str,
 ) -> Result<(), OxidbError> {

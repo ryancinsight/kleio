@@ -115,6 +115,8 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
                 // It will commit the current active transaction (which is Tx0).
                 // handle_commit_transaction logs physical commit, releases locks, and calls TM::commit_transaction.
                 self.handle_commit_transaction()?;
+            } else if self.aborted_tx_mode && !requires_auto_commit {
+                self.tx_aborted = true;
             } else {
                 // Call QueryExecutor's handle_rollback_transaction.
                 self.handle_rollback_transaction()?;

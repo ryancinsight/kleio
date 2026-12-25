@@ -17,5 +17,8 @@ pub(crate) mod lexer;
 mod post_ops;
 mod project;
 mod select_parser;
+mod snapshot;
 
 pub(crate) use dispatch::try_execute_extended_select;
+pub(crate) use engine::execute_query_on_rows;
+pub(crate) use snapshot::execute_select_on_snapshot;
