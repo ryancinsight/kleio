@@ -556,6 +556,28 @@ fn recovery_replacement_with_smaller_different_disk_never_indexes_old_slot() {
 }
 
 #[test]
+fn overlapping_flushes_count_the_same_dirty_page_once() {
+    let (mut pool, disk, file) = setup_bpm(2);
+    let (a, first) = pool.new_page().unwrap();
+    first.write().unwrap()[0] = 23;
+    pool.unpin_page(a, true).unwrap();
+    let (b, second) = pool.new_page().unwrap();
+    second.write().unwrap()[0] = 41;
+    pool.unpin_page(b, true).unwrap();
+    let owner = Mutex::new(pool);
+    // A second caller finishes between the first write and clean publication.
+    BufferPoolManager::flush_shared_inner(&owner, a, || {
+        BufferPoolManager::flush_page_shared(&owner, a).unwrap();
+    })
+    .unwrap();
+    let mut successor = BufferPoolManager::new(1, disk);
+    assert!(matches!(successor.fetch_page(b), Err(OxidbError::LockConflict { .. })));
+    BufferPoolManager::flush_page_shared(&owner, b).unwrap();
+    assert_eq!(successor.fetch_page(b).unwrap().read().unwrap()[0], 41);
+    assert_eq!(std::fs::read(file.path()).unwrap()[0], 23);
+}
+
+#[test]
 fn shared_flush_write_failure_preserves_dirty_owner_for_retry() {
     let (mut pool, disk, file) = setup_bpm(1);
     let (id, page) = pool.new_page().unwrap();

@@ -257,6 +257,7 @@ impl BufferPoolManager {
                 .try_lock()
                 .map_err(|e| map_error(admission_error("frame metadata", e)))?;
             if written.page_id != old
+                || old.is_some_and(|key| page_table.get(&key) != Some(&slot))
                 || !Arc::ptr_eq(&written.data, &data)
                 || written.is_dirty != dirty
             {
@@ -565,6 +566,14 @@ impl BufferPoolManager {
     /// write, the page may already be on disk and a retry is safe. I/O failures
     /// never clear the dirty bit.
     pub fn flush_page_shared(owner: &Mutex<Self>, id: CommonPageId) -> Result<(), OxidbError> {
+        Self::flush_shared_inner(owner, id, || {})
+    }
+
+    fn flush_shared_inner(
+        owner: &Mutex<Self>,
+        id: CommonPageId,
+        after_write: impl FnOnce(),
+    ) -> Result<(), OxidbError> {
         let lock = || owner.try_lock().map_err(|e| admission_error("manager", e));
         let mut pool = lock()?;
         pool.ensure_claimed()?;
@@ -596,6 +605,7 @@ impl BufferPoolManager {
         disk.try_lock()
             .map_err(|e| admission_error("disk manager", e))?
             .write_page_for_pool(disk_epoch, id, &*bytes)?;
+        after_write();
 
         // A caller may even have replaced the whole pool while I/O was in flight.
         let mut pool = lock()?;
@@ -610,6 +620,11 @@ impl BufferPoolManager {
             pool.frames[slot].try_lock().map_err(|e| admission_error("frame metadata", e))?;
         if frame.page_id != Some(id) || !Arc::ptr_eq(&frame.data, &data) {
             return Err(OxidbError::LockConflict { message: "Flush frame changed".into() });
+        }
+        // Another reader may have flushed the same latched bytes and published
+        // first. Only the dirty-to-clean transition releases a handoff blocker.
+        if !frame.is_dirty {
+            return Ok(());
         }
         let mut ownership_guard = Self::lock_ownership(&ownership)?;
         if ownership_guard.epoch != disk_epoch {
