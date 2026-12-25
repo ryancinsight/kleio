@@ -150,20 +150,8 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
                 Ok(acc)
             },
         )?;
-        if keys_to_update.is_empty() {
-            // If no keys matched the condition, 0 rows were updated.
-            return Ok(ExecutionResult::Updated { count: 0 });
-        }
-
-        let mut updated_count = 0;
-
-        // Fetch schema once
-        let schema_arc = self.get_table_schema(&source_table_name)?.ok_or_else(|| {
-            OxidbError::Execution(format!("Table '{source_table_name}' not found for UPDATE."))
-        })?;
-        let schema = schema_arc.as_ref();
-        // Validate the complete target set before changing the first row.
-        // An assignment here is one literal shared by every selected row.
+        // Validate schema-level assignment metadata (unknown/duplicate columns
+        // and literal types) even when zero rows match the predicate.
         let mut assigned = HashSet::new();
         for assignment in &assignments_cmd {
             let column =
@@ -178,6 +166,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
                 column.data_type,
                 crate::core::common::types::ColumnType::Integer
                     | crate::core::common::types::ColumnType::Text
+                    | crate::core::common::types::ColumnType::Decimal(_)
             ) && !super::profile_rows::profile_value_matches(&column.data_type, value)
             {
                 return Err(OxidbError::ConstraintViolation(format!(
@@ -185,6 +174,22 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
                     column.name
                 )));
             }
+        }
+        if keys_to_update.is_empty() {
+            // If no keys matched the condition, 0 rows were updated.
+            return Ok(ExecutionResult::Updated { count: 0 });
+        }
+
+        let mut updated_count = 0;
+
+        // Validate row-level constraints across the complete target set before
+        // changing the first row.
+        for assignment in &assignments_cmd {
+            let column =
+                schema.columns.iter().find(|col| col.name == assignment.column).ok_or_else(
+                    || OxidbError::ConstraintViolation("Unknown UPDATE column".into()),
+                )?;
+            let value = &assignment.value;
             if value == &DataType::Null && !column.is_nullable {
                 return Err(OxidbError::ConstraintViolation("NOT NULL constraint failed".into()));
             }

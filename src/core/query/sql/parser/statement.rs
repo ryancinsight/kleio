@@ -21,46 +21,83 @@ impl SqlParser {
         // not explicitly handled by AstDataType variants with parameters.
 
         match type_name_upper.as_str() {
-            "INTEGER" | "INT" => Ok(ast::AstDataType::Integer),
+            "INTEGER" | "INT" | "SMALLINT" | "BIGINT" => Ok(ast::AstDataType::Integer),
             "TEXT" | "STRING" => Ok(ast::AstDataType::Text),
             "DECIMAL" | "NUMERIC" if self.decimal_profile => {
                 self.consume(Token::LParen)?;
                 let parameter_error = || SqlParseError::InvalidDataTypeParameter {
                     type_name: type_name_upper.clone(),
-                    parameter: "(precision,scale)".into(),
+                    parameter: "(precision[,scale])".into(),
                     position: type_ident_token_pos,
                     reason: "Require exact precision 1..=38 and scale 0..=precision".into(),
                 };
                 let Some(Token::NumericLiteral(precision)) = self.consume_any() else {
                     return Err(parameter_error());
                 };
-                self.consume(Token::Comma)?;
-                let Some(Token::NumericLiteral(scale)) = self.consume_any() else {
+                if !precision.bytes().all(|b| b.is_ascii_digit()) {
                     return Err(parameter_error());
+                }
+                let scale = if self.match_token(Token::Comma) {
+                    self.consume(Token::Comma)?;
+                    let Some(Token::NumericLiteral(scale_text)) = self.consume_any() else {
+                        return Err(parameter_error());
+                    };
+                    if !scale_text.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err(parameter_error());
+                    }
+                    scale_text.parse().map_err(|_| parameter_error())?
+                } else {
+                    0
                 };
                 self.consume(Token::RParen)?;
                 let spec = crate::core::common::types::DecimalType::new(
                     precision.parse().map_err(|_| parameter_error())?,
-                    scale.parse().map_err(|_| parameter_error())?,
+                    scale,
                 )
                 .map_err(|_| parameter_error())?;
                 Ok(ast::AstDataType::Decimal(spec))
             }
             "VARCHAR" | "CHAR" => {
-                // Optionally consume (length) or (length, precision) parameters
                 if self.match_token(Token::LParen) {
                     self.consume(Token::LParen)?;
-                    // For now, just consume tokens until RParen, as AstDataType::Text doesn't store length/precision
-                    let mut paren_depth = 1;
-                    while paren_depth > 0 {
-                        match self.consume_any() {
-                            Some(Token::LParen) => paren_depth += 1,
-                            Some(Token::RParen) => paren_depth -= 1,
-                            Some(Token::EOF) => return Err(SqlParseError::UnexpectedEOF), // Unterminated type parameters
-                            Some(_) => {} // Consume other tokens within parentheses
-                            None => return Err(SqlParseError::UnexpectedEOF),
+                    let len_pos = self.current_token_pos();
+                    let len_str = match self.consume_any() {
+                        Some(Token::NumericLiteral(s)) => s,
+                        Some(Token::EOF) | None => return Err(SqlParseError::UnexpectedEOF),
+                        Some(other) => {
+                            return Err(SqlParseError::InvalidDataTypeParameter {
+                                type_name: type_name_upper,
+                                parameter: format!("{other:?}"),
+                                position: len_pos,
+                                reason: "Length must be a positive integer".to_string(),
+                            })
                         }
+                    };
+                    if !len_str.bytes().all(|b| b.is_ascii_digit()) {
+                        return Err(SqlParseError::InvalidDataTypeParameter {
+                            type_name: type_name_upper,
+                            parameter: len_str,
+                            position: len_pos,
+                            reason: "Length must be a positive integer".to_string(),
+                        });
                     }
+                    let length = len_str.parse::<u32>().map_err(|_| {
+                        SqlParseError::InvalidDataTypeParameter {
+                            type_name: type_name_upper.clone(),
+                            parameter: len_str.clone(),
+                            position: len_pos,
+                            reason: "Length must be a positive integer".to_string(),
+                        }
+                    })?;
+                    if length == 0 {
+                        return Err(SqlParseError::InvalidDataTypeParameter {
+                            type_name: type_name_upper,
+                            parameter: len_str,
+                            position: len_pos,
+                            reason: "Length must be greater than 0".to_string(),
+                        });
+                    }
+                    self.consume(Token::RParen)?;
                 }
                 Ok(ast::AstDataType::Text)
             }
@@ -220,6 +257,16 @@ impl SqlParser {
             return Ok(Statement::CreateIndex { name, table, column, unique });
         }
         self.consume_table_keyword()?;
+        let mut if_not_exists = false;
+        if self.peek_is_identifier_str("IF") && self.peek_nth(1) != Some(&Token::LParen) {
+            self.consume_any().ok_or(SqlParseError::UnexpectedEOF)?;
+            self.expect_specific_identifier("NOT", "Expected NOT after IF in CREATE TABLE")?;
+            self.expect_specific_identifier(
+                "EXISTS",
+                "Expected EXISTS after IF NOT in CREATE TABLE",
+            )?;
+            if_not_exists = true;
+        }
         let table_name = self.expect_identifier("Expected table name after CREATE TABLE")?;
 
         self.consume(Token::LParen)?;
@@ -293,7 +340,7 @@ impl SqlParser {
         self.consume(Token::RParen)?; // Consume the final RParen of the column list
 
         // Semicolon handled by main parse()
-        Ok(Statement::CreateTable(CreateTableStatement { table_name, columns }))
+        Ok(Statement::CreateTable(CreateTableStatement { table_name, columns, if_not_exists }))
     }
 
     fn parse_insert_statement(&mut self) -> Result<Statement, SqlParseError> {
@@ -379,9 +426,14 @@ impl SqlParser {
                     | "WHERE"
                     | "ORDER"
                     | "LIMIT"
+                    | "OFFSET"
+                    | "UNION"
+                    | "INTERSECT"
+                    | "EXCEPT"
                     | "ON"
                     | "GROUP"
                     | "BY"
+                    | "HAVING"
                     | "SET"
                     | "VALUES"
                     | "TABLE"
@@ -468,7 +520,12 @@ impl SqlParser {
                         | "CROSS"
                         | "ORDER"
                         | "LIMIT"
+                        | "OFFSET"
+                        | "UNION"
+                        | "INTERSECT"
+                        | "EXCEPT"
                         | "GROUP"
+                        | "HAVING"
                 ) && !self.match_token(Token::Semicolon)
                     && self.peek() != Some(&Token::EOF)
                 {
@@ -593,7 +650,7 @@ impl SqlParser {
     fn parse_order_by_list(&mut self) -> Result<Vec<OrderByExpr>, SqlParseError> {
         let mut order_expressions = Vec::new();
         // Check if ORDER BY is immediately followed by something that's not an identifier
-        if !matches!(self.peek(), Some(Token::Identifier(_))) {
+        if !self.peek_is_identifier() {
             return Err(SqlParseError::UnexpectedToken {
                 expected: "at least one column for order by".to_string(),
                 found: format!("{:?}", self.peek().unwrap_or(&Token::EOF)),

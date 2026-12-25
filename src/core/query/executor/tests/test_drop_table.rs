@@ -49,6 +49,7 @@ mod tests {
                     is_auto_increment: false,
                 },
             ],
+            if_not_exists: false,
         };
         exec.execute_command(create)?;
 

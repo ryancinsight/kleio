@@ -33,6 +33,8 @@ pub(crate) fn validate_profile_schema_mode(
         || columns.iter().filter(|col| col.is_primary_key).count() != 1
         || columns.iter().any(|col| {
             !identifier(&col.name)
+                || (col.is_primary_key
+                    && !super::utils::unambiguous_legacy_namespace(name, &col.name))
                 || !names.insert(&col.name)
                 || col.is_auto_increment
                 || (col.is_unique && !col.is_primary_key)
@@ -57,6 +59,14 @@ pub(crate) fn profile_value_matches(kind: &ColumnType, value: &DataType) -> bool
             | (ColumnType::Text, DataType::String(_))
             | (_, DataType::Null)
     )
+}
+
+pub(crate) fn profile_column_value_matches(
+    column: &crate::core::types::schema::ColumnDef,
+    value: &DataType,
+) -> bool {
+    (column.is_nullable || *value != DataType::Null)
+        && profile_value_matches(&column.data_type, value)
 }
 
 pub(crate) fn collect_profile_schemas(
@@ -145,9 +155,7 @@ pub(crate) fn decode_profile_row_for_schema(
     let mut values = Vec::with_capacity(schema.columns.len());
     for column in &schema.columns {
         let value = fields.remove(column.name.as_bytes()).unwrap_or(DataType::Null);
-        if !profile_value_matches(&column.data_type, &value)
-            || (!column.is_nullable && value == DataType::Null)
-        {
+        if !profile_column_value_matches(column, &value) {
             return Err(OxidbError::Storage(
                 "row contains a value outside its declared schema".into(),
             ));

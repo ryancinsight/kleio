@@ -59,6 +59,7 @@ pub(super) fn write_import_transaction(
             db.query_command(Command::CreateTable {
                 table_name: name.clone(),
                 columns: table.schema.columns.clone(),
+                if_not_exists: false,
             })?;
             for row in table.rows.values() {
                 db.query_command(Command::SqlInsert {

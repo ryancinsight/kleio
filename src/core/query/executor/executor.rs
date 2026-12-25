@@ -645,6 +645,7 @@ mod tests {
                 ColumnDef::primary_key("id".into(), ColumnType::Integer),
                 ColumnDef::new("amount".into(), ColumnType::Decimal(spec), false),
             ],
+            if_not_exists: false,
         };
         assert!(command.process(&mut executor).is_err());
         assert!(executor.get_table_schema("unsafeDecimal").unwrap().is_none());
