@@ -188,7 +188,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
                 })
                 .collect::<Result<Vec<_>, _>>()?,
         };
-        let projection = ProjectionPlan::new(indices);
+        let mut projection = ProjectionPlan::new(indices);
         let ConditionValue::Literal(value) = &plan.predicate.value else {
             return Err(invariant());
         };

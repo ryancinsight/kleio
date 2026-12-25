@@ -60,11 +60,14 @@ fn owned_projection_preserves_public_named_and_scan_results() {
             assert_eq!(repeated, &expected);
         }
     }
-    let QueryResult::Data(empty) =
-        db.query("SELECT memo,id,memo FROM Samples WHERE amount>9.0").unwrap()
-    else {
-        panic!("expected data")
-    };
-    assert_eq!(empty.columns, ["memo", "id", "memo"]);
-    assert!(empty.rows.is_empty());
+    let names = vec!["memo"; 65];
+    for (predicate, count) in [("amount>9.0", 0), ("amount=5.0", 1)] {
+        let sql = format!("SELECT {} FROM Samples WHERE {predicate}", names.join(","));
+        let QueryResult::Data(data) = db.query(&sql).unwrap() else { panic!("expected rows") };
+        assert_eq!(data.columns, names);
+        assert_eq!(data.rows.len(), count);
+        for row in data.rows {
+            assert_eq!(row.values, vec![Value::Text(format!("row-5-{}", "x".repeat(512))); 65]);
+        }
+    }
 }
