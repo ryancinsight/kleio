@@ -165,6 +165,8 @@ impl AcidTransactionManager {
     /// If `undo` fails, the locks stay held with that modification and the
     /// older ones, and only another abort can end the transaction. If just the
     /// log write fails, everything is undone and the transaction has ended.
+    /// Its record is then durable only after the next successful flush, which
+    /// matters if a failed commit came before it.
     pub fn abort_transaction(
         &self,
         tx_id: TransactionId,
