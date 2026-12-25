@@ -82,6 +82,19 @@ fn checkpoint_remnant_excludes_legacy_and_nested_import_then_restores_exactly() 
     let reviewed_file = detached.join("snapshot.db");
     fs::copy(&source, &reviewed_file).unwrap();
     let reviewed_bytes = fs::read(&reviewed_file).unwrap();
+    // Show that both import inputs are admissible away from the damaged root.
+    Connection::migrate_reviewed_legacy_snapshot(
+        &reviewed_file,
+        &dir.path().join("valid-legacy-import"),
+    )
+    .unwrap();
+    Connection::migrate_vendor_logical_v1(
+        include_bytes!("fixtures/logical-migration/v1/import-manifest.json"),
+        include_bytes!("fixtures/logical-migration/v1/projection.expected.tsv"),
+        &dir.path().join("valid-vendor-import"),
+    )
+    .unwrap();
+    assert_eq!(fs::read(&reviewed_file).unwrap(), reviewed_bytes);
 
     for version in 1..=4 {
         for corrupt_manifest in [false, true] {

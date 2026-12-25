@@ -258,8 +258,10 @@ reviewed export. Never substitute an empty log. A directory containing
 `writer.lock` and any of `rows.db.wal`, `checkpoint.snap`,
 `checkpoint.snap.tmp`, or `rows.db.wal.next` is reserved against legacy
 admission and nested imports even if the manifest or active WAL is
-damaged or missing. The guard does not restore or reinterpret an artifact. These checks cannot detect replacement by a valid shorter WAL. An offline observer also requires
-a previously issued receipt; it cannot certify arbitrary disk bytes.
+damaged or missing. The guard does not restore or reinterpret an artifact.
+These checks cannot detect replacement by a valid shorter WAL. An offline
+observer also requires a previously issued receipt; it cannot certify
+arbitrary disk bytes.
 
 The observer captures exactly the authenticated same-file prefix once
 and reuses the existing CRC parser and chronological two-pass decisions
