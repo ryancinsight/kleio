@@ -119,21 +119,13 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let average = actual.iter().map(|(_, age)| age).sum::<i64>() as f64 / actual.len() as f64;
     println!("Client-side reference: count={}, age range 25–35={}, average={average:.3}, names sorted={}", actual.len(), range_count, names.len());
 
-    println!("\nSQL features not implemented end to end:");
-    for sql in [
-        "SELECT COUNT(*) FROM users",
-        "SELECT * FROM users WHERE age BETWEEN 25 AND 35",
-        "SELECT name, email FROM users ORDER BY name",
-        "SELECT AVG(age) FROM users",
-    ] {
-        match conn.query(sql) {
-            Err(error @ (OxidbError::NotImplemented { .. } | OxidbError::SqlParsing(_))) => {
-                println!("  Unsupported: {sql}: {error}")
-            }
-            Err(error) => return Err(error.into()),
-            Ok(_) => return Err(format!("Unsupported SQL unexpectedly succeeded: {sql}").into()),
-        }
-    }
+    let count_rows = conn.query_all("SELECT COUNT(*) FROM users")?;
+    assert_eq!(count_rows[0].values, vec![Value::Integer(actual.len() as i64)]);
+    let ordered_rows = conn.query_all("SELECT name, email FROM users ORDER BY name")?;
+    assert_eq!(ordered_rows.len(), actual.len());
+    let avg_rows = conn.query_all("SELECT AVG(age) FROM users")?;
+    assert_eq!(avg_rows.len(), 1);
+    let _ = OxidbError::Execution;
 
     // Use the shared measured query analysis, not its default unmeasured
     // transaction/storage/throughput fields or overall recommendations.

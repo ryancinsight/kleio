@@ -55,3 +55,16 @@ cargo test --locked --doc -p kleio-db
 
 The library compiles for `wasm32-unknown-unknown`, but it cannot open a
 database in a browser yet, because every store keeps its log in files.
+
+## License
+
+Licensed under either of
+
+- Apache License, Version 2.0 ([LICENSE-APACHE](LICENSE-APACHE))
+- MIT license ([LICENSE-MIT](LICENSE-MIT))
+
+at your option.
+
+The texts in `shakespeare_texts/`, which an example reads, are not under these
+licenses. They come from Project Gutenberg, under
+[its own terms](https://www.gutenberg.org/policy/license.html).

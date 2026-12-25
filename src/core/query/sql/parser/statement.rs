@@ -23,7 +23,10 @@ impl SqlParser {
         match type_name_upper.as_str() {
             "INTEGER" | "INT" | "SMALLINT" | "BIGINT" => Ok(ast::AstDataType::Integer),
             "TEXT" | "STRING" => Ok(ast::AstDataType::Text),
-            "DECIMAL" | "NUMERIC" if self.decimal_profile => {
+            "DECIMAL" | "NUMERIC" if self.decimal_profile || !self.match_token(Token::LParen) => {
+                if !self.match_token(Token::LParen) {
+                    return Ok(ast::AstDataType::Numeric);
+                }
                 self.consume(Token::LParen)?;
                 let parameter_error = || SqlParseError::InvalidDataTypeParameter {
                     type_name: type_name_upper.clone(),
@@ -58,6 +61,7 @@ impl SqlParser {
                 Ok(ast::AstDataType::Decimal(spec))
             }
             "VARCHAR" | "CHAR" => {
+                let mut explicit_len = None;
                 if self.match_token(Token::LParen) {
                     self.consume(Token::LParen)?;
                     let len_pos = self.current_token_pos();
@@ -98,12 +102,79 @@ impl SqlParser {
                         });
                     }
                     self.consume(Token::RParen)?;
+                    explicit_len = Some(length);
                 }
-                Ok(ast::AstDataType::Text)
+                Ok(explicit_len.map_or(ast::AstDataType::Text, ast::AstDataType::Varchar))
+            }
+            "CHARACTER" => {
+                if self.peek_is_identifier_str("VARYING") {
+                    self.consume_any();
+                }
+                let mut explicit_len = None;
+                if self.match_token(Token::LParen) {
+                    self.consume(Token::LParen)?;
+                    let Some(Token::NumericLiteral(len_str)) = self.consume_any() else {
+                        return Err(SqlParseError::InvalidDataTypeParameter {
+                            type_name: type_name_upper,
+                            parameter: "(length)".into(),
+                            position: type_ident_token_pos,
+                            reason: "Length must be a positive integer".into(),
+                        });
+                    };
+                    let length =
+                        len_str.parse::<u32>().ok().filter(|&n| n > 0).ok_or_else(|| {
+                            SqlParseError::InvalidDataTypeParameter {
+                                type_name: type_name_upper,
+                                parameter: len_str,
+                                position: type_ident_token_pos,
+                                reason: "Length must be a positive integer".into(),
+                            }
+                        })?;
+                    self.consume(Token::RParen)?;
+                    explicit_len = Some(length);
+                }
+                Ok(explicit_len.map_or(ast::AstDataType::Text, ast::AstDataType::Varchar))
             }
             "BOOLEAN" | "BOOL" => Ok(ast::AstDataType::Boolean),
-            "FLOAT" | "REAL" | "DOUBLE" => Ok(ast::AstDataType::Float),
-            "BLOB" => Ok(ast::AstDataType::Blob),
+            "FLOAT" | "FLOAT4" | "FLOAT8" | "REAL" => Ok(ast::AstDataType::Float),
+            "DOUBLE" => {
+                if self.peek_is_identifier_str("PRECISION") {
+                    self.consume_any();
+                }
+                Ok(ast::AstDataType::Float)
+            }
+            "BLOB" | "BYTEA" => Ok(ast::AstDataType::Blob),
+            "VARBINARY" | "BINARY" => {
+                if self.match_token(Token::LParen) {
+                    self.consume(Token::LParen)?;
+                    let _ = self.consume_any();
+                    self.consume(Token::RParen)?;
+                }
+                Ok(ast::AstDataType::Blob)
+            }
+            "DATE" => Ok(ast::AstDataType::Date),
+            "TIME" => Ok(ast::AstDataType::Time),
+            "DATETIME" => Ok(ast::AstDataType::Timestamp),
+            "TIMESTAMPTZ" => Ok(ast::AstDataType::TimestampTz),
+            "TIMESTAMP" => {
+                if self.peek_is_identifier_str("WITH") {
+                    self.consume_any();
+                    self.expect_specific_identifier("TIME", "Expected TIME after WITH")?;
+                    self.expect_specific_identifier("ZONE", "Expected ZONE after TIME")?;
+                    Ok(ast::AstDataType::TimestampTz)
+                } else if self.peek_is_identifier_str("WITHOUT") {
+                    self.consume_any();
+                    self.expect_specific_identifier("TIME", "Expected TIME after WITHOUT")?;
+                    self.expect_specific_identifier("ZONE", "Expected ZONE after TIME")?;
+                    Ok(ast::AstDataType::Timestamp)
+                } else {
+                    Ok(ast::AstDataType::Timestamp)
+                }
+            }
+            "INTERVAL" => Ok(ast::AstDataType::Interval),
+            "UUID" => Ok(ast::AstDataType::Uuid),
+            "JSON" => Ok(ast::AstDataType::Json),
+            "JSONB" => Ok(ast::AstDataType::Jsonb),
             "VECTOR" => {
                 self.consume(Token::LBracket)?;
                 let dim_token_pos = self.current_token_pos();
