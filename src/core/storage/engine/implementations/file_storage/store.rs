@@ -390,14 +390,14 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
                 check_autocommit_barrier(versions, &self.committed)?;
             }
         }
-        let wal_entry = crate::core::storage::engine::wal::WalEntry::Put {
-            lsn,
-            transaction_id: id,
-            key: key.clone(),
-            value: value.clone(),
-        };
+        use crate::core::storage::engine::wal::WalEntry;
+        // The synchronous append only borrows the entry. Publish the same
+        // owned buffers after it succeeds, without cloning them for the WAL.
+        let wal_entry = WalEntry::Put { lsn, transaction_id: id, key, value };
         self.append_wal(&wal_entry)?;
-
+        let WalEntry::Put { key, value, .. } = wal_entry else {
+            unreachable!("constructed a Put record above");
+        };
         append_put(self.cache.entry(key).or_default(), id, value);
 
         Ok(())

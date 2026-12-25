@@ -2084,3 +2084,176 @@ fn leased_no_history_delete_never_checkpoints_its_authoritative_log() {
     assert_eq!(reopened.recovered_transactions(), (vec![], 8));
     assert_eq!(reopened.pending_decisions_for_test(), (0, 0));
 }
+
+#[test]
+fn owned_put_preserves_buffers_and_exact_wal_across_profile_boundaries() {
+    use crate::core::storage::engine::lease::WriterLease;
+    use std::fmt::Write as _;
+    // Independently generated with Python struct (<BQQ, >Q byte lengths)
+    // and zlib.crc32; six records, then an optional legacy tx0 barrier.
+    const PREFIX: &str = concat!(
+        "01010000000000000001000000000000000000000000000003006bff00000000000000030080762e7c9d21",
+        "01020000000000000001000000000000000000000000000003006bff000000000000000410223399e4f176e1",
+        "010300000000000000010000000000000000000000000000000000000000000000e6c7b404",
+        "030400000000000000010000000000000020e6ee82",
+        "01050000000000000002000000000000000000000000000003006bff0000000000000001442d00b84d",
+        "0406000000000000000200000000000000ebb853ab",
+    );
+    const BARRIER: &str =
+        "01070000000000000000000000000000000000000000000003006bff0000000000000001558e75f3d5";
+    for leased in [false, true] {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("owned.db");
+        let marker = NamedTempFile::new().unwrap();
+        let open = || {
+            if leased {
+                SimpleFileKvStore::open_wal_only(
+                    &path,
+                    WriterLease::acquire(marker.reopen().unwrap()).unwrap(),
+                )
+                .unwrap()
+            } else {
+                SimpleFileKvStore::new(&path).unwrap()
+            }
+        };
+        let wal = derive_wal_path(&path);
+        write(&wal, b"").unwrap();
+        let tx = |id| Transaction::new(TransactionId(id));
+        let mut store = open();
+        let key = vec![0, 0x6b, 0xff];
+        let mut first_key = Vec::with_capacity(64);
+        first_key.extend_from_slice(&key);
+        let mut first_value = Vec::with_capacity(64);
+        first_value.extend([0, 0x80, 0x76]);
+        let key_pointer = first_key.as_ptr();
+        let value_pointer = first_value.as_ptr();
+        store.put(first_key, first_value, &tx(1), 1).unwrap();
+        let (cached_key, history) = store.get_cache_for_test().get_key_value(&key).unwrap();
+        assert_eq!(cached_key.as_ptr(), key_pointer);
+        assert_eq!(history[0].value().unwrap().as_ptr(), value_pointer);
+        // An occupied key retains its original allocation and preserves both
+        // same-creator events; only the latest is visible to that reader.
+        let mut next = Vec::with_capacity(64);
+        next.extend([0x10, 0x22, 0x33, 0x99]);
+        let next_pointer = next.as_ptr();
+        store.put(key.clone(), next, &tx(1), 2).unwrap();
+        let (cached_key, history) = store.get_cache_for_test().get_key_value(&key).unwrap();
+        assert_eq!(cached_key.as_ptr(), key_pointer);
+        assert_eq!(history[0].value().unwrap().as_ptr(), value_pointer);
+        assert_eq!(history[1].value().unwrap().as_ptr(), next_pointer);
+        let empty = HashSet::new();
+        assert_eq!(store.get(&key, 1, &empty).unwrap(), Some(vec![0x10, 0x22, 0x33, 0x99]));
+        assert!(!store.contains_key(&key, 0, &empty).unwrap());
+        let before = read(&wal).unwrap();
+        assert!(matches!(
+            store.put(key.clone(), vec![1], &tx(0), 3),
+            Err(OxidbError::LockConflict { .. })
+        ));
+        assert_eq!(read(&wal).unwrap(), before);
+        store.put(Vec::new(), Vec::new(), &tx(1), 3).unwrap();
+        assert_eq!(store.get(&Vec::new(), 1, &empty).unwrap(), Some(Vec::new()));
+        store.log_wal_entry(&WalEntry::TransactionCommit { lsn: 4, transaction_id: 1 }).unwrap();
+        let before = read(&wal).unwrap();
+        assert!(matches!(
+            store.put(key.clone(), vec![1], &tx(1), 5),
+            Err(OxidbError::Transaction(_))
+        ));
+        if leased {
+            assert!(matches!(
+                store.put(key.clone(), vec![1], &tx(2), 4),
+                Err(OxidbError::Transaction(_))
+            ));
+            assert!(matches!(
+                store.put(key.clone(), vec![1], &tx(0), 5),
+                Err(OxidbError::Transaction(_))
+            ));
+        }
+        assert_eq!(read(&wal).unwrap(), before);
+        store.put(key.clone(), vec![0x44], &tx(2), 5).unwrap();
+        store.log_wal_entry(&WalEntry::TransactionRollback { lsn: 6, transaction_id: 2 }).unwrap();
+        let committed = HashSet::from([1]);
+        assert_eq!(store.get(&key, 0, &committed).unwrap(), Some(vec![0x10, 0x22, 0x33, 0x99]));
+        let expected = if leased {
+            PREFIX.to_owned()
+        } else {
+            store.put(key.clone(), vec![0x55], &tx(0), 7).unwrap();
+            assert_eq!(store.get_cache_entry_for_test(&key).unwrap().len(), 1);
+            format!("{PREFIX}{BARRIER}")
+        };
+        let mut hex = String::new();
+        for byte in read(&wal).unwrap() {
+            write!(&mut hex, "{byte:02x}").unwrap();
+        }
+        assert_eq!(hex, expected);
+        let expected_value = if leased { vec![0x10, 0x22, 0x33, 0x99] } else { vec![0x55] };
+        let crash_path = dir.path().join("crash.db");
+        std::fs::copy(&wal, derive_wal_path(&crash_path)).unwrap();
+        let recovered = SimpleFileKvStore::new(&crash_path).unwrap();
+        assert_eq!(recovered.get(&key, 0, &committed).unwrap(), Some(expected_value.clone()));
+        assert_eq!(recovered.get(&Vec::new(), 0, &committed).unwrap(), Some(Vec::new()));
+        drop(recovered);
+        drop(store);
+        let reopened = open();
+        assert_eq!(reopened.get(&key, 0, &committed).unwrap(), Some(expected_value));
+        assert_eq!(reopened.get(&Vec::new(), 0, &committed).unwrap(), Some(Vec::new()));
+    }
+}
+
+#[test]
+fn owned_put_failed_sync_publishes_neither_vacant_nor_occupied_buffers() {
+    use crate::core::storage::engine::lease::WriterLease;
+    for leased in [false, true] {
+        for occupied in [false, true] {
+            let dir = tempdir().unwrap();
+            let path = dir.path().join("owned-failure.db");
+            let marker = NamedTempFile::new().unwrap();
+            let open = || {
+                if leased {
+                    SimpleFileKvStore::open_wal_only(
+                        &path,
+                        WriterLease::acquire(marker.reopen().unwrap()).unwrap(),
+                    )
+                    .unwrap()
+                } else {
+                    SimpleFileKvStore::new(&path).unwrap()
+                }
+            };
+            let wal = derive_wal_path(&path);
+            write(&wal, b"").unwrap();
+            let mut store = open();
+            let key = b"seed".to_vec();
+            let target = if occupied { key.clone() } else { b"vacant".to_vec() };
+            let tx = |id| Transaction::new(TransactionId(id));
+            store.put(key.clone(), vec![1], &tx(1), 1).unwrap();
+            store
+                .log_wal_entry(&WalEntry::TransactionCommit { lsn: 2, transaction_id: 1 })
+                .unwrap();
+            let before = store.get_cache_for_test().clone();
+            let stored = store.get_cache_for_test().get_key_value(&key).unwrap();
+            let pointers = (stored.0.as_ptr(), stored.1[0].value().unwrap().as_ptr());
+            let old_wal = read(&wal).unwrap();
+            store.fail_next_wal_sync_for_test();
+            assert!(matches!(
+                store.put(target.clone(), vec![2; 65536], &tx(2), 3),
+                Err(OxidbError::Io(_))
+            ));
+            assert_eq!(store.get_cache_for_test(), &before);
+            let stored = store.get_cache_for_test().get_key_value(&key).unwrap();
+            assert_eq!((stored.0.as_ptr(), stored.1[0].value().unwrap().as_ptr()), pointers);
+            assert_eq!(store.pending_decisions_for_test(), (0, 0));
+            assert!(store.put(key.clone(), vec![3], &tx(3), 4).is_err());
+            assert!(store.persist().is_err());
+            let uncertain = read(&wal).unwrap();
+            assert!(uncertain.starts_with(&old_wal) && uncertain.len() > old_wal.len());
+            drop(store);
+            assert_eq!(read(&wal).unwrap(), uncertain);
+            let recovered = open();
+            let committed = HashSet::from([1]);
+            assert_eq!(recovered.get(&key, 0, &committed).unwrap(), Some(vec![1]));
+            if !occupied {
+                assert!(!recovered.contains_key(&target, 0, &committed).unwrap());
+            }
+            assert_eq!(recovered.recovered_transactions().1, 3);
+        }
+    }
+}
