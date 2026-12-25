@@ -193,6 +193,7 @@ mod tests {
 
     #[test]
     fn all_identity_prefix_and_single_projection_preserve_owned_values() {
+        assert!(ProjectionPlan::new(vec![]).project(vec![]).unwrap().is_empty());
         for indices in [vec![], vec![0, 1]] {
             let tuple = vec![DataType::String("a".repeat(256)), DataType::Integer(7)];
             let ptr = tuple.as_ptr();
@@ -227,6 +228,11 @@ mod tests {
 
     #[test]
     fn invalid_indexes_return_first_original_error_even_on_reused_plan() {
+        for index in [0, 1, usize::MAX] {
+            assert!(matches!(ProjectionPlan::new(vec![index]).project(vec![]),
+                Err(OxidbError::Internal(message)) if
+                message == format!("Projection index {index} out of bounds for tuple length 0")));
+        }
         let plan = ProjectionPlan::new(vec![1, 4, usize::MAX, 0]);
         for tuple in [vec![DataType::Null; 2], vec![DataType::Null; 5]] {
             let expected = if tuple.len() == 2 { 4 } else { usize::MAX };
