@@ -113,13 +113,13 @@ fn checkpoint_remnant_excludes_legacy_and_nested_import_then_restores_exactly() 
     // Show that both import inputs are admissible away from the damaged root.
     Connection::migrate_reviewed_legacy_snapshot(
         &reviewed_file,
-        &dir.path().join("valid-legacy-import"),
+        dir.path().join("valid-legacy-import"),
     )
     .unwrap();
     Connection::migrate_vendor_logical_v1(
         include_bytes!("fixtures/logical-migration/v1/import-manifest.json"),
         include_bytes!("fixtures/logical-migration/v1/projection.expected.tsv"),
-        &dir.path().join("valid-vendor-import"),
+        dir.path().join("valid-vendor-import"),
     )
     .unwrap();
     assert_eq!(fs::read(&reviewed_file).unwrap(), reviewed_bytes);
@@ -155,14 +155,14 @@ fn checkpoint_remnant_excludes_legacy_and_nested_import_then_restores_exactly() 
             assert_eq!(snapshot(&path), damaged);
             assert!(Connection::migrate_reviewed_legacy_snapshot(
                 &reviewed_file,
-                &path.join("legacy-import"),
+                path.join("legacy-import"),
             )
             .is_err());
             assert_eq!(snapshot(&path), damaged);
             assert!(Connection::migrate_vendor_logical_v1(
                 include_bytes!("fixtures/logical-migration/v1/import-manifest.json"),
                 include_bytes!("fixtures/logical-migration/v1/projection.expected.tsv"),
-                &path.join("vendor-import"),
+                path.join("vendor-import"),
             )
             .is_err());
             assert_eq!(snapshot(&path), damaged);
@@ -176,12 +176,12 @@ fn checkpoint_remnant_excludes_legacy_and_nested_import_then_restores_exactly() 
                     let legacy = Connection::open(alias.join("alias-child/rows.db"));
                     let reviewed = Connection::migrate_reviewed_legacy_snapshot(
                         &reviewed_file,
-                        &alias.join("alias-import"),
+                        alias.join("alias-import"),
                     );
                     let vendor = Connection::migrate_vendor_logical_v1(
                         include_bytes!("fixtures/logical-migration/v1/import-manifest.json"),
                         include_bytes!("fixtures/logical-migration/v1/projection.expected.tsv"),
-                        &alias.join("alias-vendor"),
+                        alias.join("alias-vendor"),
                     );
                     remove_directory_alias(&alias);
                     assert!(legacy.is_err());
