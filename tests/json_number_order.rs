@@ -59,7 +59,7 @@ fn public_number_order_preserves_provider_equality() {
             check_pair(&parse(left), &parse(right), Ordering::Less);
         }
         let (a, b) = (parse("1.0"), parse("1e0"));
-        assert_eq!(a.cmp(&b).is_eq(), a.0 == b.0);
-        assert_eq!(a.cmp(&b), b.cmp(&a).reverse());
+        let representation_order = if a.0 == b.0 { Ordering::Equal } else { Ordering::Less };
+        check_pair(&a, &b, representation_order);
     }
 }
