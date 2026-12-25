@@ -30,12 +30,15 @@ fn simple_and_relational_select_preserve_projection_and_nulls() {
             &["item", "id", "item"],
             &values,
         );
-        for sql in [
-            "SELECT memo,id,memo FROM Records WHERE id=2",
-            "SELECT memo AS item,id,memo AS item FROM Records WHERE id=2 ORDER BY id",
+        for (sql, names) in [
+            ("SELECT memo,id,memo FROM Records WHERE id=2", ["memo", "id", "memo"]),
+            (
+                "SELECT memo AS item,id,memo AS item FROM Records WHERE id=2 ORDER BY id",
+                ["item", "id", "item"],
+            ),
         ] {
             let QueryResult::Data(data) = conn.query(sql).unwrap() else { panic!("expected data") };
-            assert_eq!(data.columns.len(), 3);
+            assert_eq!(data.columns, names);
             assert!(data.rows.is_empty());
         }
     }
