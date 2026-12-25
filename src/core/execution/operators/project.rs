@@ -19,9 +19,8 @@ enum ProjectionKind {
     Explicit { columns: Arc<[ProjectedColumn]>, max_index: usize },
 }
 
-/// Resolve ownership once per projection, independent of the number of rows.
-/// Repeated columns clone only until their final occurrence, which owns the
-/// original value. The empty-index convention still means all columns.
+/// Resolve ownership once per projection; only last uses take values.
+/// Empty indices still mean all columns.
 #[derive(Clone)]
 pub(crate) struct ProjectionPlan {
     kind: ProjectionKind,
@@ -40,8 +39,7 @@ impl ProjectionPlan {
         } else if let [index] = indices.as_slice() {
             ProjectionKind::Single(*index)
         } else if indices.len() <= u16::BITS as usize {
-            // Reuse the supplied index vector for small projections. This
-            // bounded suffix check is once per query, never once per row.
+            // Bounded suffix check once per query; reuse the supplied vector.
             let max_index = *indices.iter().max().expect("nonempty projection");
             let mut last_uses = 0u16;
             for (position, index) in indices.iter().enumerate() {
@@ -72,8 +70,7 @@ impl ProjectionPlan {
         matches!(self.kind, ProjectionKind::All)
     }
 
-    /// Consume a hydrated tuple, preserving projected order and exact values.
-    /// Bounds are checked against every actual tuple before taking ownership.
+    /// Validate actual tuple bounds before moving projected values.
     pub(crate) fn project(&self, mut tuple: Tuple) -> Result<Tuple, OxidbError> {
         match &self.kind {
             ProjectionKind::All => Ok(tuple),
@@ -84,7 +81,6 @@ impl ProjectionPlan {
                 if *width == tuple.len() {
                     return Ok(tuple);
                 }
-                // A narrow result need not retain the full input row allocation.
                 let mut result = Vec::with_capacity(*width);
                 result.extend(tuple.into_iter().take(*width));
                 Ok(result)
@@ -204,7 +200,6 @@ mod tests {
         ];
         let pointers = [text_ptr(&tuple[0]), map_ptr(&tuple[1]), json_ptr(&tuple[2])];
         let indices = [2, 0, 1, 4, 2, 0, 1, 3];
-        // Independent non-consuming reference, preserving duplicate order.
         let expected: Vec<_> = indices.iter().map(|&index| tuple[index].clone()).collect();
         let projected = ProjectionPlan::new(indices.to_vec()).project(tuple).unwrap();
         assert_eq!(projected, expected);
