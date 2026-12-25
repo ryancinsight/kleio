@@ -1,6 +1,7 @@
 use crate::core::common::types::PageId;
 use crate::core::common::OxidbError;
 use crate::core::storage::engine::page::PAGE_SIZE;
+use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
@@ -12,6 +13,9 @@ pub struct DiskManager {
     db_file: File,
     /// The ID of the next page to be allocated.
     next_page_id: PageId,
+    /// In-process write generations used to reject stale buffer-pool writeback.
+    /// Missing entries are generation zero, including pages present at open.
+    page_versions: HashMap<PageId, u64>,
     #[cfg(test)]
     pub(super) before_write: Option<Box<dyn FnOnce() + Send + Sync>>,
     #[cfg(test)]
@@ -55,6 +59,7 @@ impl DiskManager {
         Ok(Self {
             db_file,
             next_page_id: PageId(len / PAGE_SIZE as u64),
+            page_versions: HashMap::new(),
             #[cfg(test)]
             before_write: None,
             #[cfg(test)]
@@ -92,6 +97,38 @@ impl DiskManager {
     /// - File write operation fails
     /// - The page has not been allocated or its extent overflows
     pub fn write_page(&mut self, page_id: PageId, page_data: &[u8]) -> Result<(), OxidbError> {
+        self.write_page_versioned(page_id, page_data, None).map(|_| ())
+    }
+
+    /// Write only if no coordinated writer has changed this page since it was read.
+    /// Returns the new generation after a successful complete write.
+    pub(crate) fn write_page_if_version(
+        &mut self,
+        page_id: PageId,
+        page_data: &[u8],
+        expected: u64,
+    ) -> Result<u64, OxidbError> {
+        self.write_page_versioned(page_id, page_data, Some(expected))
+    }
+
+    pub(crate) fn page_version(&mut self, page_id: PageId) -> Result<u64, OxidbError> {
+        self.existing(page_id)?;
+        if let Some(version) = self.page_versions.get(&page_id) {
+            return Ok(*version);
+        }
+        self.page_versions.try_reserve(1).map_err(|_| {
+            OxidbError::BufferPool("Page write generation allocation failed".into())
+        })?;
+        self.page_versions.insert(page_id, 0);
+        Ok(0)
+    }
+
+    fn write_page_versioned(
+        &mut self,
+        page_id: PageId,
+        page_data: &[u8],
+        expected: Option<u64>,
+    ) -> Result<u64, OxidbError> {
         if page_data.len() != PAGE_SIZE {
             return Err(OxidbError::io_error(format!(
                 "Page data length mismatch: expected {}, got {}",
@@ -100,12 +137,39 @@ impl DiskManager {
             )));
         }
 
-        self.existing(page_id)?;
+        self.page_version(page_id)?;
         #[cfg(test)]
         if let Some(pause) = self.before_write.take() {
             pause();
         }
-        self.write_full_page(page_id, page_data)
+        let current = self.page_versions[&page_id];
+        if expected.is_some_and(|version| version != current) {
+            // A prior identical write may have reached disk before its caller
+            // could publish the returned generation. Reconcile that retry
+            // without another durable mutation, but reject different stale
+            // bytes before they can overwrite the newer page.
+            if self.page_matches(page_id, page_data)? {
+                return Ok(current);
+            }
+            return Err(OxidbError::LockConflict {
+                message: "Page changed since buffer admission".into(),
+            });
+        }
+        let next = current
+            .checked_add(1)
+            .ok_or_else(|| OxidbError::BufferPool("Page write generation exhausted".into()))?;
+        self.write_full_page(page_id, page_data)?;
+        self.page_versions.insert(page_id, next);
+        Ok(next)
+    }
+
+    fn page_matches(&mut self, page_id: PageId, page_data: &[u8]) -> Result<bool, OxidbError> {
+        let mut stored = [0; PAGE_SIZE];
+        self.seek_page(page_id)?;
+        self.db_file.read_exact(&mut stored).map_err(|e| {
+            OxidbError::io_error(format!("Failed to verify page {}: {}", page_id.0, e))
+        })?;
+        Ok(stored == page_data)
     }
 
     // Only allocate_page may initialize the first unallocated ID.
@@ -163,8 +227,12 @@ impl DiskManager {
             .0
             .checked_add(1)
             .ok_or_else(|| OxidbError::io_error("Page ID exhausted".to_owned()))?;
+        self.page_versions.try_reserve(1).map_err(|_| {
+            OxidbError::BufferPool("Page write generation allocation failed".into())
+        })?;
         self.write_full_page(new_page_id, &[0u8; PAGE_SIZE])?;
         self.next_page_id = PageId(next);
+        self.page_versions.insert(new_page_id, 0);
 
         Ok(new_page_id)
     }

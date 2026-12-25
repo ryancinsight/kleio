@@ -15,6 +15,7 @@ pub struct Frame {
     data: Arc<RwLock<[u8; PAGE_SIZE]>>, // Page data buffer
     pin_count: u32,
     is_dirty: bool,
+    disk_version: u64,
 }
 
 impl Frame {
@@ -24,6 +25,7 @@ impl Frame {
             data: Arc::new(RwLock::new([0u8; PAGE_SIZE])),
             pin_count: 0,
             is_dirty: false,
+            disk_version: 0,
         }
     }
 
@@ -34,6 +36,7 @@ impl Frame {
         // self.data is reused, content will be overwritten by new page read
         self.pin_count = 0;
         self.is_dirty = false;
+        self.disk_version = 0;
     }
 }
 
@@ -126,7 +129,8 @@ impl BufferPoolManager {
             Self::find_victim_frame(&pool.frames, &pool.free_list, &pool.replacer_queue)
                 .map_err(&map_error)?;
         let old = frame.page_id;
-        let dirty = frame.is_dirty;
+        let mut dirty = frame.is_dirty;
+        let mut version = frame.disk_version;
         if frame.pin_count != 0
             || dirty && old.is_none()
             || old.is_none() != matches!(source, VictimSource::Free)
@@ -142,14 +146,35 @@ impl BufferPoolManager {
             disk.try_lock().map_err(|e| map_error(admission_error("disk manager", e)))?;
         let mut staged = [0; PAGE_SIZE];
         device.read_page(id, &mut staged).map_err(&map_error)?;
-        if let (true, Some(key)) = (dirty, old) {
-            device.write_page(key, &*bytes).map_err(&map_error)?;
-        }
+        let incoming_version = device.page_version(id).map_err(&map_error)?;
+        let written_version = if let (true, Some(key)) = (dirty, old) {
+            Some(device.write_page_if_version(key, &*bytes, version).map_err(&map_error)?)
+        } else {
+            None
+        };
         let mut pool = lock()?;
         // No operation can have replaced these latched bytes. Recheck
         // eligibility because another caller may have acquired a pin or
         // changed queue order during I/O. Never overwrite newer metadata.
         let Self { frames, free_list, replacer_queue, page_table, disk_manager } = &mut *pool;
+        if let Some(written_version) = written_version {
+            let mut written = frames[slot]
+                .try_lock()
+                .map_err(|e| map_error(admission_error("frame metadata", e)))?;
+            if written.page_id != old
+                || !Arc::ptr_eq(&written.data, &data)
+                || written.is_dirty != dirty
+                || written.disk_version != version
+            {
+                return Err(map_error(OxidbError::LockConflict {
+                    message: "Recovery victim changed after writeback".into(),
+                }));
+            }
+            written.is_dirty = false;
+            written.disk_version = written_version;
+            dirty = false;
+            version = written_version;
+        }
         let (now, current, mut frame) =
             Self::find_victim_frame(frames, free_list, replacer_queue).map_err(&map_error)?;
         if !Arc::ptr_eq(disk_manager, &disk)
@@ -157,6 +182,7 @@ impl BufferPoolManager {
             || !Arc::ptr_eq(&data, &frame.data)
             || frame.page_id != old
             || frame.is_dirty != dirty
+            || frame.disk_version != version
             || frame.pin_count != 0
             || page_table.contains_key(&id)
         {
@@ -192,6 +218,7 @@ impl BufferPoolManager {
         *bytes = staged;
         frame.page_id = Some(id);
         frame.is_dirty = changed;
+        frame.disk_version = incoming_version;
         page_table.insert(id, slot);
         replacer_queue.push_back(slot);
         Ok(())
@@ -225,7 +252,7 @@ impl BufferPoolManager {
     fn install_page(&mut self, request: PageRequest) -> Result<PinnedPage, OxidbError> {
         let (frame_idx, source, mut frame) =
             Self::find_victim_frame(&self.frames, &self.free_list, &self.replacer_queue)?;
-        let Frame { page_id, data, pin_count, is_dirty } = &mut *frame;
+        let Frame { page_id, data, pin_count, is_dirty, disk_version } = &mut *frame;
         if *pin_count != 0
             || (*is_dirty && page_id.is_none())
             || matches!(source, VictimSource::Free) != page_id.is_none()
@@ -241,11 +268,16 @@ impl BufferPoolManager {
         // publish or write back an unrelated victim.
         let mut disk =
             self.disk_manager.try_lock().map_err(|error| admission_error("disk manager", error))?;
-        if let PageRequest::Existing(requested) = request {
-            disk.read_page(requested, &mut incoming)?;
-        }
+        let incoming_version = match request {
+            PageRequest::Existing(requested) => {
+                disk.read_page(requested, &mut incoming)?;
+                disk.page_version(requested)?
+            }
+            PageRequest::New => 0,
+        };
         if let (true, Some(old)) = (*is_dirty, *page_id) {
-            disk.write_page(old, &*current)?;
+            *disk_version = disk.write_page_if_version(old, &*current, *disk_version)?;
+            *is_dirty = false;
         }
         let new_page_id = match request {
             PageRequest::Existing(requested) => requested,
@@ -273,6 +305,7 @@ impl BufferPoolManager {
         *page_id = Some(new_page_id);
         *pin_count = 1;
         *is_dirty = false;
+        *disk_version = incoming_version;
         self.page_table.insert(new_page_id, frame_idx);
         drop(current);
         Ok((new_page_id, Arc::clone(data)))
@@ -367,7 +400,8 @@ impl BufferPoolManager {
         let Some(&slot) = pool.page_table.get(&id) else {
             return Ok(());
         };
-        let frame = pool.frames[slot].try_lock().map_err(|e| admission_error("frame metadata", e))?;
+        let frame =
+            pool.frames[slot].try_lock().map_err(|e| admission_error("frame metadata", e))?;
         if !frame.is_dirty {
             return Ok(());
         }
@@ -376,10 +410,14 @@ impl BufferPoolManager {
         }
         let disk = Arc::clone(&pool.disk_manager);
         let data = Arc::clone(&frame.data);
+        let version = frame.disk_version;
         let bytes = data.try_read().map_err(|e| admission_error("page data", e))?;
         drop(frame);
         drop(pool);
-        disk.try_lock().map_err(|e| admission_error("disk manager", e))?.write_page(id, &*bytes)?;
+        let written_version = disk
+            .try_lock()
+            .map_err(|e| admission_error("disk manager", e))?
+            .write_page_if_version(id, &*bytes, version)?;
 
         // A caller may even have replaced the whole pool while I/O was in flight.
         let pool = lock()?;
@@ -388,10 +426,14 @@ impl BufferPoolManager {
         }
         let mut frame =
             pool.frames[slot].try_lock().map_err(|e| admission_error("frame metadata", e))?;
-        if frame.page_id != Some(id) || !Arc::ptr_eq(&frame.data, &data) {
+        if frame.page_id != Some(id)
+            || !Arc::ptr_eq(&frame.data, &data)
+            || frame.disk_version != version
+        {
             return Err(OxidbError::LockConflict { message: "Flush frame changed".into() });
         }
         frame.is_dirty = false;
+        frame.disk_version = written_version;
         Ok(())
     }
 
@@ -417,7 +459,7 @@ impl BufferPoolManager {
                 .try_lock()
                 .map_err(|error| admission_error("frame metadata", error))?;
 
-            let Frame { page_id: mapped, data, is_dirty, .. } = &mut *frame;
+            let Frame { page_id: mapped, data, is_dirty, disk_version, .. } = &mut *frame;
             if *is_dirty {
                 if *mapped != Some(page_id) {
                     return Err(OxidbError::BufferPool(format!(
@@ -427,12 +469,14 @@ impl BufferPoolManager {
                 }
                 let data_guard =
                     data.try_read().map_err(|error| admission_error("page data", error))?;
-                self.disk_manager
+                let written_version = self
+                    .disk_manager
                     .try_lock()
                     .map_err(|error| admission_error("disk manager", error))?
-                    .write_page(page_id, &*data_guard)?;
+                    .write_page_if_version(page_id, &*data_guard, *disk_version)?;
                 // Publish clean status while the bytes remain read-locked.
                 *is_dirty = false;
+                *disk_version = written_version;
             }
         }
         // If page_id not in page_table, it's considered not in the pool or already evicted.

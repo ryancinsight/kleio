@@ -457,3 +457,57 @@ fn shared_flush_cannot_clear_a_replacement_pools_dirty_bit() {
     BufferPoolManager::flush_page_shared(&pool, id).unwrap();
     assert_eq!(std::fs::read(file.path()).unwrap()[0], 41);
 }
+
+#[test]
+fn shared_flush_rejects_stale_same_disk_bytes_before_write() {
+    let (mut first, disk, file) = setup_bpm(1);
+    let (id, page) = first.new_page().unwrap();
+    page.write().unwrap()[0] = 23;
+    first.unpin_page(id, true).unwrap();
+
+    let mut second = BufferPoolManager::new(1, Arc::clone(&disk));
+    let replacement = second.fetch_page(id).unwrap();
+    replacement.write().unwrap()[0] = 41;
+    second.unpin_page(id, true).unwrap();
+    second.flush_page(id).unwrap();
+    assert_eq!(std::fs::read(file.path()).unwrap()[0], 41);
+
+    let pool = Arc::new(Mutex::new(first));
+    let owner = Arc::clone(&pool);
+    disk.lock().unwrap().before_write = Some(Box::new(move || {
+        *owner.try_lock().unwrap() = second;
+    }));
+    let result = BufferPoolManager::flush_page_shared(&pool, id);
+    assert!(matches!(result, Err(OxidbError::LockConflict { .. })));
+    assert_eq!(std::fs::read(file.path()).unwrap()[0], 41);
+
+    BufferPoolManager::flush_page_shared(&pool, id).unwrap();
+    assert_eq!(std::fs::read(file.path()).unwrap()[0], 41);
+    let mut reopened = DiskManager::open(file.path().to_path_buf()).unwrap();
+    let mut stored = [0; PAGE_SIZE];
+    reopened.read_page(id, &mut stored).unwrap();
+    assert_eq!(stored[0], 41);
+}
+
+#[test]
+fn shared_flush_write_failure_preserves_dirty_generation_for_retry() {
+    let (mut pool, disk, file) = setup_bpm(1);
+    let (id, page) = pool.new_page().unwrap();
+    page.write().unwrap()[0] = 73;
+    pool.unpin_page(id, true).unwrap();
+    let pool = Mutex::new(pool);
+
+    let original =
+        disk.lock().unwrap().swap_file_for_test(std::fs::File::open(file.path()).unwrap());
+    let result = BufferPoolManager::flush_page_shared(&pool, id);
+    disk.lock().unwrap().swap_file_for_test(original);
+    assert!(matches!(result, Err(OxidbError::Io(_))));
+    let guard = pool.lock().unwrap();
+    assert!(guard.frames[guard.page_table[&id]].lock().unwrap().is_dirty);
+    drop(guard);
+    assert_eq!(std::fs::read(file.path()).unwrap()[0], 0);
+
+    BufferPoolManager::flush_page_shared(&pool, id).unwrap();
+    assert_eq!(std::fs::read(file.path()).unwrap()[0], 73);
+    assert!(!pool.lock().unwrap().frames[0].lock().unwrap().is_dirty);
+}
