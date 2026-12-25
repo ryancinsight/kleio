@@ -190,11 +190,9 @@ fn replay_prefix_into_cache<R: Read + Seek>(
                 eprintln!("WAL corruption detected: {message}. Recovering the valid prefix.");
                 break;
             }
-            Err(error) => {
-                invalid_tail = true;
-                eprintln!("Error reading WAL: {error}. Recovering the valid prefix.");
-                break;
-            }
+            // An unreadable record may hide a durable decision. Only the explicit
+            // EOF and decoding cases above are eligible for prefix recovery.
+            Err(error) => return Err(error),
         }
     }
 
@@ -291,5 +289,55 @@ impl ObservedWal {
             )
             .map(|value| (key.as_slice(), value.as_slice()))
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::common::traits::DataSerializer;
+    use std::io::{self, Cursor};
+
+    struct FailedRead(Cursor<Vec<u8>>);
+
+    impl Read for FailedRead {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            if self.0.position() == self.0.get_ref().len() as u64 {
+                return Err(ErrorKind::PermissionDenied.into());
+            }
+            self.0.read(buf)
+        }
+    }
+
+    impl Seek for FailedRead {
+        fn seek(&mut self, pos: SeekFrom) -> io::Result<u64> {
+            self.0.seek(pos)
+        }
+    }
+
+    #[test]
+    fn read_error_inside_a_record_never_publishes_the_valid_prefix() {
+        let mut bytes = Vec::new();
+        let put = WalEntry::Put {
+            lsn: 1,
+            transaction_id: 1,
+            key: b"key".to_vec(),
+            value: b"value".to_vec(),
+        };
+        WalEntry::serialize(&put, &mut bytes).unwrap();
+        let commit = WalEntry::TransactionCommit { lsn: 2, transaction_id: 1 };
+        WalEntry::serialize(&commit, &mut bytes).unwrap();
+        bytes.push(bytes[0]); // A second Put begins, then its LSN read fails.
+        let length = bytes.len() as u64 + 8;
+        for strict in [false, true] {
+            let mut cache = HashMap::new();
+            let source = FailedRead(Cursor::new(bytes.clone()));
+            let result = replay_prefix_into_cache(&mut cache, source, length, strict, None);
+            assert!(matches!(
+                result,
+                Err(OxidbError::Io(e)) if e.kind() == ErrorKind::PermissionDenied
+            ));
+            assert!(cache.is_empty());
+        }
     }
 }

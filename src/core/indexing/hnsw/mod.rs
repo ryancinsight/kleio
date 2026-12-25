@@ -1,6 +1,8 @@
 mod error;
 mod graph;
 mod node;
+#[cfg(test)]
+mod regression_tests;
 pub mod tree;
 
 pub use error::HnswError;

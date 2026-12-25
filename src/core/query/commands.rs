@@ -90,6 +90,7 @@ pub enum Command {
     CreateTable {
         table_name: String,
         columns: Vec<crate::core::types::schema::ColumnDef>, // Ensuring correct path
+        if_not_exists: bool,
     },
     CreateIndex {
         name: String,

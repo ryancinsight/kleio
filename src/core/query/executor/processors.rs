@@ -46,9 +46,9 @@ impl Command {
                 condition.clone(),
                 preselected,
             ),
-            Self::CreateTable { table_name, columns } => {
+            Self::CreateTable { table_name, columns, if_not_exists } => {
                 // Call the actual DDL handler in QueryExecutor
-                executor.handle_create_table(table_name.clone(), columns.clone())
+                executor.handle_create_table(table_name.clone(), columns.clone(), *if_not_exists)
             }
             Self::CreateIndex { name, table, column, unique } => {
                 executor.handle_create_decimal_index(name, table, column, *unique)

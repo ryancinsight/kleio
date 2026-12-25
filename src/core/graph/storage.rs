@@ -47,6 +47,8 @@ pub struct InMemoryGraphStore {
     transaction_active: bool,
     transaction_nodes: HashMap<NodeId, Node>, // Transaction staging
     transaction_edges: HashMap<EdgeId, Edge>, // Transaction staging
+    deleted_transaction_nodes: HashSet<NodeId>, // Tombstones for committed node deletes
+    deleted_transaction_edges: HashSet<EdgeId>, // Tombstones for committed edge deletes
 }
 
 impl InMemoryGraphStore {
@@ -62,7 +64,33 @@ impl InMemoryGraphStore {
             transaction_active: false,
             transaction_nodes: HashMap::new(),
             transaction_edges: HashMap::new(),
+            deleted_transaction_nodes: HashSet::new(),
+            deleted_transaction_edges: HashSet::new(),
         }
+    }
+
+    fn node_exists(&self, node_id: NodeId) -> bool {
+        if self.transaction_active {
+            if self.deleted_transaction_nodes.contains(&node_id) {
+                return false;
+            }
+            if self.transaction_nodes.contains_key(&node_id) {
+                return true;
+            }
+        }
+        self.nodes.contains_key(&node_id)
+    }
+
+    fn active_edge(&self, edge_id: EdgeId) -> Option<&Edge> {
+        if self.transaction_active {
+            if self.deleted_transaction_edges.contains(&edge_id) {
+                return None;
+            }
+            if let Some(edge) = self.transaction_edges.get(&edge_id) {
+                return Some(edge);
+            }
+        }
+        self.edges.get(&edge_id)
     }
 
     /// Get next available node ID
@@ -122,16 +150,14 @@ impl GraphOperations for InMemoryGraphStore {
         relationship: Relationship,
         data: Option<GraphData>,
     ) -> Result<EdgeId, OxidbError> {
-        // Verify nodes exist
-        let nodes = if self.transaction_active { &self.transaction_nodes } else { &self.nodes };
-
-        if !nodes.contains_key(&from) && !self.nodes.contains_key(&from) {
+        // Verify nodes exist (respecting staged adds and deletes)
+        if !self.node_exists(from) {
             return Err(OxidbError::InvalidInput {
                 message: format!("From node {from} does not exist"),
             });
         }
 
-        if !nodes.contains_key(&to) && !self.nodes.contains_key(&to) {
+        if !self.node_exists(to) {
             return Err(OxidbError::InvalidInput {
                 message: format!("To node {to} does not exist"),
             });
@@ -155,8 +181,10 @@ impl GraphOperations for InMemoryGraphStore {
     }
 
     fn get_node(&self, node_id: NodeId) -> Result<Option<Node>, OxidbError> {
-        // Check transaction staging first
         if self.transaction_active {
+            if self.deleted_transaction_nodes.contains(&node_id) {
+                return Ok(None);
+            }
             if let Some(node) = self.transaction_nodes.get(&node_id) {
                 return Ok(Some(node.clone()));
             }
@@ -166,46 +194,50 @@ impl GraphOperations for InMemoryGraphStore {
     }
 
     fn get_edge(&self, edge_id: EdgeId) -> Result<Option<Edge>, OxidbError> {
-        // Check transaction staging first
-        if self.transaction_active {
-            if let Some(edge) = self.transaction_edges.get(&edge_id) {
-                return Ok(Some(edge.clone()));
-            }
-        }
-
-        Ok(self.edges.get(&edge_id).cloned())
+        Ok(self.active_edge(edge_id).cloned())
     }
 
     fn remove_node(&mut self, node_id: NodeId) -> Result<bool, OxidbError> {
-        // Remove all edges connected to this node first
-        if let Some(edge_ids) = self.node_edges.get(&node_id).cloned() {
-            for edge_id in edge_ids {
-                self.remove_edge(edge_id)?;
-            }
+        if !self.node_exists(node_id) {
+            return Ok(false);
         }
 
-        // Remove the node
-        let removed = if self.transaction_active {
-            self.transaction_nodes.remove(&node_id).is_some()
-        } else {
-            self.nodes.remove(&node_id).is_some()
-        };
+        // Collect all incident edges from committed and staged state
+        let mut incident_edges: Vec<EdgeId> =
+            self.node_edges.get(&node_id).into_iter().flatten().copied().collect();
+        if self.transaction_active {
+            for (&edge_id, edge) in &self.transaction_edges {
+                if edge.from_node == node_id || edge.to_node == node_id {
+                    incident_edges.push(edge_id);
+                }
+            }
+        }
+        incident_edges.sort_unstable();
+        incident_edges.dedup();
+        for edge_id in incident_edges {
+            self.remove_edge(edge_id)?;
+        }
 
-        Ok(removed)
+        if self.transaction_active {
+            let removed_staged = self.transaction_nodes.remove(&node_id).is_some();
+            let removed_committed =
+                self.nodes.contains_key(&node_id) && self.deleted_transaction_nodes.insert(node_id);
+            Ok(removed_staged || removed_committed)
+        } else {
+            self.node_edges.remove(&node_id);
+            Ok(self.nodes.remove(&node_id).is_some())
+        }
     }
 
     fn remove_edge(&mut self, edge_id: EdgeId) -> Result<bool, OxidbError> {
-        let edge = if self.transaction_active {
-            self.transaction_edges.remove(&edge_id)
-        } else {
-            self.edges.remove(&edge_id)
-        };
-
-        if let Some(edge) = edge {
-            if !self.transaction_active {
-                self.remove_edge_from_node(edge.from_node, edge_id);
-                self.remove_edge_from_node(edge.to_node, edge_id);
-            }
+        if self.transaction_active {
+            let removed_staged = self.transaction_edges.remove(&edge_id).is_some();
+            let removed_committed =
+                self.edges.contains_key(&edge_id) && self.deleted_transaction_edges.insert(edge_id);
+            Ok(removed_staged || removed_committed)
+        } else if let Some(edge) = self.edges.remove(&edge_id) {
+            self.remove_edge_from_node(edge.from_node, edge_id);
+            self.remove_edge_from_node(edge.to_node, edge_id);
             Ok(true)
         } else {
             Ok(false)
@@ -218,30 +250,39 @@ impl GraphOperations for InMemoryGraphStore {
         direction: TraversalDirection,
     ) -> Result<Vec<NodeId>, OxidbError> {
         let mut neighbors = Vec::new();
+        let mut push_edge = |edge: &Edge| match direction {
+            TraversalDirection::Outgoing => {
+                if edge.from_node == node_id && self.node_exists(edge.to_node) {
+                    neighbors.push(edge.to_node);
+                }
+            }
+            TraversalDirection::Incoming => {
+                if edge.to_node == node_id && self.node_exists(edge.from_node) {
+                    neighbors.push(edge.from_node);
+                }
+            }
+            TraversalDirection::Both => {
+                if edge.from_node == node_id && self.node_exists(edge.to_node) {
+                    neighbors.push(edge.to_node);
+                } else if edge.to_node == node_id && self.node_exists(edge.from_node) {
+                    neighbors.push(edge.from_node);
+                }
+            }
+        };
 
-        // Get edges for this node
         if let Some(edge_ids) = self.node_edges.get(&node_id) {
             for &edge_id in edge_ids {
-                if let Some(edge) = self.edges.get(&edge_id) {
-                    match direction {
-                        TraversalDirection::Outgoing => {
-                            if edge.from_node == node_id {
-                                neighbors.push(edge.to_node);
-                            }
-                        }
-                        TraversalDirection::Incoming => {
-                            if edge.to_node == node_id {
-                                neighbors.push(edge.from_node);
-                            }
-                        }
-                        TraversalDirection::Both => {
-                            if edge.from_node == node_id {
-                                neighbors.push(edge.to_node);
-                            } else if edge.to_node == node_id {
-                                neighbors.push(edge.from_node);
-                            }
-                        }
-                    }
+                if let Some(edge) = self.active_edge(edge_id) {
+                    push_edge(edge);
+                }
+            }
+        }
+        if self.transaction_active {
+            for (&edge_id, edge) in &self.transaction_edges {
+                if !self.deleted_transaction_edges.contains(&edge_id)
+                    && (edge.from_node == node_id || edge.to_node == node_id)
+                {
+                    push_edge(edge);
                 }
             }
         }
@@ -261,6 +302,9 @@ impl GraphQuery for InMemoryGraphStore {
         let mut matching_nodes = Vec::new();
 
         for (node_id, node) in &self.nodes {
+            if self.transaction_active && self.deleted_transaction_nodes.contains(node_id) {
+                continue;
+            }
             if let Some(prop_value) = node.get_property(property) {
                 if prop_value == value {
                     matching_nodes.push(*node_id);
@@ -271,6 +315,9 @@ impl GraphQuery for InMemoryGraphStore {
         // Also check transaction staging
         if self.transaction_active {
             for (node_id, node) in &self.transaction_nodes {
+                if self.deleted_transaction_nodes.contains(node_id) {
+                    continue;
+                }
                 if let Some(prop_value) = node.get_property(property) {
                     if prop_value == value {
                         matching_nodes.push(*node_id);
@@ -289,6 +336,9 @@ impl GraphQuery for InMemoryGraphStore {
         from: NodeId,
         to: NodeId,
     ) -> Result<Option<Vec<NodeId>>, OxidbError> {
+        if !self.node_exists(from) || !self.node_exists(to) {
+            return Ok(None);
+        }
         if from == to {
             return Ok(Some(vec![from]));
         }
@@ -336,6 +386,9 @@ impl GraphQuery for InMemoryGraphStore {
         strategy: super::TraversalStrategy,
         max_depth: Option<usize>,
     ) -> Result<Vec<NodeId>, OxidbError> {
+        if !self.node_exists(start) {
+            return Ok(Vec::new());
+        }
         let mut visited = Vec::new();
         let mut to_visit = VecDeque::new();
         let mut visited_set = HashSet::new();
@@ -386,7 +439,7 @@ impl GraphQuery for InMemoryGraphStore {
     ) -> Result<usize, OxidbError> {
         let mut counted_nodes = HashSet::new();
 
-        for edge in self.edges.values() {
+        let mut count_edge = |edge: &Edge| {
             if edge.relationship.name == relationship.name {
                 match direction {
                     TraversalDirection::Outgoing => {
@@ -399,6 +452,20 @@ impl GraphQuery for InMemoryGraphStore {
                         counted_nodes.insert(edge.from_node);
                         counted_nodes.insert(edge.to_node);
                     }
+                }
+            }
+        };
+
+        for (edge_id, edge) in &self.edges {
+            if self.transaction_active && self.deleted_transaction_edges.contains(edge_id) {
+                continue;
+            }
+            count_edge(edge);
+        }
+        if self.transaction_active {
+            for (edge_id, edge) in &self.transaction_edges {
+                if !self.deleted_transaction_edges.contains(edge_id) {
+                    count_edge(edge);
                 }
             }
         }
@@ -416,6 +483,8 @@ impl GraphTransaction for InMemoryGraphStore {
         self.transaction_active = true;
         self.transaction_nodes.clear();
         self.transaction_edges.clear();
+        self.deleted_transaction_nodes.clear();
+        self.deleted_transaction_edges.clear();
         Ok(())
     }
 
@@ -424,12 +493,44 @@ impl GraphTransaction for InMemoryGraphStore {
             return Err(OxidbError::Transaction("No active transaction to commit".to_string()));
         }
 
-        // Apply all transaction changes
+        // Validate that no staged edge would dangle after applying tombstones.
+        for edge in self.transaction_edges.values() {
+            if !self.node_exists(edge.from_node) || !self.node_exists(edge.to_node) {
+                return Err(OxidbError::InvalidInput {
+                    message: format!(
+                        "Staged edge {} references missing node(s) ({} -> {})",
+                        edge.id, edge.from_node, edge.to_node
+                    ),
+                });
+            }
+        }
+
+        // Apply staged deletions first.
+        let edges_to_delete: Vec<EdgeId> = self.deleted_transaction_edges.drain().collect();
+        for edge_id in edges_to_delete {
+            if let Some(edge) = self.edges.remove(&edge_id) {
+                self.remove_edge_from_node(edge.from_node, edge_id);
+                self.remove_edge_from_node(edge.to_node, edge_id);
+            }
+        }
+        let nodes_to_delete: Vec<NodeId> = self.deleted_transaction_nodes.drain().collect();
+        for node_id in nodes_to_delete {
+            self.nodes.remove(&node_id);
+            if let Some(edge_ids) = self.node_edges.remove(&node_id) {
+                for edge_id in edge_ids {
+                    if let Some(edge) = self.edges.remove(&edge_id) {
+                        self.remove_edge_from_node(edge.from_node, edge_id);
+                        self.remove_edge_from_node(edge.to_node, edge_id);
+                    }
+                }
+            }
+        }
+
+        // Apply staged additions.
         for (id, node) in self.transaction_nodes.drain() {
             self.nodes.insert(id, node);
         }
 
-        // Collect edges first to avoid borrowing issues
         let edges_to_add: Vec<_> = self.transaction_edges.drain().collect();
         for (id, edge) in edges_to_add {
             self.add_edge_to_node(edge.from_node, id);
@@ -451,6 +552,8 @@ impl GraphTransaction for InMemoryGraphStore {
         // Discard all transaction changes
         self.transaction_nodes.clear();
         self.transaction_edges.clear();
+        self.deleted_transaction_nodes.clear();
+        self.deleted_transaction_edges.clear();
         self.transaction_active = false;
         Ok(())
     }

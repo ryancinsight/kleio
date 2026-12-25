@@ -118,10 +118,34 @@ impl VectorTransaction {
     }
 }
 
-/// Vector transaction manager implementing ACID properties
+/// Vector transaction manager implementing ACID properties with per-key write locks.
+struct TransactionStateMap {
+    active: HashMap<TransactionId, VectorTransaction>,
+    key_locks: HashMap<String, TransactionId>,
+}
+
+impl TransactionStateMap {
+    fn acquire_key_lock(&mut self, tx_id: TransactionId, key: &str) -> Result<(), OxidbError> {
+        if let Some(&owner) = self.key_locks.get(key) {
+            if owner != tx_id {
+                return Err(OxidbError::LockConflict {
+                    message: format!("Vector '{key}' is locked by transaction {owner}"),
+                });
+            }
+        } else {
+            self.key_locks.insert(key.to_string(), tx_id);
+        }
+        Ok(())
+    }
+
+    fn release_tx_locks(&mut self, tx_id: TransactionId) {
+        self.key_locks.retain(|_, &mut owner| owner != tx_id);
+    }
+}
+
 pub struct VectorTransactionManager {
     next_tx_id: Arc<Mutex<TransactionId>>,
-    active_transactions: Arc<Mutex<HashMap<TransactionId, VectorTransaction>>>,
+    active_transactions: Arc<Mutex<TransactionStateMap>>,
     store: Arc<Mutex<Box<dyn VectorStore + Send>>>,
 }
 
@@ -131,7 +155,10 @@ impl VectorTransactionManager {
     pub fn new(store: Box<dyn VectorStore + Send>) -> Self {
         Self {
             next_tx_id: Arc::new(Mutex::new(1)),
-            active_transactions: Arc::new(Mutex::new(HashMap::new())),
+            active_transactions: Arc::new(Mutex::new(TransactionStateMap {
+                active: HashMap::new(),
+                key_locks: HashMap::new(),
+            })),
             store: Arc::new(Mutex::new(store)),
         }
     }
@@ -147,11 +174,11 @@ impl VectorTransactionManager {
 
         let transaction = VectorTransaction::new(tx_id);
 
-        let mut active_txs = self.active_transactions.lock().map_err(|_| {
+        let mut state = self.active_transactions.lock().map_err(|_| {
             OxidbError::LockTimeout("Failed to acquire active_transactions lock".to_string())
         })?;
 
-        active_txs.insert(tx_id, transaction);
+        state.active.insert(tx_id, transaction);
         Ok(tx_id)
     }
 
@@ -161,134 +188,171 @@ impl VectorTransactionManager {
         tx_id: TransactionId,
         entry: VectorEntry,
     ) -> Result<(), OxidbError> {
-        let mut active_txs = self.active_transactions.lock().map_err(|_| {
+        let mut state = self.active_transactions.lock().map_err(|_| {
             OxidbError::LockTimeout("Failed to acquire active_transactions lock".to_string())
         })?;
 
-        let transaction = active_txs
-            .get_mut(&tx_id)
-            .ok_or_else(|| OxidbError::Transaction(format!("Transaction {tx_id} not found")))?;
-
-        if transaction.state != TransactionState::Active {
-            return Err(OxidbError::Transaction("Transaction is not active".to_string()));
+        if !state.active.get(&tx_id).is_some_and(|t| t.state == TransactionState::Active) {
+            return Err(match state.active.contains_key(&tx_id) {
+                true => OxidbError::Transaction("Transaction is not active".to_string()),
+                false => OxidbError::Transaction(format!("Transaction {tx_id} not found")),
+            });
         }
 
         let id = entry.id.clone();
-
-        // Check if entry already exists for undo log
-        let mut store = self.store.lock().map_err(lock_error)?;
-
-        let existing_entry = store.retrieve(&id)?;
-        if let Some(existing) = existing_entry {
-            transaction.add_undo_operation(UndoOperation::Restore { entry: existing });
-        } else {
-            transaction.add_undo_operation(UndoOperation::Delete { id: id.clone() });
+        let newly_locked = !state.key_locks.contains_key(&id);
+        state.acquire_key_lock(tx_id, &id)?;
+        let mut store = self.store.lock().map_err(|e| {
+            if newly_locked {
+                state.key_locks.remove(&id);
+            }
+            lock_error(e)
+        })?;
+        let existing_entry = match store.retrieve(&id) {
+            Ok(existing) => existing,
+            Err(e) => {
+                if newly_locked {
+                    state.key_locks.remove(&id);
+                }
+                return Err(e);
+            }
+        };
+        if let Err(e) = store.store(entry.clone()) {
+            if newly_locked {
+                state.key_locks.remove(&id);
+            }
+            return Err(e);
         }
 
-        // Perform the operation
-        store.store(entry.clone())?;
-
-        // Log the operation
-        transaction.add_operation(VectorOperation::Store { id, entry })?;
-
+        if let Some(transaction) = state.active.get_mut(&tx_id) {
+            if let Some(existing) = existing_entry {
+                transaction.add_undo_operation(UndoOperation::Restore { entry: existing });
+            } else {
+                transaction.add_undo_operation(UndoOperation::Delete { id: id.clone() });
+            }
+            transaction.add_operation(VectorOperation::Store { id, entry })?;
+        }
         Ok(())
     }
 
     /// Delete a vector within a transaction
     pub fn transactional_delete(&self, tx_id: TransactionId, id: &str) -> Result<bool, OxidbError> {
-        let mut active_txs = self.active_transactions.lock().map_err(|_| {
+        let mut state = self.active_transactions.lock().map_err(|_| {
             OxidbError::LockTimeout("Failed to acquire active_transactions lock".to_string())
         })?;
 
-        let transaction = active_txs
-            .get_mut(&tx_id)
-            .ok_or_else(|| OxidbError::Transaction(format!("Transaction {tx_id} not found")))?;
-
-        if transaction.state != TransactionState::Active {
-            return Err(OxidbError::Transaction("Transaction is not active".to_string()));
+        if !state.active.get(&tx_id).is_some_and(|t| t.state == TransactionState::Active) {
+            return Err(match state.active.contains_key(&tx_id) {
+                true => OxidbError::Transaction("Transaction is not active".to_string()),
+                false => OxidbError::Transaction(format!("Transaction {tx_id} not found")),
+            });
         }
 
-        let mut store = self.store.lock().map_err(lock_error)?;
-
-        // Get existing entry for undo log
-        let existing_entry = store.retrieve(id)?;
+        let newly_locked = !state.key_locks.contains_key(id);
+        state.acquire_key_lock(tx_id, id)?;
+        let mut store = self.store.lock().map_err(|e| {
+            if newly_locked {
+                state.key_locks.remove(id);
+            }
+            lock_error(e)
+        })?;
+        let existing_entry = match store.retrieve(id) {
+            Ok(existing) => existing,
+            Err(e) => {
+                if newly_locked {
+                    state.key_locks.remove(id);
+                }
+                return Err(e);
+            }
+        };
         if let Some(existing) = existing_entry {
-            transaction.add_undo_operation(UndoOperation::Restore { entry: existing });
-
-            // Perform the deletion
-            let deleted = store.delete(id)?;
-
-            // Log the operation
-            transaction.add_operation(VectorOperation::Delete { id: id.to_string() })?;
-
+            let deleted = match store.delete(id) {
+                Ok(deleted) => deleted,
+                Err(e) => {
+                    if newly_locked {
+                        state.key_locks.remove(id);
+                    }
+                    return Err(e);
+                }
+            };
+            if let Some(transaction) = state.active.get_mut(&tx_id) {
+                transaction.add_undo_operation(UndoOperation::Restore { entry: existing });
+                transaction.add_operation(VectorOperation::Delete { id: id.to_string() })?;
+            }
             Ok(deleted)
         } else {
-            Ok(false) // Entry didn't exist
+            if newly_locked {
+                state.key_locks.remove(id);
+            }
+            Ok(false)
         }
     }
 
     /// Commit a transaction (Durability)
     pub fn commit_transaction(&self, tx_id: TransactionId) -> Result<(), OxidbError> {
-        let mut active_txs = self.active_transactions.lock().map_err(|_| {
+        let mut state = self.active_transactions.lock().map_err(|_| {
             OxidbError::LockTimeout("Failed to acquire active_transactions lock".to_string())
         })?;
 
-        let mut transaction = active_txs
+        let mut transaction = state
+            .active
             .remove(&tx_id)
             .ok_or_else(|| OxidbError::Transaction(format!("Transaction {tx_id} not found")))?;
 
         if transaction.state != TransactionState::Active {
+            state.release_tx_locks(tx_id);
             return Err(OxidbError::Transaction("Transaction is not active".to_string()));
         }
 
-        // Mark as committed (all operations already applied)
         transaction.commit()?;
-
-        // In a real implementation, we would write to a durable log here
-        // For now, we just ensure the operations are already applied
-
+        state.release_tx_locks(tx_id);
         Ok(())
     }
 
     /// Rollback a transaction (Consistency)
     pub fn rollback_transaction(&self, tx_id: TransactionId) -> Result<(), OxidbError> {
-        let mut active_txs = self.active_transactions.lock().map_err(|_| {
+        let mut state = self.active_transactions.lock().map_err(|_| {
             OxidbError::LockTimeout("Failed to acquire active_transactions lock".to_string())
         })?;
 
-        let mut transaction = active_txs
+        let mut transaction = state
+            .active
             .remove(&tx_id)
             .ok_or_else(|| OxidbError::Transaction(format!("Transaction {tx_id} not found")))?;
 
         if transaction.state != TransactionState::Active {
+            state.release_tx_locks(tx_id);
             return Err(OxidbError::Transaction("Transaction is not active".to_string()));
         }
 
-        let mut store = self.store.lock().map_err(lock_error)?;
-
-        // Apply undo operations in reverse order
-        for undo_op in transaction.undo_log.iter().rev() {
-            match undo_op {
-                UndoOperation::Delete { id } => {
-                    store.delete(id)?;
-                }
-                UndoOperation::Restore { entry } => {
-                    store.store(entry.clone())?;
+        let undo_result = (|| -> Result<(), OxidbError> {
+            let mut store = self.store.lock().map_err(lock_error)?;
+            for undo_op in transaction.undo_log.iter().rev() {
+                match undo_op {
+                    UndoOperation::Delete { id } => {
+                        store.delete(id)?;
+                    }
+                    UndoOperation::Restore { entry } => {
+                        store.store(entry.clone())?;
+                    }
                 }
             }
-        }
-
+            Ok(())
+        })();
+        // Release locks unconditionally; `transaction` is already removed from `state.active`.
+        state.release_tx_locks(tx_id);
+        undo_result?;
         transaction.abort()?;
         Ok(())
     }
 
     /// Get active transaction count (for monitoring)
     pub fn active_transaction_count(&self) -> Result<usize, OxidbError> {
-        let active_txs = self.active_transactions.lock().map_err(|_| {
+        let state = self.active_transactions.lock().map_err(|_| {
             OxidbError::LockTimeout("Failed to acquire active_transactions lock".to_string())
         })?;
 
-        Ok(active_txs.len())
+        Ok(state.active.len())
     }
 
     /// Retrieve a vector (read-only, no transaction needed)

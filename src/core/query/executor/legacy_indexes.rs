@@ -34,7 +34,9 @@ pub(crate) fn recover<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
         let mut columns = HashSet::new();
         if schema.columns.iter().filter(|col| col.is_primary_key).count() != 1
             || schema.columns.iter().any(|col| {
-                !utils::unambiguous_legacy_namespace(table, &col.name)
+                !utils::unambiguous_legacy_column(table, &col.name)
+                    || (col.is_primary_key
+                        && !utils::unambiguous_legacy_namespace(table, &col.name))
                     || !columns.insert(&col.name)
                     || col.is_auto_increment
                     || !matches!(col.data_type, ColumnType::Integer | ColumnType::Text)

@@ -57,7 +57,12 @@ impl<S: KeyValueStore<Key, Vec<u8>> + 'static> ExecutionOperator for TableScanOp
         let schema = self.schema.clone();
         let primary =
             schema.columns.iter().find(|col| col.is_primary_key).map(|col| col.name.clone());
-        if primary.as_deref() == Some("_kv_key") || table_name.contains("_pk_") {
+        if table_name.contains("_pk_")
+            || table_name.ends_with("_pk")
+            || primary.as_deref().is_some_and(|col| {
+                !crate::core::query::executor::utils::unambiguous_legacy_namespace(&table_name, col)
+            })
+        {
             return Err(OxidbError::Storage(
                 "Ambiguous legacy table namespace; migrate reviewed snapshot".into(),
             ));

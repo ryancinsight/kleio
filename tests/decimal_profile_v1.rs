@@ -85,9 +85,13 @@ fn explicit_rescale_and_malformed_inputs_have_checked_outcomes() {
         DecimalType::new(38, 38).unwrap().rescale_exact(extreme),
         Err(DecimalError::Overflow)
     );
-    for malformed in
-        ["", "+", "-", ".1", "1.", "1..0", "1e3", " 1", "1 ", "１", "1_00", "NaN", "0x1", "--1"]
-    {
+    assert_eq!(Decimal::parse_literal(".1").unwrap().to_string(), "0.1");
+    assert_eq!(Decimal::parse_literal("-.1").unwrap().to_string(), "-0.1");
+    assert_eq!(Decimal::parse_literal("+.1").unwrap().to_string(), "0.1");
+    for malformed in [
+        "", "+", "-", ".", "+.", "-.", "1.", "1..0", "1e3", " 1", "1 ", "１", "1_00", "NaN", "0x1",
+        "--1",
+    ] {
         assert!(Decimal::parse_literal(malformed).is_err(), "{malformed:?}");
     }
     assert_eq!(spec.parse_exact("-0.0000").unwrap().to_string(), "0.0000");

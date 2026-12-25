@@ -42,16 +42,25 @@ pub fn datatype_to_ast_literal(data_type: &DataType) -> Result<AstLiteralValue, 
     }
 }
 
-/// The persisted SQL key encoding used by INSERT. Keep legacy bytes unchanged.
-pub(super) fn unambiguous_legacy_namespace(table: &str, column: &str) -> bool {
+/// Validate a table/column pair for general legacy schema admission.
+pub(super) fn unambiguous_legacy_column(table: &str, column: &str) -> bool {
     let identifier = |name: &str| {
         !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
     };
     identifier(table)
         && identifier(column)
         && !table.contains("_pk_")
+        && !table.ends_with("_pk")
         && !column.contains("_pk_")
         && column != "_kv_key"
+}
+
+/// The persisted SQL key encoding used by INSERT. Keep legacy bytes unchanged.
+pub(crate) fn unambiguous_legacy_namespace(table: &str, column: &str) -> bool {
+    unambiguous_legacy_column(table, column)
+        && !column.starts_with("pk_")
+        && !column.ends_with("_pk")
+        && column != "pk"
 }
 pub(crate) fn legacy_sql_primary_key(table: &str, column: &str, value: &DataType) -> Vec<u8> {
     // For admitted ASCII names none of the historical replacements can
@@ -193,6 +202,11 @@ mod integer_locator_compatibility_tests {
             "x9_Y",
             "_pk_",
             "x_pk_y",
+            "a_pk",
+            "pk_a",
+            "pk",
+            "_pk",
+            "pk_",
             "_kv_key",
             "",
             "Integer(",
@@ -238,6 +252,14 @@ mod integer_locator_compatibility_tests {
                     );
                     if unambiguous_legacy_namespace(table, column) {
                         assert_eq!(actual, format!("{table}_pk_{column}_{integer}").as_bytes());
+                        let primary = crate::core::common::types::ColumnDef::primary_key(
+                            column.to_string(),
+                            crate::core::common::types::ColumnType::Integer,
+                        );
+                        assert!(
+                            validate_primary_locator(table, &primary, &value, &actual).is_ok(),
+                            "unambiguous namespace failed locator validation: {table:?} {column:?} {integer}"
+                        );
                     }
                 }
                 for value in [

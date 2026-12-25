@@ -48,16 +48,37 @@ pub fn apply_noop_filter_removal_rule(plan: QueryPlanNode) -> QueryPlanNode {
     }
 }
 
+/// Evaluates a literal equality/inequality comparison only when both sides are
+/// non-NULL literals of the same variant. Returns `None` for NULL, column refs,
+/// or mismatched types so SQL three-valued logic is never violated.
+fn eval_literal_eq(left: &Expression, right: &Expression) -> Option<bool> {
+    match (left, right) {
+        (Expression::Literal(DataType::Null), _) | (_, Expression::Literal(DataType::Null)) => None,
+        (Expression::Literal(l), Expression::Literal(r))
+            if std::mem::discriminant(l) == std::mem::discriminant(r) =>
+        {
+            Some(l == r)
+        }
+        _ => None,
+    }
+}
+
 /// Checks if an expression always evaluates to true
 fn is_always_true(expr: &Expression) -> bool {
     match expr {
         // Check for literal true
         Expression::Literal(DataType::Boolean(true)) => true,
-        // Check for expressions like "1 = 1"
-        Expression::BinaryOp { left, op, right } if op == "=" => match (&**left, &**right) {
-            (Expression::Literal(l), Expression::Literal(r)) => l == r,
-            _ => false,
-        },
+        // Check for expressions like "1 = 1" (both BinaryOp and CompareOp).
+        Expression::BinaryOp { left, op, right } | Expression::CompareOp { left, op, right }
+            if op == "=" =>
+        {
+            eval_literal_eq(left, right) == Some(true)
+        }
+        Expression::BinaryOp { left, op, right } | Expression::CompareOp { left, op, right }
+            if op == "!=" =>
+        {
+            eval_literal_eq(left, right) == Some(false)
+        }
         // Check for "OR" expressions where at least one side is always true
         Expression::BinaryOp { left, op, right } if op == "OR" => {
             is_always_true(left) || is_always_true(right)
@@ -73,11 +94,18 @@ fn is_always_false(expr: &Expression) -> bool {
     match expr {
         // Check for literal false
         Expression::Literal(DataType::Boolean(false)) => true,
-        // Check for expressions like "1 = 2"
-        Expression::BinaryOp { left, op, right } if op == "=" => match (&**left, &**right) {
-            (Expression::Literal(l), Expression::Literal(r)) => l != r,
-            _ => false,
-        },
+        // Check for expressions like "1 = 2" (both BinaryOp and CompareOp).
+        // NULL comparisons stay `None` so `NOT (NULL = x)` is never folded to true.
+        Expression::BinaryOp { left, op, right } | Expression::CompareOp { left, op, right }
+            if op == "=" =>
+        {
+            eval_literal_eq(left, right) == Some(false)
+        }
+        Expression::BinaryOp { left, op, right } | Expression::CompareOp { left, op, right }
+            if op == "!=" =>
+        {
+            eval_literal_eq(left, right) == Some(true)
+        }
         // Check for "AND" expressions where at least one side is always false
         Expression::BinaryOp { left, op, right } if op == "AND" => {
             is_always_false(left) || is_always_false(right)

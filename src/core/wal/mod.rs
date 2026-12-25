@@ -1,5 +1,8 @@
 // src/core/wal/mod.rs
 
+/// Maximum serialized logical record length, excluding the four-byte frame prefix.
+const MAX_RECORD_SIZE: u32 = 1_000_000;
+
 pub mod log_manager;
 pub mod log_record;
 pub mod reader;
