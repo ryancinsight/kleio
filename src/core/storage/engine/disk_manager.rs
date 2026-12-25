@@ -13,6 +13,8 @@ pub struct DiskManager {
     /// The ID of the next page to be allocated.
     next_page_id: PageId,
     #[cfg(test)]
+    pub(super) before_write: Option<Box<dyn FnOnce() + Send + Sync>>,
+    #[cfg(test)]
     pub(super) before_read: Option<Box<dyn FnOnce() + Send + Sync>>,
 }
 
@@ -53,6 +55,8 @@ impl DiskManager {
         Ok(Self {
             db_file,
             next_page_id: PageId(len / PAGE_SIZE as u64),
+            #[cfg(test)]
+            before_write: None,
             #[cfg(test)]
             before_read: None,
         })
@@ -97,6 +101,10 @@ impl DiskManager {
         }
 
         self.existing(page_id)?;
+        #[cfg(test)]
+        if let Some(pause) = self.before_write.take() {
+            pause();
+        }
         self.write_full_page(page_id, page_data)
     }
 
