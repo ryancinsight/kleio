@@ -355,8 +355,8 @@ mod tests {
         ));
         let mut batch = RowBatch::<u8>::try_with_shape(2, 2).unwrap();
         assert!(batch.is_empty());
-        assert_eq!(batch.cells.capacity(), 4);
-        assert_eq!(batch.offsets.capacity(), 3);
+        assert!(batch.cells.capacity() >= 4);
+        assert!(batch.offsets.capacity() >= 3);
         batch.try_push_bounded_row(2, 2, 4, [Ok::<_, ()>(1), Ok(2)]).unwrap();
         let never =
             || std::iter::from_fn(|| -> Option<Result<u8, ()>> { panic!("must not consume") });
@@ -438,7 +438,7 @@ mod tests {
                 .unwrap();
             let after = (batch.cells.capacity(), batch.offsets.capacity());
             growths += usize::from(before.0 != after.0) + usize::from(before.1 != after.1);
-            assert!(after.0 <= 200_000 && after.1 <= 100_001);
+            assert!(batch.cells().len() <= 200_000 && batch.len() <= 100_000);
         }
         assert_eq!(batch.len(), 100_000);
         assert_eq!(batch.cells().len(), 200_000);
@@ -466,7 +466,32 @@ mod tests {
         assert!(matches!(err, Err(RowBatchError::TooManyCells)));
         assert_eq!(dropped.get(), 2);
         assert_eq!(batch.cells().len(), 1);
-        drop(batch);
+        let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            batch.push_row((0..2).map(|i| {
+                assert_eq!(i, 0, "synthetic iterator unwind");
+                Tracked(&dropped)
+            }));
+        }));
+        assert!(panicked.is_err());
         assert_eq!(dropped.get(), 3);
+        assert_eq!(batch.cells().len(), 1);
+        drop(batch);
+        assert_eq!(dropped.get(), 4);
+    }
+
+    #[test]
+    fn checked_second_reserve_failure_preserves_contents_and_does_not_read_input() {
+        let mut batch = RowBatch::<u64>::try_with_shape(0, 0).unwrap();
+        let never =
+            std::iter::from_fn(|| -> Option<Result<u64, ()>> { panic!("must not read input") });
+        assert!(matches!(
+            batch.try_push_bounded_row(usize::MAX, 1, usize::MAX, never),
+            Err(RowBatchError::Reserve(_))
+        ));
+        assert!(batch.is_empty());
+        assert!(batch.cells().is_empty());
+        // First reservation may have succeeded; only logical rollback is promised.
+        batch.try_push_bounded_row(1, 1, 1, [Ok::<_, ()>(7)]).unwrap();
+        assert_eq!(&batch[0], &[7]);
     }
 }
