@@ -490,7 +490,55 @@ fn shared_flush_rejects_stale_same_disk_bytes_before_write() {
 }
 
 #[test]
-fn shared_flush_write_failure_preserves_dirty_generation_for_retry() {
+fn shared_flush_rejects_equal_epoch_clean_same_disk_replacement() {
+    let (mut first, disk, file) = setup_bpm(1);
+    let (id, page) = first.new_page().unwrap();
+    page.write().unwrap()[0] = 23;
+    first.unpin_page(id, true).unwrap();
+
+    let mut second = BufferPoolManager::new(1, Arc::clone(&disk));
+    let replacement = second.fetch_page(id).unwrap();
+    assert_eq!(replacement.read().unwrap()[0], 0);
+    second.unpin_page(id, false).unwrap();
+
+    let pool = Arc::new(Mutex::new(first));
+    let owner = Arc::clone(&pool);
+    disk.lock().unwrap().before_write = Some(Box::new(move || {
+        *owner.try_lock().unwrap() = second;
+    }));
+    let result = BufferPoolManager::flush_page_shared(&pool, id);
+    assert!(matches!(result, Err(OxidbError::LockConflict { .. })));
+    assert_eq!(std::fs::read(file.path()).unwrap()[0], 0);
+
+    BufferPoolManager::flush_page_shared(&pool, id).unwrap();
+    let resident = pool.lock().unwrap().fetch_page(id).unwrap();
+    assert_eq!(resident.read().unwrap()[0], 0);
+    assert_eq!(std::fs::read(file.path()).unwrap()[0], 0);
+}
+
+#[test]
+fn recovery_replacement_with_smaller_different_disk_never_indexes_old_slot() {
+    let (mut first, disk, file) = setup_bpm(1);
+    let (old, page) = first.new_page().unwrap();
+    page.write().unwrap()[0] = 23;
+    first.unpin_page(old, true).unwrap();
+    let target = disk.lock().unwrap().allocate_page().unwrap();
+
+    let (replacement, _replacement_disk, _replacement_file) = setup_bpm(0);
+    let pool = Arc::new(Mutex::new(first));
+    let owner = Arc::clone(&pool);
+    disk.lock().unwrap().before_write = Some(Box::new(move || {
+        *owner.try_lock().unwrap() = replacement;
+    }));
+    let result =
+        BufferPoolManager::edit_existing(&pool, target, |_| Ok(false), std::convert::identity);
+    assert!(matches!(result, Err(OxidbError::LockConflict { .. })));
+    assert_eq!(pool.lock().unwrap().frames.len(), 0);
+    assert_eq!(std::fs::read(file.path()).unwrap()[0], 23);
+}
+
+#[test]
+fn shared_flush_write_failure_preserves_dirty_owner_for_retry() {
     let (mut pool, disk, file) = setup_bpm(1);
     let (id, page) = pool.new_page().unwrap();
     page.write().unwrap()[0] = 73;

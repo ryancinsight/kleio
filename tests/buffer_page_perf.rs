@@ -155,3 +155,17 @@ fn warmed_flush_paths_do_not_allocate_page_lists() {
     result.unwrap();
     assert_eq!(counts, (0, 0));
 }
+
+#[test]
+fn fresh_page_admission_has_no_retained_generation_allocation() {
+    calibrate_counter();
+    let (_file, disk, mut pool) = setup();
+    let id = disk.lock().unwrap().allocate_page().unwrap();
+    disk.lock().unwrap().write_page(id, &[31; PAGE_SIZE]).unwrap();
+
+    let (result, counts) = measure(|| pool.fetch_page(id));
+    let page = result.unwrap();
+    assert_eq!(page.read().unwrap()[0], 31);
+    assert_eq!(counts, (0, 0));
+    pool.unpin_page(id, false).unwrap();
+}
