@@ -80,4 +80,5 @@ candidate. Recheck any draft that has moved before retiring it.
   raw handles before reusing an unpinned frame.
 - Review Windows aliases, resource costs and compatibility against any
   additional owner changes. Process exit tests do not simulate power loss.
-  Keep production data, migration and Atlas admission outside this candidate.
+  Keep production data, migration and any wider Atlas admission outside this
+  candidate.
