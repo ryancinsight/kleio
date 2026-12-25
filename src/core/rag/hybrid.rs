@@ -106,15 +106,24 @@ impl<E: EmbeddingModel + Send + Sync> HybridRAGEngine<E> {
             .retrieve(&query_embedding, self.config.max_vector_results, SimilarityMetric::Cosine)
             .await?;
 
-        // Perform graph-based retrieval
-        let graph_context = GraphRAGContext {
-            query: query.to_string(),
-            max_results: self.config.max_graph_depth, // Changed from max_graph_results to max_graph_depth
-            similarity_threshold: f64::from(self.config.min_similarity), // Changed from similarity_threshold to min_similarity
-            max_depth: self.config.max_graph_depth, // Changed from max_depth to max_graph_depth
-            parameters: context.map(|c| c.parameters.clone()).unwrap_or_default(),
+        // Perform graph-based retrieval when enabled
+        let graph_results = if self.config.enable_graph_expansion {
+            let graph_context = GraphRAGContext {
+                query: query.to_string(),
+                max_results: context.map_or(self.config.max_vector_results, |c| c.max_results),
+                similarity_threshold: f64::from(self.config.min_similarity),
+                max_depth: self.config.max_graph_depth,
+                parameters: context.map(|c| c.parameters.clone()).unwrap_or_default(),
+            };
+            self.graph_engine.query(&graph_context).await?
+        } else {
+            GraphRAGResult {
+                documents: Vec::new(),
+                reasoning_paths: Vec::new(),
+                scores: Vec::new(),
+                metadata: HashMap::new(),
+            }
         };
-        let graph_results = self.graph_engine.query(&graph_context).await?;
 
         // Combine results
         self.combine_results(vector_results, graph_results, query_embedding.as_slice()).await
@@ -125,7 +134,7 @@ impl<E: EmbeddingModel + Send + Sync> HybridRAGEngine<E> {
         &self,
         query: &str,
         entity_ids: &[String],
-        _context: Option<&GraphRAGContext>,
+        context: Option<&GraphRAGContext>,
     ) -> Result<Vec<HybridRAGResult>, OxidbError> {
         // Get query embedding
         let query_embedding = self
@@ -147,20 +156,26 @@ impl<E: EmbeddingModel + Send + Sync> HybridRAGEngine<E> {
             vector_results.retain(|doc| entity_set.contains(&doc.id));
         }
 
-        // Perform graph traversal from specified entities
-        let graph_context = GraphRAGContext {
-            query: query.to_string(),
-            max_results: self.config.max_graph_depth,
-            similarity_threshold: f64::from(self.config.min_similarity),
-            max_depth: self.config.max_graph_depth,
-            parameters: {
-                let mut params = HashMap::new();
-                params.insert("entity_ids".to_string(), Value::Text(entity_ids.join(",")));
-                params
-            },
+        // Perform graph traversal from specified entities when enabled
+        let graph_result = if self.config.enable_graph_expansion {
+            let mut parameters = context.map(|c| c.parameters.clone()).unwrap_or_default();
+            parameters.insert("entity_ids".to_string(), Value::Text(entity_ids.join(",")));
+            let graph_context = GraphRAGContext {
+                query: query.to_string(),
+                max_results: context.map_or(self.config.max_vector_results, |c| c.max_results),
+                similarity_threshold: f64::from(self.config.min_similarity),
+                max_depth: self.config.max_graph_depth,
+                parameters,
+            };
+            self.graph_engine.query(&graph_context).await?
+        } else {
+            GraphRAGResult {
+                documents: Vec::new(),
+                reasoning_paths: Vec::new(),
+                scores: Vec::new(),
+                metadata: HashMap::new(),
+            }
         };
-
-        let graph_result = self.graph_engine.query(&graph_context).await?;
         self.combine_results(vector_results, graph_result, query_embedding.as_slice()).await
     }
 
@@ -169,19 +184,25 @@ impl<E: EmbeddingModel + Send + Sync> HybridRAGEngine<E> {
         &self,
         vector_results: Vec<Document>,
         graph_result: GraphRAGResult,
-        _query_embedding: &[f32],
+        query_embedding: &[f32],
     ) -> Result<Vec<HybridRAGResult>, OxidbError> {
         let mut hybrid_results: HashMap<String, HybridRAGResult> = HashMap::new();
+        let query_emb = Embedding { vector: query_embedding.to_vec() };
 
-        // Process vector results
-        for (idx, doc) in vector_results.into_iter().enumerate() {
-            let vector_score = 1.0 / (idx as f32 + 1.0); // Simple ranking score
+        // Process vector results using actual cosine similarity (never fabricated rank scores)
+        for doc in vector_results {
+            let vector_score =
+                doc.embedding.as_ref().map(|e| self.calculate_similarity(&query_emb, e));
+            if vector_score.is_some_and(|s| s < self.config.min_similarity) {
+                continue;
+            }
+            let hybrid_score = self.calculate_hybrid_score(vector_score, None);
             hybrid_results.insert(
                 doc.id.clone(),
                 HybridRAGResult {
                     document: doc,
-                    hybrid_score: vector_score * self.config.vector_weight,
-                    vector_score: Some(vector_score),
+                    hybrid_score,
+                    vector_score,
                     graph_score: None,
                     graph_path: None,
                     related_entities: Vec::new(),
@@ -191,48 +212,60 @@ impl<E: EmbeddingModel + Send + Sync> HybridRAGEngine<E> {
 
         // Process graph results - convert KnowledgeNode to Document
         for (idx, node) in graph_result.documents.iter().enumerate() {
-            let doc = Document {
-                id: node.id.to_string(),
-                content: node.content.clone(),
-                metadata: Some(node.metadata.clone()),
-                embedding: node.embedding.as_ref().map(|e| Embedding { vector: e.vector.clone() }),
-            };
+            let node_id = node.id.to_string();
+            let graph_score = graph_result.scores.get(idx).map(|&s| s as f32);
+            let node_sim =
+                node.embedding.as_ref().map(|e| self.calculate_similarity(&query_emb, e));
+            let matching_path =
+                graph_result.reasoning_paths.iter().find(|p| p.nodes.contains(&node.id));
+            let graph_path =
+                matching_path.map(|p| p.nodes.iter().map(ToString::to_string).collect());
+            let related_entities = matching_path
+                .map(|p| {
+                    p.nodes
+                        .iter()
+                        .filter(|&&nid| nid != node.id)
+                        .filter_map(|nid| {
+                            graph_result
+                                .documents
+                                .iter()
+                                .find(|n| n.id == *nid)
+                                .map(|n| n.content.clone())
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
 
-            let graph_score = if idx < graph_result.scores.len() {
-                graph_result.scores[idx] as f32
-            } else {
-                1.0 / (idx as f32 + 1.0)
-            };
-
-            if let Some(existing) = hybrid_results.get_mut(&doc.id) {
-                // Document found in both vector and graph results
-                existing.graph_score = Some(graph_score);
-                existing.graph_path = graph_result
-                    .reasoning_paths
-                    .first()
-                    .map(|p| p.nodes.iter().map(|n| n.to_string()).collect());
-                existing.related_entities =
-                    graph_result.documents.iter().map(|n| n.content.clone()).collect();
+            if let Some(existing) = hybrid_results.get_mut(&node_id) {
+                existing.graph_score = graph_score;
+                existing.graph_path = graph_path;
+                existing.related_entities = related_entities;
                 existing.hybrid_score =
-                    self.calculate_hybrid_score(existing.vector_score, Some(graph_score));
+                    self.calculate_hybrid_score(existing.vector_score, graph_score);
             } else {
-                // Document only in graph results
+                if self.config.enable_vector_filtering
+                    && !node_sim.is_some_and(|s| s >= self.config.min_similarity)
+                {
+                    continue;
+                }
+                let doc = Document {
+                    id: node_id.clone(),
+                    content: node.content.clone(),
+                    metadata: Some(node.metadata.clone()),
+                    embedding: node
+                        .embedding
+                        .as_ref()
+                        .map(|e| Embedding { vector: e.vector.clone() }),
+                };
                 hybrid_results.insert(
-                    doc.id.clone(),
+                    node_id,
                     HybridRAGResult {
                         document: doc,
-                        hybrid_score: graph_score * self.config.graph_weight,
-                        vector_score: None,
-                        graph_score: Some(graph_score),
-                        graph_path: graph_result
-                            .reasoning_paths
-                            .first()
-                            .map(|p| p.nodes.iter().map(|n| n.to_string()).collect()),
-                        related_entities: graph_result
-                            .documents
-                            .iter()
-                            .map(|n| n.content.clone())
-                            .collect(),
+                        hybrid_score: self.calculate_hybrid_score(node_sim, graph_score),
+                        vector_score: node_sim,
+                        graph_score,
+                        graph_path,
+                        related_entities,
                     },
                 );
             }

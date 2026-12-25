@@ -49,14 +49,7 @@ impl ValueConverter {
         match literal {
             AstLiteralValue::String(s) => Ok(DataType::String(s.clone())),
             AstLiteralValue::Number(n) => {
-                // Parse the number string as either integer or float
-                if let Ok(i) = n.parse::<i64>() {
-                    Ok(DataType::Integer(i))
-                } else if let Ok(f) = n.parse::<f64>() {
-                    Ok(DataType::Float(crate::core::types::OrderedFloat(f)))
-                } else {
-                    Err(OxidbError::Parsing(format!("Invalid number format: {}", n)))
-                }
+                crate::core::query::sql::translator::parse_sql_number_literal(n)
             }
             AstLiteralValue::Boolean(b) => Ok(DataType::Boolean(*b)),
             AstLiteralValue::Null => Ok(DataType::Null),
@@ -162,6 +155,22 @@ mod tests {
         let value = Value::Integer(42);
         let datatype = ValueConverter::convert_value_to_datatype(&value);
         assert_eq!(datatype, DataType::Integer(42));
+        for bad in ["9223372036854775808", "-9223372036854775809", "1e500", "not_a_number"] {
+            assert!(
+                ValueConverter::convert_ast_literal_to_datatype(&AstLiteralValue::Number(
+                    bad.to_string()
+                ))
+                .is_err(),
+                "expected error for {bad}"
+            );
+        }
+        assert_eq!(
+            ValueConverter::convert_ast_literal_to_datatype(&AstLiteralValue::Number(
+                "42".to_string()
+            ))
+            .unwrap(),
+            DataType::Integer(42)
+        );
     }
 
     #[test]

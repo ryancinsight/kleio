@@ -60,7 +60,14 @@ impl NestedLoopJoinIteratorInternal {
                     "Join predicate column index out of bounds.".to_string(),
                 ));
             }
-            Ok(left_tuple[left_col_idx] == right_tuple[right_col_idx])
+            let left_val = &left_tuple[left_col_idx];
+            let right_val = &right_tuple[right_col_idx];
+            if matches!(left_val, crate::core::types::DataType::Null)
+                || matches!(right_val, crate::core::types::DataType::Null)
+            {
+                return Ok(false);
+            }
+            Ok(left_val == right_val)
         } else {
             Ok(true)
         }

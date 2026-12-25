@@ -53,6 +53,80 @@ impl ExecutionOperator for AggregateOperator {
     }
 }
 
+enum SumState {
+    Empty,
+    Int(i64),
+    Float(f64),
+    Decimal { coeff: i128, scale: u8 },
+}
+
+fn add_decimal_scaled(
+    coeff_a: i128,
+    scale_a: u8,
+    coeff_b: i128,
+    scale_b: u8,
+) -> Result<(i128, u8), OxidbError> {
+    let target_scale = scale_a.max(scale_b);
+    let scale_coeff = |c: i128, s: u8| -> Result<i128, OxidbError> {
+        let diff = u32::from(target_scale - s);
+        let factor = 10_i128
+            .checked_pow(diff)
+            .ok_or_else(|| OxidbError::Execution("SUM decimal scale overflow".to_string()))?;
+        c.checked_mul(factor)
+            .ok_or_else(|| OxidbError::Execution("SUM decimal overflow".to_string()))
+    };
+    let a = scale_coeff(coeff_a, scale_a)?;
+    let b = scale_coeff(coeff_b, scale_b)?;
+    let sum = a
+        .checked_add(b)
+        .ok_or_else(|| OxidbError::Execution("SUM decimal overflow".to_string()))?;
+    Ok((sum, target_scale))
+}
+
+fn compute_sum(rows: &[Tuple], col_idx: usize) -> Result<DataType, OxidbError> {
+    let mut state = SumState::Empty;
+    for val in rows.iter().filter_map(|row| row.get(col_idx)) {
+        state = match (state, val) {
+            (s, DataType::Null) => s,
+            (SumState::Empty, DataType::Integer(i)) => SumState::Int(*i),
+            (SumState::Empty, DataType::Float(f)) => SumState::Float(f.0),
+            (SumState::Empty, DataType::Decimal(d)) => {
+                SumState::Decimal { coeff: d.coefficient(), scale: d.scale() }
+            }
+            (SumState::Int(acc), DataType::Integer(i)) => SumState::Int(
+                acc.checked_add(*i)
+                    .ok_or_else(|| OxidbError::Execution("SUM integer overflow".to_string()))?,
+            ),
+            (SumState::Int(acc), DataType::Float(f)) => SumState::Float(acc as f64 + f.0),
+            (SumState::Float(acc), DataType::Integer(i)) => SumState::Float(acc + *i as f64),
+            (SumState::Float(acc), DataType::Float(f)) => SumState::Float(acc + f.0),
+            (SumState::Decimal { coeff, scale }, DataType::Decimal(d)) => {
+                let (sum, target_scale) =
+                    add_decimal_scaled(coeff, scale, d.coefficient(), d.scale())?;
+                SumState::Decimal { coeff: sum, scale: target_scale }
+            }
+            (SumState::Decimal { .. }, DataType::Integer(_) | DataType::Float(_))
+            | (SumState::Int(_) | SumState::Float(_), DataType::Decimal(_)) => {
+                return Err(OxidbError::Type(
+                    "SUM cannot mix Decimal with Integer or Float values".to_string(),
+                ));
+            }
+            _ => return Err(OxidbError::Type("SUM requires numeric values".to_string())),
+        };
+    }
+
+    match state {
+        SumState::Empty => Ok(DataType::Null),
+        SumState::Int(s) => Ok(DataType::Integer(s)),
+        SumState::Float(s) => Ok(DataType::Float(crate::core::types::OrderedFloat(s))),
+        SumState::Decimal { coeff, scale } => {
+            crate::core::common::types::Decimal::from_coefficient(coeff, scale)
+                .map(DataType::Decimal)
+                .map_err(|e| OxidbError::Execution(format!("SUM decimal overflow: {e}")))
+        }
+    }
+}
+
 fn compute_aggregates_no_group(
     rows: &[Tuple],
     aggregates: &[AggregateSpec],
@@ -78,22 +152,7 @@ fn compute_aggregates_no_group(
             }
             AggregateFunction::Sum => {
                 if let Some(col_idx) = agg.column_index {
-                    let (int_sum, float_sum) = rows
-                        .iter()
-                        .filter_map(|row| row.get(col_idx))
-                        .try_fold((0i64, 0.0f64), |(int_acc, float_acc), val| match val {
-                            DataType::Integer(i) => Ok((int_acc + *i, float_acc)),
-                            DataType::Float(f) => Ok((int_acc, float_acc + f.0)),
-                            DataType::Null => Ok((int_acc, float_acc)),
-                            _ => Err(OxidbError::Type("SUM requires numeric values".to_string())),
-                        })?;
-                    if float_sum == 0.0 {
-                        DataType::Integer(int_sum)
-                    } else {
-                        DataType::Float(crate::core::types::OrderedFloat(
-                            float_sum + int_sum as f64,
-                        ))
-                    }
+                    compute_sum(rows, col_idx)?
                 } else {
                     return Err(OxidbError::Execution("SUM requires a column".to_string()));
                 }
