@@ -1,0 +1,249 @@
+//! Row validation: `DEFAULT`, `SERIAL`/`IDENTITY`, `NOT NULL`, type coercion,
+//! `UNIQUE` (single/multi-column, NULLs distinct), `CHECK` (3VL), and `FOREIGN KEY`.
+
+use super::super::relational::eval::{eval_expr, ColInfo, EvalCtx};
+use super::super::relational::expr_parser::Cursor;
+use super::super::relational::lexer::tokenize;
+use super::row_codec::{decode_row_map, match_row_table};
+use crate::core::common::OxidbError;
+use crate::core::storage::engine::traits::KeyValueStore;
+use crate::core::types::constraints::{ForeignKeySpec, TableConstraint};
+use crate::core::types::{DataType, Schema};
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+/// Evaluate a SQL `DEFAULT` expression string (no row context).
+pub(super) fn eval_default_expr(expr_sql: &str) -> Result<DataType, OxidbError> {
+    let tokens = tokenize(expr_sql)?;
+    let mut cursor = Cursor::new(&tokens);
+    let expr = cursor.parse_expr()?;
+    let ctx = EvalCtx { layout: &[], row: &[], params: &[], agg_values: None };
+    let mut c = 0;
+    eval_expr(&expr, &ctx, &mut c)
+}
+
+/// Evaluate a `CHECK` expression under SQL 3VL: `TRUE` and `NULL` (`UNKNOWN`) pass; `FALSE` fails.
+pub(super) fn eval_check_3vl(
+    expr_sql: &str,
+    schema: &Schema,
+    row_map: &HashMap<Vec<u8>, DataType>,
+) -> Result<bool, OxidbError> {
+    let tokens = tokenize(expr_sql)?;
+    let mut cursor = Cursor::new(&tokens);
+    let expr = cursor.parse_expr()?;
+    let layout: Vec<ColInfo> =
+        schema.columns.iter().map(|c| ColInfo::new(None, c.name.clone())).collect();
+    let row: Vec<DataType> = schema
+        .columns
+        .iter()
+        .map(|c| row_map.get(c.name.as_bytes()).cloned().unwrap_or(DataType::Null))
+        .collect();
+    let ctx = EvalCtx { layout: &layout, row: &row, params: &[], agg_values: None };
+    let mut c = 0;
+    match eval_expr(&expr, &ctx, &mut c)? {
+        DataType::Boolean(false) => Ok(false),
+        DataType::Boolean(true) | DataType::Null => Ok(true),
+        other => Err(OxidbError::ConstraintViolation(format!(
+            "CHECK expression must evaluate to BOOLEAN, got {}",
+            other.type_name()
+        ))),
+    }
+}
+
+/// Validate one row's types, `NOT NULL`, `CHECK` constraints, and `FOREIGN KEY`s.
+pub(super) fn validate_row_constraints<
+    S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static,
+>(
+    executor: &super::super::QueryExecutor<S>,
+    table: &str,
+    schema: &Schema,
+    row_map: &mut HashMap<Vec<u8>, DataType>,
+    exclude_key: Option<&[u8]>,
+) -> Result<(), OxidbError> {
+    // 1. Coerce types + NOT NULL + column CHECK
+    for col in &schema.columns {
+        let raw = row_map.get(col.name.as_bytes()).cloned().unwrap_or(DataType::Null);
+        let coerced =
+            super::super::parity_types::coerce_and_validate(&col.data_type, raw, table, &col.name)?;
+        if !col.is_nullable && matches!(coerced, DataType::Null) {
+            return Err(OxidbError::ConstraintViolation(format!(
+                "NOT NULL constraint failed for {table}.{}",
+                col.name
+            )));
+        }
+        row_map.insert(col.name.as_bytes().to_vec(), coerced);
+    }
+    for col in &schema.columns {
+        if let Some(check_sql) = &col.check_expr {
+            if !eval_check_3vl(check_sql, schema, row_map)? {
+                return Err(OxidbError::ConstraintViolation(format!(
+                    "CHECK constraint failed on {table}.{}: ({check_sql})",
+                    col.name
+                )));
+            }
+        }
+    }
+    // 2. Table-level CHECK + PRIMARY KEY NOT NULL + UNIQUE + FOREIGN KEY
+    let existing = scan_table_maps(executor, table)?;
+    for col in &schema.columns {
+        if col.is_unique {
+            let val = row_map.get(col.name.as_bytes()).cloned().unwrap_or(DataType::Null);
+            if !matches!(val, DataType::Null) {
+                for (k, r) in &existing {
+                    if exclude_key.is_some_and(|ek| ek == k.as_slice()) {
+                        continue;
+                    }
+                    if r.get(col.name.as_bytes()) == Some(&val) {
+                        return Err(OxidbError::ConstraintViolation(format!(
+                            "UNIQUE constraint failed on {table}.{}",
+                            col.name
+                        )));
+                    }
+                }
+            }
+        }
+    }
+    for constraint in &schema.constraints {
+        match constraint {
+            TableConstraint::PrimaryKey(cols) => {
+                for c in cols {
+                    let val = row_map.get(c.as_bytes()).unwrap_or(&DataType::Null);
+                    if matches!(val, DataType::Null) {
+                        return Err(OxidbError::ConstraintViolation(format!(
+                            "PRIMARY KEY column {table}.{c} cannot be NULL"
+                        )));
+                    }
+                }
+            }
+            TableConstraint::Unique { name, columns } => {
+                let vals: Vec<DataType> = columns
+                    .iter()
+                    .map(|c| row_map.get(c.as_bytes()).cloned().unwrap_or(DataType::Null))
+                    .collect();
+                // SQL standard: any NULL makes the tuple distinct from all others.
+                if vals.iter().any(|v| matches!(v, DataType::Null)) {
+                    continue;
+                }
+                for (k, r) in &existing {
+                    if exclude_key.is_some_and(|ek| ek == k.as_slice()) {
+                        continue;
+                    }
+                    let same =
+                        columns.iter().zip(&vals).all(|(c, v)| r.get(c.as_bytes()) == Some(v));
+                    if same {
+                        let label = name.as_deref().unwrap_or("unique");
+                        return Err(OxidbError::ConstraintViolation(format!(
+                            "UNIQUE constraint '{label}' failed on {table}"
+                        )));
+                    }
+                }
+            }
+            TableConstraint::Check { name, expr_sql } => {
+                if !eval_check_3vl(expr_sql, schema, row_map)? {
+                    let label = name.as_deref().unwrap_or("check");
+                    return Err(OxidbError::ConstraintViolation(format!(
+                        "CHECK constraint '{label}' failed on {table}: ({expr_sql})"
+                    )));
+                }
+            }
+            TableConstraint::ForeignKey(fk) => {
+                check_fk_parent_exists(executor, table, fk, row_map)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_fk_parent_exists<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
+    executor: &super::super::QueryExecutor<S>,
+    child_table: &str,
+    fk: &ForeignKeySpec,
+    row_map: &HashMap<Vec<u8>, DataType>,
+) -> Result<(), OxidbError> {
+    let vals: Vec<DataType> = fk
+        .columns
+        .iter()
+        .map(|c| row_map.get(c.as_bytes()).cloned().unwrap_or(DataType::Null))
+        .collect();
+    // MATCH SIMPLE: any NULL FK column skips referential check.
+    if vals.iter().any(|v| matches!(v, DataType::Null)) {
+        return Ok(());
+    }
+    let parent_rows = scan_table_maps(executor, &fk.ref_table)?;
+    let found = parent_rows.iter().any(|(_, prow)| {
+        fk.ref_columns.iter().zip(&vals).all(|(pcol, v)| prow.get(pcol.as_bytes()) == Some(v))
+    });
+    if !found {
+        return Err(OxidbError::ConstraintViolation(format!(
+            "FOREIGN KEY violation on {child_table} -> {}: referenced key not found",
+            fk.ref_table
+        )));
+    }
+    Ok(())
+}
+
+pub(super) type StoredRow = (Vec<u8>, HashMap<Vec<u8>, DataType>);
+
+/// Scan all visible row keys + maps belonging to `table`.
+pub(super) fn scan_table_maps<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
+    executor: &super::super::QueryExecutor<S>,
+    table: &str,
+) -> Result<Vec<StoredRow>, OxidbError> {
+    let Some(schema) = executor.get_table_schema(table)? else {
+        return Err(OxidbError::TableNotFound(table.to_owned()));
+    };
+    let mut schemas = BTreeMap::new();
+    schemas.insert(table.to_owned(), (*schema).clone());
+    let committed: HashSet<u64> = executor
+        .transaction_manager
+        .get_committed_tx_ids_snapshot()
+        .into_iter()
+        .map(|id| id.0)
+        .collect();
+    let snap = executor.transaction_manager.current_active_transaction_id().map_or(0, |id| id.0);
+    let raw = executor
+        .store
+        .read()
+        .map_err(|e| OxidbError::LockTimeout(format!("store read: {e}")))?
+        .scan_visible(snap, &committed)?;
+    let mut out = Vec::new();
+    for (key, bytes) in raw {
+        if key.starts_with(b"schema:")
+            || key.starts_with(b"sys:seq:")
+            || key.starts_with(b"sys:index:")
+        {
+            continue;
+        }
+        if match_row_table(&key, &schemas).is_some() {
+            out.push((key, decode_row_map(&bytes)?));
+        }
+    }
+    Ok(out)
+}
+
+/// List all `(table_name, Schema)` pairs visible in the current snapshot.
+pub(super) fn list_all_schemas<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
+    executor: &super::super::QueryExecutor<S>,
+) -> Result<BTreeMap<String, Schema>, OxidbError> {
+    let committed: HashSet<u64> = executor
+        .transaction_manager
+        .get_committed_tx_ids_snapshot()
+        .into_iter()
+        .map(|id| id.0)
+        .collect();
+    let snap = executor.transaction_manager.current_active_transaction_id().map_or(0, |id| id.0);
+    let raw = executor
+        .store
+        .read()
+        .map_err(|e| OxidbError::LockTimeout(format!("store read: {e}")))?
+        .scan_visible(snap, &committed)?;
+    let mut schemas = BTreeMap::new();
+    for (key, bytes) in raw {
+        if let Some(rest) = key.strip_prefix(b"schema:") {
+            let name = std::str::from_utf8(rest)
+                .map_err(|_| OxidbError::Storage("Invalid schema key".into()))?;
+            let schema: Schema = serde_json::from_slice(&bytes).map_err(OxidbError::Json)?;
+            schemas.insert(name.to_owned(), schema);
+        }
+    }
+    Ok(schemas)
+}

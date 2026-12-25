@@ -11,6 +11,7 @@
 
 // Module declarations
 pub mod command_handlers;
+pub(crate) mod constraints;
 pub mod ddl_handlers;
 pub(crate) mod decimal_catalog;
 pub(crate) mod decimal_read;

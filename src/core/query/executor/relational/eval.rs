@@ -10,23 +10,23 @@ use crate::core::types::{DataType, OrderedFloat};
 
 /// Column metadata for a row produced by a scan or join.
 #[derive(Debug, Clone)]
-pub(super) struct ColInfo {
+pub(crate) struct ColInfo {
     pub(super) table: Option<String>,
     pub(super) name: String,
 }
 
 impl ColInfo {
-    pub(super) fn new(table: Option<String>, name: String) -> Self {
+    pub(crate) fn new(table: Option<String>, name: String) -> Self {
         Self { table, name }
     }
 }
 
 /// Evaluation context for a single row.
-pub(super) struct EvalCtx<'a> {
-    pub(super) layout: &'a [ColInfo],
-    pub(super) row: &'a [DataType],
-    pub(super) params: &'a [DataType],
-    pub(super) agg_values: Option<&'a [DataType]>,
+pub(crate) struct EvalCtx<'a> {
+    pub(crate) layout: &'a [ColInfo],
+    pub(crate) row: &'a [DataType],
+    pub(crate) params: &'a [DataType],
+    pub(crate) agg_values: Option<&'a [DataType]>,
 }
 
 pub(super) fn resolve_column_index(
@@ -81,7 +81,7 @@ pub(super) fn format_data_type_text(val: &DataType) -> String {
     }
 }
 
-pub(super) fn eval_expr(
+pub(crate) fn eval_expr(
     expr: &ScalarExpr,
     ctx: &EvalCtx<'_>,
     agg_cursor: &mut usize,

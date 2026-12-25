@@ -51,6 +51,11 @@ pub(crate) fn coerce_and_validate(
         (ColumnType::Integer, DataType::Integer(i)) => Ok(DataType::Integer(i)),
         (ColumnType::Float, DataType::Float(f)) => Ok(DataType::Float(f)),
         (ColumnType::Float, DataType::Integer(i)) => Ok(DataType::Float(OrderedFloat(i as f64))),
+        (ColumnType::Float, DataType::Decimal(d)) => d
+            .to_string()
+            .parse::<f64>()
+            .map(|f| DataType::Float(OrderedFloat(f)))
+            .map_err(|e| mismatch(format!("invalid float literal '{d}': {e}"))),
         (ColumnType::Text, DataType::String(s)) => Ok(DataType::String(s)),
         (ColumnType::Varchar(max_chars), DataType::String(s)) => {
             let count = s.chars().count();

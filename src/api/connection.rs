@@ -363,6 +363,14 @@ impl Connection {
                 &[],
             )? {
             Ok(Self::execution_result_to_query_result(ext))
+        } else if let Some(ddl) =
+            crate::core::query::executor::constraints::try_execute_ddl_or_constrained(
+                &mut self.executor,
+                sql,
+                &[],
+            )?
+        {
+            Ok(Self::execution_result_to_query_result(ddl))
         } else {
             let command = self.parse_command(sql)?;
             self.query_command(command)
@@ -508,6 +516,17 @@ impl Connection {
             &[],
         )? {
             let result = Ok(Self::execution_result_to_query_result(ext));
+            self.record_query_metrics(sql, start, &result);
+            return result;
+        }
+        if let Some(ddl) =
+            crate::core::query::executor::constraints::try_execute_ddl_or_constrained(
+                &mut self.executor,
+                sql,
+                &[],
+            )?
+        {
+            let result = Ok(Self::execution_result_to_query_result(ddl));
             self.record_query_metrics(sql, start, &result);
             return result;
         }
@@ -751,6 +770,17 @@ impl Connection {
             params,
         )? {
             let result = Ok(Self::execution_result_to_query_result(ext));
+            self.record_query_metrics(sql, start, &result);
+            return result;
+        }
+        if let Some(ddl) =
+            crate::core::query::executor::constraints::try_execute_ddl_or_constrained(
+                &mut self.executor,
+                sql,
+                params,
+            )?
+        {
+            let result = Ok(Self::execution_result_to_query_result(ddl));
             self.record_query_metrics(sql, start, &result);
             return result;
         }

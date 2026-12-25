@@ -3,7 +3,7 @@
 use crate::core::common::OxidbError;
 
 #[derive(Debug, Clone, PartialEq)]
-pub(super) enum Tok {
+pub(crate) enum Tok {
     Word(String),
     QuotedIdent(String),
     Str(String),
@@ -33,13 +33,13 @@ pub(super) enum Tok {
 }
 
 #[derive(Debug, Clone)]
-pub(super) struct Lexeme {
-    pub(super) tok: Tok,
-    pub(super) upper: String,
+pub(crate) struct Lexeme {
+    pub(crate) tok: Tok,
+    pub(crate) upper: String,
 }
 
 impl Lexeme {
-    pub(super) fn is_kw(&self, kw: &str) -> bool {
+    pub(crate) fn is_kw(&self, kw: &str) -> bool {
         matches!(self.tok, Tok::Word(_)) && self.upper == kw
     }
 }
@@ -47,7 +47,7 @@ impl Lexeme {
 /// Tokenize SQL input into lexemes, supporting `--` and `/* */` comments,
 /// standard SQL `''` string escapes, double-quoted identifiers, `?` and `$n`
 /// placeholders, `||`, `::`, `<>`, `!=`, and `<=>`.
-pub(super) fn tokenize(sql: &str) -> Result<Vec<Lexeme>, OxidbError> {
+pub(crate) fn tokenize(sql: &str) -> Result<Vec<Lexeme>, OxidbError> {
     let chars: Vec<char> = sql.chars().collect();
     let mut i = 0usize;
     let mut out = Vec::new();

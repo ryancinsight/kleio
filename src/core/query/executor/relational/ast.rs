@@ -126,7 +126,7 @@ pub(super) enum NullsOrder {
 
 /// Target types for `CAST(expr AS T)` and `expr::T`.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(super) enum CastType {
+pub(crate) enum CastType {
     Integer,
     Float,
     Decimal { precision: Option<u8>, scale: Option<u8> },
@@ -145,7 +145,7 @@ pub(super) enum CastType {
 
 /// Supported aggregate function names.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum AggKind {
+pub(crate) enum AggKind {
     Count,
     Sum,
     Avg,
@@ -155,7 +155,7 @@ pub(super) enum AggKind {
 
 /// Scalar and predicate expression tree.
 #[derive(Debug, Clone)]
-pub(super) enum ScalarExpr {
+pub(crate) enum ScalarExpr {
     Null,
     Bool(bool),
     Int(i64),
@@ -230,14 +230,14 @@ pub(super) enum ScalarExpr {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum UnOp {
+pub(crate) enum UnOp {
     Not,
     Neg,
     Pos,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum BinOp {
+pub(crate) enum BinOp {
     Or,
     And,
     Eq,

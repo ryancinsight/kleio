@@ -152,6 +152,9 @@ mod indexed_update_locator_tests {
             is_unique: true,
             is_nullable: false,
             is_auto_increment: false,
+            default_expr: None,
+            check_expr: None,
+            sequence: None,
         };
         let row = JsonSafeMap([(b"id".to_vec(), DataType::Integer(42))].into());
         let matching = SimplePredicate {

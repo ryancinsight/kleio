@@ -253,6 +253,9 @@ fn translate_statement(
                     is_unique,
                     is_nullable,
                     is_auto_increment,
+                    default_expr: None,
+                    check_expr: None,
+                    sequence: None,
                 });
             }
             Ok(Command::CreateTable {
