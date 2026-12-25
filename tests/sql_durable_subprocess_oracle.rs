@@ -183,6 +183,9 @@ fn leased_profile_rejects_second_writer_and_legacy_content_without_mutation() {
     assert!(Connection::open_transactional(&profile).is_ok());
 }
 
+/// Escaped in the log, two bytes long, and stored as it is.
+const SECOND: &str = "\u{1}\u{e9}\u{7f}";
+
 /// A profile whose log holds two committed rows, that log, and its length after the first.
 fn two_committed_rows(profile: &std::path::Path) -> (std::path::PathBuf, Vec<u8>, usize) {
     let wal = profile.join("rows.db.wal");
@@ -190,7 +193,7 @@ fn two_committed_rows(profile: &std::path::Path) -> (std::path::PathBuf, Vec<u8>
     db.execute("CREATE TABLE durable (id INTEGER PRIMARY KEY, name TEXT)").unwrap();
     db.execute("INSERT INTO durable VALUES (1,'first')").unwrap();
     let first = std::fs::read(&wal).unwrap().len();
-    db.execute("INSERT INTO durable VALUES (2,'second')").unwrap();
+    db.execute(&format!("INSERT INTO durable VALUES (2,'{SECOND}')")).unwrap();
     drop(db);
     let log = std::fs::read(&wal).unwrap();
     (wal, log, first)
@@ -207,12 +210,14 @@ fn profile_reopens_after_a_crash_at_any_byte_of_the_last_statement() {
         std::fs::write(&wal, &log[..end]).unwrap();
         let mut expected = BTreeMap::from([(1, "first".to_owned())]);
         if end == log.len() {
-            expected.insert(2, "second".into());
+            expected.insert(2, SECOND.into());
         }
         let mut db = Connection::open_transactional(&profile).unwrap();
         assert_eq!(rows(&mut db, scan), expected, "cut at {end}");
-        // Only the incomplete record is gone, and the log accepts records again.
-        assert!(log[..end].starts_with(&std::fs::read(&wal).unwrap()), "cut at {end}");
+        // Only the unfinished record is gone, and the log accepts records again.
+        let kept = std::fs::read(&wal).unwrap();
+        assert!(log[..end].starts_with(&kept), "cut at {end}");
+        assert_eq!(db.removed_log_bytes(), (end - kept.len()) as u64, "cut at {end}");
         db.execute("INSERT INTO durable VALUES (3,'third')").unwrap();
         drop(db);
         expected.insert(3, "third".into());
@@ -221,28 +226,70 @@ fn profile_reopens_after_a_crash_at_any_byte_of_the_last_statement() {
     }
 }
 
-/// Damage is not a torn append: no changed byte may lose an acknowledged row.
+/// Open the profile on `log`, which must be refused and left as it is.
+fn assert_refused(profile: &std::path::Path, log: &[u8], damage: &str) {
+    let wal = profile.join("rows.db.wal");
+    std::fs::write(&wal, log).unwrap();
+    assert!(Connection::open_transactional(profile).is_err(), "{damage}");
+    assert!(std::fs::read(&wal).unwrap() == log, "{damage}: the log changed");
+}
+
+/// Damage is not a torn append. It must not cost an acknowledged row in silence.
 #[test]
-fn profile_rejects_a_changed_byte_and_leaves_the_log_alone() {
+fn profile_rejects_damage_and_leaves_the_log_alone() {
     let dir = tempfile::tempdir().unwrap();
     let profile = dir.path().join("damaged");
-    let (wal, log, _) = two_committed_rows(&profile);
+    let (_, log, first) = two_committed_rows(&profile);
+    let changed = |changes: &[(usize, u8)]| {
+        let mut log = log.clone();
+        changes.iter().for_each(|&(index, change)| log[index] ^= change);
+        log
+    };
     for index in 0..log.len() {
         for change in [0x01, 0x02, 0x04, 0x80, 0xff] {
-            let mut damaged = log.clone();
-            damaged[index] ^= change;
-            std::fs::write(&wal, &damaged).unwrap();
-            assert!(
-                Connection::open_transactional(&profile).is_err(),
-                "byte {index} changed by {change:#04x}"
-            );
-            assert_eq!(std::fs::read(&wal).unwrap(), damaged);
+            let damage = format!("byte {index} changed by {change:#04x}");
+            assert_refused(&profile, &changed(&[(index, change)]), &damage);
         }
     }
-    std::fs::write(&wal, [&log[..], &[0xff]].concat()).unwrap();
-    assert!(Connection::open_transactional(&profile).is_err());
+    // The last commit takes 21 bytes. With another type it reads as an unfinished row.
+    let commit = log.len() - 21;
+    for index in commit + 1..log.len() {
+        for operation in [0x03 ^ 0x01, 0x03 ^ 0x02] {
+            let damage = format!("the last commit's type and byte {index}");
+            assert_refused(&profile, &changed(&[(commit, operation), (index, 0x01)]), &damage);
+        }
+    }
+    // A longer length swallows the commit behind it.
+    for index in first + 17..first + 60 {
+        for byte in commit..log.len() {
+            let damage = format!("byte {index} of the last row and byte {byte} of its commit");
+            assert_refused(&profile, &changed(&[(index, 0x01), (byte, 0x01)]), &damage);
+        }
+    }
+    for fill in [0x00, 0x01, 0xff] {
+        for start in 0..log.len() {
+            let mut log = log.clone();
+            log[start..].fill(fill);
+            assert_refused(&profile, &log, &format!("{fill:#04x} from byte {start}"));
+        }
+    }
+    assert_refused(&profile, &[&log[..], &[0xff]].concat(), "a stray byte");
     assert!(!profile.join("rows.db").exists());
     assert!(!profile.join("rows.tmp").exists());
+}
+
+/// A log that the profile does not admit stays whole, also when its end is torn.
+#[test]
+fn profile_validates_the_rows_before_it_removes_a_torn_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let (decimal, plain) = (dir.path().join("decimal"), dir.path().join("plain"));
+    let mut db = Connection::open_decimal_transactional(&decimal).unwrap();
+    db.execute("CREATE TABLE prices (id INTEGER PRIMARY KEY, price DECIMAL(6,2))").unwrap();
+    drop(db);
+    drop(Connection::open_transactional(&plain).unwrap());
+    let mut log = std::fs::read(decimal.join("rows.db.wal")).unwrap();
+    log.extend([0x03, 0xff]);
+    assert_refused(&plain, &log, "a decimal table in a plain profile");
 }
 
 #[test]

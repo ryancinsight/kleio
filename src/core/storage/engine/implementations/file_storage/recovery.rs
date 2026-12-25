@@ -1,10 +1,10 @@
 use crate::core::common::OxidbError;
 use crate::core::storage::engine::{
     traits::{append_delete, append_put, RowEvent},
-    wal::WalEntry,
+    wal::{WalEntry, MAX_FIELD_BYTES},
 };
 use std::collections::{HashMap, HashSet};
-use std::fs::{File, OpenOptions};
+use std::fs::File;
 use std::io::{BufRead, BufReader, ErrorKind, Read, Seek, SeekFrom};
 use std::path::Path;
 
@@ -13,8 +13,11 @@ pub(super) struct RecoveredDecisions {
     pub(super) committed: HashSet<u64>,
     pub(super) retired_uncommitted: HashSet<u64>,
     pub(super) invalid_tail: bool,
-    /// Where the last record starts, if the log ends inside it.
-    incomplete_from: Option<u64>,
+    /// Where the last record starts, if the log ends inside it. A strict replay keeps
+    /// this only if a crash explains it, so that the log may be cut there.
+    pub(super) unfinished_from: Option<u64>,
+    /// The lowest transaction ID that a strict log may continue with.
+    first_free_transaction: u64,
     pub(super) next_lsn: u64,
 }
 
@@ -22,9 +25,6 @@ pub(super) struct RecoveredDecisions {
 /// their data records in append order. Legacy LSNs can be repeated or nonmonotonic.
 /// Both passes read the same open file, capped at its original length. The engine
 /// appends WAL entries and unlinks the WAL at checkpoint; in-place edits are not supported.
-///
-/// A `strict` caller holds the writer lease, so a last record that a crash cut short is
-/// removed from the log, which is then healthy.
 pub(super) fn replay_wal_into_cache(
     cache: &mut HashMap<Vec<u8>, Vec<RowEvent<Vec<u8>>>>,
     wal_file_path: &Path,
@@ -43,30 +43,57 @@ pub(super) fn replay_wal_into_cache(
     if wal_file.metadata()?.len() < length {
         return Err(OxidbError::Storage("Physical WAL was truncated during recovery".into()));
     }
-    if let (true, Some(start)) = (strict, recovered.incomplete_from) {
-        recovered.invalid_tail = !remove_torn_record(wal_file_path, &mut wal_file, start)?;
+    if let Some(start) = recovered.unfinished_from {
+        if !strict || !ends_in_unfinished_record(&mut wal_file, &recovered, start, length)? {
+            recovered.unfinished_from = None;
+        }
     }
     Ok(recovered)
 }
 
-/// Cut the log at `start`, where its last record begins and does not end, unless that
-/// record may have been complete once. Returns whether the log was cut.
+/// Whether the log ends in the start of a record that a crash kept the writer from
+/// finishing, and nothing speaks for damage to an acknowledged one.
 ///
-/// The writer syncs each record before it acknowledges it and before it appends the
-/// next one. A crash therefore leaves at most one incomplete record, the last, and
-/// nobody was told that it was stored. Damage can also make an acknowledged record
-/// look incomplete, but a complete record can then still be read from the remainder.
-fn remove_torn_record(path: &Path, log: &mut File, start: u64) -> Result<bool, OxidbError> {
+/// The writer completes and syncs each record before it acknowledges it and before it
+/// appends the next. A crash therefore leaves at most one unfinished record, the last,
+/// and nobody was told that it was stored. Damage can make an acknowledged record look
+/// unfinished, so everything that is left must be what the writer would have written
+/// next, and no complete record may be readable from it.
+fn ends_in_unfinished_record(
+    log: &mut File,
+    recovered: &RecoveredDecisions,
+    start: u64,
+    length: u64,
+) -> Result<bool, OxidbError> {
+    // Damage early in a long log usually shows in the next records already.
+    const WINDOW: u64 = 1 << 20;
     let mut remainder = Vec::new();
-    log.seek(SeekFrom::Start(start))?;
-    log.read_to_end(&mut remainder)?;
-    if WalEntry::holds_complete_record(&remainder) {
-        return Ok(false);
+    for window in [WINDOW, length] {
+        remainder.clear();
+        log.seek(SeekFrom::Start(start))?;
+        log.take(window).read_to_end(&mut remainder)?;
+        let fields = WalEntry::unfinished_fields(
+            &remainder,
+            recovered.next_lsn,
+            recovered.first_free_transaction,
+        );
+        if !fields.is_some_and(|fields| fields.into_iter().all(is_start_of_text))
+            || WalEntry::holds_complete_record(&remainder)
+        {
+            return Ok(false);
+        }
+        if remainder.len() as u64 == length - start {
+            break;
+        }
     }
-    let log = OpenOptions::new().write(true).open(path)?;
-    log.set_len(start)?;
-    log.sync_all()?;
     Ok(true)
+}
+
+/// Whether a leased profile can have written `field`. Its keys are names and numbers and
+/// its values are JSON, which escapes every byte below the space. The last character may be cut.
+fn is_start_of_text(field: &[u8]) -> bool {
+    std::str::from_utf8(field).map_or_else(|error| error.error_len().is_none(), |_| true)
+        && field.iter().all(|&byte| byte >= b' ')
 }
 
 /// Reuse the exact chronological two-pass decision replay for a read-only
@@ -84,7 +111,7 @@ fn replay_prefix_into_cache<R: Read + Seek>(
     let mut valid_records = 0u64;
     let mut pending = HashSet::new();
     let mut invalid_tail = false;
-    let mut incomplete_from = None;
+    let mut unfinished_from = None;
     let mut next_lsn = 0u64;
     let mut last_tx = 0u64;
     let mut last_terminal = false;
@@ -100,7 +127,7 @@ fn replay_prefix_into_cache<R: Read + Seek>(
         let start = length - reader.get_ref().limit() - reader.buffer().len() as u64;
         match WalEntry::deserialize_bounded(
             &mut reader,
-            limits.map_or(1_000_000_000, |limits| limits.field_bytes),
+            limits.map_or(MAX_FIELD_BYTES, |limits| limits.field_bytes),
         ) {
             Ok(entry) => {
                 valid_records += 1;
@@ -155,7 +182,7 @@ fn replay_prefix_into_cache<R: Read + Seek>(
             }
             Err(OxidbError::Io(error)) if error.kind() == ErrorKind::UnexpectedEof => {
                 invalid_tail = true;
-                incomplete_from = Some(start);
+                unfinished_from = Some(start);
                 break;
             }
             Err(OxidbError::Deserialization(message)) => {
@@ -181,7 +208,7 @@ fn replay_prefix_into_cache<R: Read + Seek>(
     for _ in 0..valid_records {
         match WalEntry::deserialize_bounded(
             &mut reader,
-            limits.map_or(1_000_000_000, |limits| limits.field_bytes),
+            limits.map_or(MAX_FIELD_BYTES, |limits| limits.field_bytes),
         )? {
             WalEntry::Put { key, value, transaction_id, .. } if eligible(transaction_id) => {
                 append_put(cache.entry(key).or_default(), transaction_id, value);
@@ -199,7 +226,12 @@ fn replay_prefix_into_cache<R: Read + Seek>(
         committed,
         retired_uncommitted: pending,
         invalid_tail,
-        incomplete_from,
+        unfinished_from,
+        first_free_transaction: if last_terminal {
+            last_tx.saturating_add(1)
+        } else {
+            last_tx.max(1)
+        },
         next_lsn,
     })
 }

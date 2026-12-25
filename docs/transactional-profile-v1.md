@@ -20,11 +20,20 @@ files remain outside this profile; the explicit reviewed-snapshot migration belo
   succeeds; uncertainty poisons the connection.
 - The full WAL is retained even after clean close and explicit persist. This
   preserves transaction/LSN high watermarks and prevents abandoned transactions
-  from publishing on close. A crash during an append can leave an incomplete last
-  record. Its transaction was never acknowledged, so the next open removes that
-  record under the writer lease and continues. Corrupt or contradictory WAL
-  histories are rejected and left as they are. No power-loss or disk-full
-  guarantee beyond the sync contract is asserted.
+  from publishing on close.
+- A process that dies while it appends leaves an unfinished last record. Its
+  transaction was never acknowledged, so the next open removes that record,
+  under the writer lease and after every row has been validated.
+  `Connection::removed_log_bytes` reports how much was removed. The log is cut
+  only if the remaining bytes can be the start of the next record, by its type,
+  LSN, transaction ID, lengths and text, and hold no complete record.
+- Any other corrupt or contradictory WAL history is rejected and left as it is.
+  That includes an end that reads back as zeros after a power failure: nothing
+  is lost, but the profile stays closed until it is repaired by hand. Two limits
+  remain. Damage to several bytes at the very end can, rarely, look like an
+  unfinished record. A log that a bad copy or restore cut short opens as the
+  older database it then is. No power-loss or disk-full guarantee beyond the
+  sync contract is asserted.
 - Supported initial SQL subset: simple alphanumeric identifiers, one integer
   primary key, integer/text payloads, typed INSERT (including multi-row batch
   validation), CREATE TABLE, SELECT of all rows or primary-key equality,

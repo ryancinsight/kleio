@@ -15,6 +15,9 @@ const TRANSACTION_COMMIT_OPERATION: u8 = 0x03;
 /// Operation type identifier for a transaction rollback operation in the WAL.
 const TRANSACTION_ROLLBACK_OPERATION: u8 = 0x04;
 
+/// Longest key or value that a record may declare.
+pub(crate) const MAX_FIELD_BYTES: usize = 1_000_000_000;
+
 /// Represents an entry in the Write-Ahead Log (WAL).
 #[derive(Debug, PartialEq, Eq, Clone)]
 pub enum WalEntry {
@@ -466,6 +469,44 @@ impl WalWriter {
 }
 
 impl WalEntry {
+    /// The parts of the key and the value in `bytes`, if they can be the unfinished start
+    /// of the next record, whose LSN is at least `lsn` and whose transaction ID is at least
+    /// `transaction`.
+    pub(crate) fn unfinished_fields(
+        bytes: &[u8],
+        lsn: u64,
+        transaction: u64,
+    ) -> Option<[&[u8]; 2]> {
+        const CHECKSUM_BYTES: usize = 4;
+        let number = |at: usize| Some(u64::from_le_bytes(*bytes.get(at..)?.first_chunk()?));
+        let count = match *bytes.first()? {
+            PUT_OPERATION => 2,
+            DELETE_OPERATION => 1,
+            TRANSACTION_COMMIT_OPERATION | TRANSACTION_ROLLBACK_OPERATION => 0,
+            _ => return None,
+        };
+        if number(1).is_some_and(|found| found < lsn || found == u64::MAX)
+            || number(9).is_some_and(|found| found < transaction)
+        {
+            return None;
+        }
+        let mut rest = bytes.get(17..).unwrap_or_default();
+        let mut fields = [&[][..]; 2];
+        for field in &mut fields[..count] {
+            // A length is big-endian, so its first bytes bound it from below.
+            let mut length = [0; 8];
+            let present = rest.len().min(length.len());
+            length[..present].copy_from_slice(&rest[..present]);
+            let length = usize::try_from(u64::from_be_bytes(length)).ok()?;
+            if length > MAX_FIELD_BYTES {
+                return None;
+            }
+            rest = &rest[present..];
+            (*field, rest) = rest.split_at(length.min(rest.len()));
+        }
+        (rest.len() < CHECKSUM_BYTES).then_some(fields)
+    }
+
     /// Whether `bytes`, which do not start with a complete record, still hold one: after
     /// the first byte, or from the start once the operation type is corrected.
     pub(crate) fn holds_complete_record(bytes: &[u8]) -> bool {
@@ -526,7 +567,7 @@ impl DataDeserializer<Self> for WalEntry {
     /// - `Err(OxidbError::Io)` for any I/O issues, including unexpected EOF.
     /// - `Err(OxidbError::Deserialization)` for checksum mismatches or unknown operation types.
     fn deserialize<R: Read>(reader: &mut R) -> Result<Self, OxidbError> {
-        Self::deserialize_bounded(reader, 1_000_000_000)
+        Self::deserialize_bounded(reader, MAX_FIELD_BYTES)
     }
 }
 

@@ -69,7 +69,9 @@ impl PendingDecisions {
 ///
 /// A readable valid prefix with an invalid WAL tail is intentionally
 /// nonwritable and noncheckpointable. Original bytes must be retained for
-/// explicit repair or migration.
+/// explicit repair or migration. The one exception is a leased WAL that ends
+/// in a record which a crash left unfinished: see
+/// [`Self::remove_unfinished_record`].
 #[derive(Debug)]
 pub struct SimpleFileKvStore {
     pub(super) file_path: PathBuf, // Made pub(super) for access from persistence/recovery
@@ -81,6 +83,9 @@ pub struct SimpleFileKvStore {
     pending: PendingDecisions,
     wal_healthy: AtomicBool,
     next_recovered_lsn: u64,
+    /// Where a leased WAL has to be cut before it accepts records again.
+    unfinished_from: Option<u64>,
+    removed_bytes: u64,
     lease: Option<WriterLease>,
     preserve_on_drop: bool,
 }
@@ -157,6 +162,8 @@ impl SimpleFileKvStore {
             pending: PendingDecisions::default(),
             wal_healthy: AtomicBool::new(!recovered.invalid_tail),
             next_recovered_lsn: recovered.next_lsn,
+            unfinished_from: recovered.unfinished_from,
+            removed_bytes: 0,
             lease: None,
             preserve_on_drop: false,
         })
@@ -167,7 +174,9 @@ impl SimpleFileKvStore {
         persistence::read_reviewed_snapshot(path)
     }
     /// Versioned profile retains the entire physical WAL and holds the writer
-    /// lease for its lifetime. It never opens a legacy checkpoint.
+    /// lease for its lifetime. It never opens a legacy checkpoint. The caller
+    /// validates the rows and then calls [`Self::remove_unfinished_record`];
+    /// until then a WAL that a crash cut short refuses every write.
     pub(crate) fn open_wal_only(path: &Path, lease: WriterLease) -> Result<Self, OxidbError> {
         if path.exists() || path.with_extension("tmp").exists() {
             return Err(OxidbError::Storage(
@@ -176,10 +185,29 @@ impl SimpleFileKvStore {
         }
         let mut store = Self::new_with_mode(path, true, false)?;
         store.lease = Some(lease);
-        if !store.wal_healthy.load(Ordering::Acquire) {
+        if !store.wal_healthy.load(Ordering::Acquire) && store.unfinished_from.is_none() {
             return Err(OxidbError::Storage("Transactional profile requires a healthy WAL".into()));
         }
         Ok(store)
+    }
+
+    /// Cut a record that a crash left unfinished off the end of the leased WAL.
+    /// It was never acknowledged, and the WAL is healthy without it.
+    pub(crate) fn remove_unfinished_record(&mut self) -> Result<(), OxidbError> {
+        if let (Some(start), Some(_)) = (self.unfinished_from, &self.lease) {
+            let wal = std::fs::OpenOptions::new().write(true).open(self.wal_writer.path())?;
+            let length = wal.metadata()?.len();
+            wal.set_len(start)?;
+            wal.sync_all()?;
+            self.removed_bytes = length - start;
+            self.unfinished_from = None;
+            self.wal_healthy.store(true, Ordering::Release);
+        }
+        Ok(())
+    }
+
+    pub(crate) const fn removed_bytes(&self) -> u64 {
+        self.removed_bytes
     }
 
     /// Only the live leased and healthy physical writer may attest a prefix.
