@@ -317,7 +317,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
     /// Reconstruct indexes from canonical profile schema/PK rows
     /// are admitted, and no stale on-disk index contents are trusted.
     pub(crate) fn rebuild_primary_indexes(&mut self) -> Result<(), OxidbError> {
-        use super::profile_rows::{collect_profile_schemas_mode, decode_profile_row};
+        use super::profile_rows::{collect_profile_schemas_flags, decode_profile_row};
         use crate::core::common::serialization::serialize_data_type;
         use crate::core::types::DataType;
         let committed = self
@@ -334,7 +334,11 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         let path = self.index_base_path()?;
         let mut indexes = IndexManager::new_with_auto_discovery(path, false)?;
         indexes.create_empty_hash_index(DEFAULT_VALUE_INDEX_NAME.into())?;
-        let schemas = collect_profile_schemas_mode(&rows, self.decimal_profile)?;
+        let schemas = collect_profile_schemas_flags(
+            rows.iter().map(|(k, v)| (k.as_slice(), v.as_slice())),
+            self.decimal_profile,
+            self.sql_parity_profile,
+        )?;
         for (table, schema) in &schemas {
             let col = schema
                 .columns

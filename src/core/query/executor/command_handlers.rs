@@ -37,6 +37,10 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
         if matches!(command, Command::CreateIndex { .. } | Command::DropIndex { .. }) {
             return command.process_validated(self, None);
         }
+        let mut command = command;
+        if self.sql_parity_profile {
+            super::parity_types::coerce_command(self, &mut command)?;
+        }
         if self.physical_authority {
             self.validate_transactional_command(&command)?;
         }
@@ -90,7 +94,12 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
 
         // Dispatch only after profile admission and transaction setup.
         // This will call the specific handle_... method in QueryExecutor or logic in processors.rs
-        let result = command.process_validated(self, preselected);
+        let result = if !self.physical_authority {
+            super::parity_types::coerce_command(self, &mut command)
+                .and_then(|()| command.process_validated(self, preselected))
+        } else {
+            command.process_validated(self, preselected)
+        };
 
         if requires_auto_commit
             || (result.is_err()
@@ -142,6 +151,8 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
                         ))
                     }
                 }
+            } else {
+                super::parity_types::bind_numeric_ast_value(value, kind)?;
             }
             Ok(())
         };
@@ -231,7 +242,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
     }
     fn validate_transactional_command(&self, command: &Command) -> Result<(), OxidbError> {
         use super::profile_rows::{
-            profile_column_value_matches, profile_value_matches, validate_profile_schema_mode,
+            profile_column_value_matches, profile_value_matches, validate_profile_schema_flags,
         };
         use crate::core::query::commands::{ConditionValue, SelectColumnSpec, SqlConditionTree};
         use crate::core::types::DataType;
@@ -287,7 +298,12 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
             | Command::CommitTransaction
             | Command::RollbackTransaction => Ok(()),
             Command::CreateTable { table_name, columns, if_not_exists } => {
-                validate_profile_schema_mode(table_name, columns, self.decimal_profile)?;
+                validate_profile_schema_flags(
+                    table_name,
+                    columns,
+                    self.decimal_profile,
+                    self.sql_parity_profile,
+                )?;
                 if !*if_not_exists && self.get_table_schema(table_name)?.is_some() {
                     return Err(OxidbError::AlreadyExists {
                         name: format!("Table '{table_name}'"),

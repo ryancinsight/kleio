@@ -39,7 +39,10 @@ pub(crate) fn recover<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
                         && !utils::unambiguous_legacy_namespace(table, &col.name))
                     || !columns.insert(&col.name)
                     || col.is_auto_increment
-                    || !matches!(col.data_type, ColumnType::Integer | ColumnType::Text)
+                    || !matches!(
+                        col.data_type,
+                        ColumnType::Integer | ColumnType::Text | ColumnType::Varchar(_)
+                    )
                     || (col.is_primary_key
                         && (col.data_type != ColumnType::Integer
                             || col.is_nullable

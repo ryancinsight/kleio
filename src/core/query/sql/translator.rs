@@ -200,6 +200,16 @@ fn translate_statement(
                     ast::AstDataType::Boolean => ColumnType::Boolean,
                     ast::AstDataType::Float => ColumnType::Float,
                     ast::AstDataType::Blob => ColumnType::Blob,
+                    ast::AstDataType::Varchar(n) => ColumnType::Varchar(n),
+                    ast::AstDataType::Date => ColumnType::Date,
+                    ast::AstDataType::Time => ColumnType::Time,
+                    ast::AstDataType::Timestamp => ColumnType::Timestamp,
+                    ast::AstDataType::TimestampTz => ColumnType::TimestampTz,
+                    ast::AstDataType::Interval => ColumnType::Interval,
+                    ast::AstDataType::Uuid => ColumnType::Uuid,
+                    ast::AstDataType::Json => ColumnType::Json,
+                    ast::AstDataType::Jsonb => ColumnType::Jsonb,
+                    ast::AstDataType::Numeric => ColumnType::Numeric,
                     ast::AstDataType::Vector { dimension } => {
                         ColumnType::Vector(Some(dimension as usize))
                     }
@@ -320,6 +330,14 @@ pub fn translate_datatype_to_ast_literal(
         DataType::Boolean(b) => Ok(ast::AstLiteralValue::Boolean(*b)),
         DataType::Null => Ok(ast::AstLiteralValue::Null),
                     DataType::RawBytes(bytes) => Ok(ast::AstLiteralValue::String(crate::core::common::hex::encode(bytes))),
+        DataType::Date(d) => Ok(ast::AstLiteralValue::String(d.to_string())),
+        DataType::Time(t) => Ok(ast::AstLiteralValue::String(t.to_string())),
+        DataType::Timestamp(ts) => Ok(ast::AstLiteralValue::String(ts.to_string())),
+        DataType::TimestampTz(ts) => Ok(ast::AstLiteralValue::String(ts.to_string())),
+        DataType::Interval(iv) => Ok(ast::AstLiteralValue::String(iv.to_string())),
+        DataType::Uuid(bytes) => Ok(ast::AstLiteralValue::String(
+            uuid::Uuid::from_bytes(*bytes).hyphenated().to_string(),
+        )),
         DataType::Map(_) | DataType::JsonBlob(_) => Err(OxidbError::SqlParsing(
             "Cannot translate complex DataType (Map/JsonBlob) to simple AST literal for conditions.".to_string(),
         )),
