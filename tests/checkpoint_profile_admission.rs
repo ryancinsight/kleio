@@ -239,10 +239,12 @@ fn each_checkpoint_marker_with_writer_lock_excludes_legacy_admission() {
 #[test]
 fn isolated_marker_and_unrelated_manifest_do_not_exclude_legacy() {
     let dir = tempfile::tempdir().unwrap();
-    for name in
+    for (index, name) in
         ["writer.lock", "rows.db.wal", "checkpoint.snap", "checkpoint.snap.tmp", "rows.db.wal.next"]
+            .into_iter()
+            .enumerate()
     {
-        let path = dir.path().join(name);
+        let path = dir.path().join(format!("control-{index}"));
         fs::create_dir(&path).unwrap();
         fs::write(path.join(name), []).unwrap();
         fs::write(path.join("manifest"), b"unrelated metadata").unwrap();
