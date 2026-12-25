@@ -351,6 +351,37 @@ impl Serialize for Value {
             Value::Null => {
                 6u8.serialize(writer)?;
             }
+            Value::Date(d) => {
+                8u8.serialize(writer)?;
+                d.days_since_epoch().serialize(writer)?;
+            }
+            Value::Time(t) => {
+                9u8.serialize(writer)?;
+                t.micros_since_midnight().serialize(writer)?;
+            }
+            Value::Timestamp(ts) => {
+                10u8.serialize(writer)?;
+                ts.micros_since_epoch().serialize(writer)?;
+            }
+            Value::TimestampTz(ts) => {
+                11u8.serialize(writer)?;
+                ts.utc_micros().serialize(writer)?;
+            }
+            Value::Interval(iv) => {
+                12u8.serialize(writer)?;
+                iv.months.serialize(writer)?;
+                iv.days.serialize(writer)?;
+                iv.micros.serialize(writer)?;
+            }
+            Value::Uuid(bytes) => {
+                13u8.serialize(writer)?;
+                writer.write_all_oxidb(bytes)?;
+            }
+            Value::Json(json) => {
+                14u8.serialize(writer)?;
+                let encoded = serde_json::to_string(json).map_err(OxidbError::Json)?;
+                encoded.serialize(writer)?;
+            }
         }
         Ok(())
     }
@@ -376,6 +407,45 @@ impl Deserialize for Value {
                 )
                 .map(Value::Decimal)
                 .map_err(|e| OxidbError::Deserialization(e.to_string()))
+            }
+            8 => {
+                let days = i32::deserialize(reader)?;
+                let s = serde_json::to_string(&days).map_err(OxidbError::Json)?;
+                serde_json::from_str(&s).map(Value::Date).map_err(OxidbError::Json)
+            }
+            9 => {
+                let micros = i64::deserialize(reader)?;
+                let s = serde_json::to_string(&micros).map_err(OxidbError::Json)?;
+                serde_json::from_str(&s).map(Value::Time).map_err(OxidbError::Json)
+            }
+            10 => {
+                let micros = i64::deserialize(reader)?;
+                let s = serde_json::to_string(&micros).map_err(OxidbError::Json)?;
+                serde_json::from_str(&s).map(Value::Timestamp).map_err(OxidbError::Json)
+            }
+            11 => {
+                let micros = i64::deserialize(reader)?;
+                let s = serde_json::to_string(&micros).map_err(OxidbError::Json)?;
+                serde_json::from_str(&s).map(Value::TimestampTz).map_err(OxidbError::Json)
+            }
+            12 => {
+                let months = i32::deserialize(reader)?;
+                let days = i32::deserialize(reader)?;
+                let micros = i64::deserialize(reader)?;
+                Ok(Value::Interval(crate::core::common::types::SqlInterval {
+                    months,
+                    days,
+                    micros,
+                }))
+            }
+            13 => {
+                let mut bytes = [0u8; 16];
+                reader.read_exact_oxidb(&mut bytes)?;
+                Ok(Value::Uuid(bytes))
+            }
+            14 => {
+                let encoded = String::deserialize(reader)?;
+                serde_json::from_str(&encoded).map(Value::Json).map_err(OxidbError::Json)
             }
             n => Err(OxidbError::Deserialization(format!("Invalid Value variant: {n}"))),
         }
