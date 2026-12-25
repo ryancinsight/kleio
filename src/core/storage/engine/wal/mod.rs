@@ -466,7 +466,21 @@ impl WalWriter {
 }
 
 impl WalEntry {
-    // This is now the implementation of DataDeserializer<WalEntry>::deserialize
+    /// Whether `bytes`, which do not start with a complete record, still hold one: after
+    /// the first byte, or from the start once the operation type is corrected.
+    pub(crate) fn holds_complete_record(bytes: &[u8]) -> bool {
+        const OPERATIONS: std::ops::RangeInclusive<u8> =
+            PUT_OPERATION..=TRANSACTION_ROLLBACK_OPERATION;
+        let limit = bytes.len();
+        (1..limit).any(|start| {
+            OPERATIONS.contains(&bytes[start])
+                && Self::deserialize_bounded(&mut &bytes[start..], limit).is_ok()
+        }) || OPERATIONS.into_iter().any(|operation| {
+            let operation = [operation];
+            let mut record = operation.as_slice().chain(&bytes[1..]);
+            Self::deserialize_bounded(&mut record, limit).is_ok()
+        })
+    }
 }
 
 /// Hash the bytes actually consumed, preserving the wrapped reader's read_exact

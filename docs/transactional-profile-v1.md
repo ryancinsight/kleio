@@ -20,9 +20,11 @@ files remain outside this profile; the explicit reviewed-snapshot migration belo
   succeeds; uncertainty poisons the connection.
 - The full WAL is retained even after clean close and explicit persist. This
   preserves transaction/LSN high watermarks and prevents abandoned transactions
-  from publishing on close. Corrupt/truncated or contradictory WAL histories
-  are rejected without truncation. No power-loss or disk-full guarantee beyond
-  the sync contract is asserted.
+  from publishing on close. A crash during an append can leave an incomplete last
+  record. Its transaction was never acknowledged, so the next open removes that
+  record under the writer lease and continues. Corrupt or contradictory WAL
+  histories are rejected and left as they are. No power-loss or disk-full
+  guarantee beyond the sync contract is asserted.
 - Supported initial SQL subset: simple alphanumeric identifiers, one integer
   primary key, integer/text payloads, typed INSERT (including multi-row batch
   validation), CREATE TABLE, SELECT of all rows or primary-key equality,
