@@ -123,6 +123,20 @@ impl DiskManager {
         Ok((epoch, Arc::clone(&self.buffer_pool_ownership)))
     }
 
+    // A caller can replace the device inside the same Arc<Mutex<DiskManager>>.
+    // Epochs are local to a device, so check identity under the device lock.
+    pub(crate) fn for_buffer_pool(
+        &mut self,
+        ownership: &Arc<Mutex<BufferPoolOwnership>>,
+    ) -> Result<&mut Self, OxidbError> {
+        if !Arc::ptr_eq(&self.buffer_pool_ownership, ownership) {
+            return Err(OxidbError::LockConflict {
+                message: "Buffer pool disk manager changed".into(),
+            });
+        }
+        Ok(self)
+    }
+
     fn ensure_buffer_pool(&self, expected: u64) -> Result<(), OxidbError> {
         let ownership = self.buffer_pool_ownership.try_lock().map_err(|error| match error {
             TryLockError::WouldBlock => {
@@ -255,14 +269,6 @@ impl DiskManager {
     }
 
     pub fn allocate_page(&mut self) -> Result<PageId, OxidbError> {
-        self.allocate_page_authorized(None)
-    }
-
-    pub(crate) fn allocate_page_for_pool(&mut self, pool_epoch: u64) -> Result<PageId, OxidbError> {
-        self.allocate_page_authorized(Some(pool_epoch))
-    }
-
-    fn allocate_page_authorized(&mut self, pool_epoch: Option<u64>) -> Result<PageId, OxidbError> {
         let new_page_id = self.next_page_id;
         // Do not consume an identifier when its initialization fails.
         // A partial OS write may still have reached the file; retry uses the
@@ -271,9 +277,6 @@ impl DiskManager {
             .0
             .checked_add(1)
             .ok_or_else(|| OxidbError::io_error("Page ID exhausted".to_owned()))?;
-        if let Some(expected) = pool_epoch {
-            self.ensure_buffer_pool(expected)?;
-        }
         self.write_full_page(new_page_id, &[0u8; PAGE_SIZE])?;
         self.next_page_id = PageId(next);
 
