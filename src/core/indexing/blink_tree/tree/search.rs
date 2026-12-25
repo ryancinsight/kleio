@@ -90,12 +90,20 @@ impl BlinkTreeIndex {
                 // Find the appropriate child (matches inclusive high_key: <= goes left)
                 for (i, key) in keys.iter().enumerate() {
                     if search_key <= key {
-                        return Ok(children[i]);
+                        return children.get(i).copied().ok_or_else(|| {
+                            BlinkTreeError::Generic(format!(
+                                "Malformed internal node: missing child at index {i}"
+                            ))
+                        });
                     }
                 }
 
                 // Key is > all keys in this node, go to rightmost child
-                Ok(children[children.len() - 1])
+                children.last().copied().ok_or_else(|| {
+                    BlinkTreeError::Generic(
+                        "Malformed internal node: children list is empty".to_string(),
+                    )
+                })
             }
             _ => Err(BlinkTreeError::UnexpectedNodeType),
         }

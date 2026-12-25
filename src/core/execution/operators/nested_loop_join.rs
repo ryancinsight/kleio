@@ -99,8 +99,10 @@ impl Iterator for NestedLoopJoinIteratorInternal {
 
                 match self.evaluate_join_predicate(left_tuple, right_tuple) {
                     Ok(true) => {
-                        let mut joined_tuple = left_tuple.clone();
-                        joined_tuple.extend(right_tuple.clone());
+                        let mut joined_tuple =
+                            Vec::with_capacity(left_tuple.len() + right_tuple.len());
+                        joined_tuple.extend_from_slice(left_tuple);
+                        joined_tuple.extend_from_slice(right_tuple);
                         return Some(Ok(joined_tuple));
                     }
                     Ok(false) => {}

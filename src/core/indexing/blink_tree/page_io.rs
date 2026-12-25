@@ -212,10 +212,16 @@ impl BlinkPageManager {
         Ok(())
     }
 
+    fn page_offset(page_id: PageId) -> Result<u64, BlinkTreeError> {
+        page_id.checked_mul(PAGE_SIZE).and_then(|rel| METADATA_SIZE.checked_add(rel)).ok_or_else(
+            || BlinkTreeError::Generic(format!("Page offset overflow for page_id {page_id}")),
+        )
+    }
+
     /// Read a node from the specified page
     pub fn read_node(&self, page_id: PageId) -> Result<BlinkTreeNode, BlinkTreeError> {
+        let offset = Self::page_offset(page_id)?;
         let mut file_guard = self.file_handle.lock().unwrap();
-        let offset = METADATA_SIZE + (page_id * PAGE_SIZE);
         file_guard.seek(SeekFrom::Start(offset))?;
 
         let mut buffer = vec![0u8; PAGE_SIZE as usize];
@@ -248,8 +254,8 @@ impl BlinkPageManager {
             )));
         }
 
+        let offset = Self::page_offset(page_id)?;
         let mut file_guard = self.file_handle.lock().unwrap();
-        let offset = METADATA_SIZE + (page_id * PAGE_SIZE);
         file_guard.seek(SeekFrom::Start(offset))?;
 
         // Write data length first
@@ -279,8 +285,8 @@ impl BlinkPageManager {
 
     /// Read the next free page pointer from a freed page
     fn read_free_page_next_pointer(&self, page_id: PageId) -> Result<PageId, BlinkTreeError> {
+        let offset = Self::page_offset(page_id)?;
         let mut file_guard = self.file_handle.lock().unwrap();
-        let offset = METADATA_SIZE + (page_id * PAGE_SIZE);
         file_guard.seek(SeekFrom::Start(offset))?;
 
         let mut buffer = [0u8; 8];
@@ -295,8 +301,8 @@ impl BlinkPageManager {
         page_id: PageId,
         next_page_id: PageId,
     ) -> Result<(), BlinkTreeError> {
+        let offset = Self::page_offset(page_id)?;
         let mut file_guard = self.file_handle.lock().unwrap();
-        let offset = METADATA_SIZE + (page_id * PAGE_SIZE);
         file_guard.seek(SeekFrom::Start(offset))?;
 
         let buffer = next_page_id.to_le_bytes();
@@ -308,8 +314,8 @@ impl BlinkPageManager {
 
     /// Clear a page by writing zeros to it
     fn clear_page(&self, page_id: PageId) -> Result<(), BlinkTreeError> {
+        let offset = Self::page_offset(page_id)?;
         let mut file_guard = self.file_handle.lock().unwrap();
-        let offset = METADATA_SIZE + (page_id * PAGE_SIZE);
         file_guard.seek(SeekFrom::Start(offset))?;
 
         let zeros = vec![0u8; PAGE_SIZE as usize];
