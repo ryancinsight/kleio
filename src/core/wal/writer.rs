@@ -242,38 +242,6 @@ mod tests {
         writer.test_now = Some(writer.test_now.unwrap() + StdDuration::from_millis(milliseconds));
     }
 
-    // Helper function to clean up test files
-    fn cleanup_file(path: &Path) {
-        let _ = fs::remove_file(path); // Ignore error if file doesn't exist
-    }
-
-    use std::path::PathBuf;
-
-    // Using unique names for test files to prevent interference
-    const TEST_WRITER_INITIALIZATION_WAL_FILE: &str = "test_wal_writer_initialization_output.log";
-    const TEST_ADD_RECORD_WAL_FILE: &str = "test_wal_writer_add_record_output.log";
-    const TEST_FLUSH_EMPTY_WAL_FILE: &str = "test_flush_empty_buffer_output.log";
-    const TEST_FLUSH_WRITES_WAL_FILE: &str = "test_flush_writes_records_output.log";
-    const TEST_FLUSH_APPENDS_WAL_FILE: &str = "test_flush_appends_records_output.log";
-    const TEST_ADD_NON_COMMIT_NO_FLUSH_FILE: &str = "test_add_non_commit_no_flush.log";
-    const TEST_ADD_COMMIT_FLUSHES_FILE: &str = "test_add_commit_flushes.log";
-    const TEST_ADD_COMMIT_FLUSH_FAILS_FILE: &str = "test_add_commit_flush_fails.logdir";
-    const TEST_PERIODIC_FLUSH_FILE: &str = "test_periodic_flush.log";
-    const TEST_PERIODIC_FLUSH_DISABLED_FILE: &str = "test_periodic_flush_disabled.log";
-    const TEST_MAX_BUFFER_SIZE_ZERO_FILE: &str = "test_max_buffer_size_zero.log";
-    const TEST_MAX_BUFFER_SIZE_ONE_FILE: &str = "test_max_buffer_size_one.log";
-    const TEST_PERIODIC_FLUSH_INTERVAL_ZERO_FILE: &str = "test_periodic_flush_interval_zero.log";
-    const TEST_PERIODIC_FREQUENT_RECORDS_FILE: &str = "test_periodic_frequent_records.log";
-    const TEST_PERIODIC_INFREQUENT_RECORDS_FILE: &str = "test_periodic_infrequent_records.log";
-    const TEST_PERIODIC_INTERACTION_COMMIT_BEFORE_PERIODIC_FILE: &str =
-        "test_periodic_commit_before_periodic.log";
-    const TEST_PERIODIC_INTERACTION_COMMIT_AFTER_PERIODIC_FILE: &str =
-        "test_periodic_commit_after_periodic.log";
-    const TEST_LAST_FLUSH_TIME_UPDATE_SIZE_BASED_FILE: &str =
-        "test_last_flush_time_update_size_based.log";
-    const TEST_LAST_FLUSH_TIME_UPDATE_COMMIT_BASED_FILE: &str =
-        "test_last_flush_time_update_commit_based.log";
-
     #[test]
     fn reader_limit_is_enforced_before_buffering_or_appending() {
         use crate::core::common::bincode_compat::serialize_to_vec;
@@ -310,8 +278,8 @@ mod tests {
 
     #[test]
     fn test_wal_writer_initialization() {
-        let test_file_path = PathBuf::from(TEST_WRITER_INITIALIZATION_WAL_FILE);
-        cleanup_file(&test_file_path);
+        let dir = tempfile::tempdir().unwrap();
+        let test_file_path = dir.path().join("writer.wal");
         let config = WalWriterConfig::default();
 
         let writer = WalWriter::new(test_file_path.clone(), config);
@@ -324,19 +292,12 @@ mod tests {
         } else {
             assert!(writer.last_flush_time.is_none());
         }
-
-        cleanup_file(&test_file_path);
-    }
-
-    // Helper function to clean up a directory
-    fn cleanup_dir(path: &Path) {
-        let _ = fs::remove_dir_all(path);
     }
 
     #[test]
     fn test_add_commit_flush_fails_returns_error() {
-        let test_dir_path = PathBuf::from(TEST_ADD_COMMIT_FLUSH_FAILS_FILE);
-        cleanup_dir(&test_dir_path);
+        let dir = tempfile::tempdir().unwrap();
+        let test_dir_path = dir.path().join("not-a-file");
         fs::create_dir_all(&test_dir_path).expect("Should be able to create test directory");
         // Disable other flush mechanisms for this test
         let config = WalWriterConfig { max_buffer_size: usize::MAX, flush_interval_ms: None };
@@ -361,14 +322,12 @@ mod tests {
         );
         assert_eq!(writer.buffer[0], record1);
         assert_eq!(writer.buffer[1], record2);
-
-        cleanup_dir(&test_dir_path);
     }
 
     #[test]
     fn test_add_commit_record_flushes_and_clears_buffer() {
-        let test_file_path = PathBuf::from(TEST_ADD_COMMIT_FLUSHES_FILE);
-        cleanup_file(&test_file_path);
+        let dir = tempfile::tempdir().unwrap();
+        let test_file_path = dir.path().join("writer.wal");
         // Disable other flush mechanisms
         let config = WalWriterConfig { max_buffer_size: usize::MAX, flush_interval_ms: None };
 
@@ -413,14 +372,12 @@ mod tests {
         assert_eq!(records_from_file[0], record1);
         assert_eq!(records_from_file[1], record2);
         assert_eq!(records_from_file[2], record3);
-
-        cleanup_file(&test_file_path);
     }
 
     #[test]
     fn test_add_non_commit_record_does_not_flush() {
-        let test_file_path = PathBuf::from(TEST_ADD_NON_COMMIT_NO_FLUSH_FILE);
-        cleanup_file(&test_file_path);
+        let dir = tempfile::tempdir().unwrap();
+        let test_file_path = dir.path().join("writer.wal");
         // Configure high max buffer and no periodic flush to isolate non-commit behavior
         let config = WalWriterConfig { max_buffer_size: 100, flush_interval_ms: None };
 
@@ -432,14 +389,12 @@ mod tests {
         assert_eq!(writer.buffer.len(), 1, "Buffer should contain the added record");
         assert_eq!(writer.buffer[0], record);
         assert!(!test_file_path.exists(), "WAL file should not be created by non-commit record");
-
-        cleanup_file(&test_file_path);
     }
 
     #[test]
     fn test_wal_writer_add_record() {
-        let test_file_path = PathBuf::from(TEST_ADD_RECORD_WAL_FILE);
-        cleanup_file(&test_file_path);
+        let dir = tempfile::tempdir().unwrap();
+        let test_file_path = dir.path().join("writer.wal");
         // For this specific test, we rely on commit-based flush.
         // Disable other flush mechanisms to keep test focused.
         let config = WalWriterConfig { max_buffer_size: usize::MAX, flush_interval_ms: None };
@@ -472,22 +427,18 @@ mod tests {
         assert_eq!(records_from_file.len(), 2);
         assert_eq!(records_from_file[0], record1);
         assert_eq!(records_from_file[1], record2);
-
-        cleanup_file(&test_file_path);
     }
 
     #[test]
     fn test_flush_empty_buffer() {
-        let test_file_path = PathBuf::from(TEST_FLUSH_EMPTY_WAL_FILE);
-        cleanup_file(&test_file_path);
+        let dir = tempfile::tempdir().unwrap();
+        let test_file_path = dir.path().join("writer.wal");
         let config = WalWriterConfig::default(); // Use default config
 
         let mut writer = WalWriter::new(test_file_path.clone(), config);
         let result = writer.flush();
         assert!(result.is_ok());
         assert!(!test_file_path.exists(), "File should not be created for empty flush");
-
-        cleanup_file(&test_file_path);
     }
 
     fn read_records_from_file(path: &Path) -> Result<Vec<LogRecord>, IoError> {
@@ -525,8 +476,8 @@ mod tests {
 
     #[test]
     fn test_flush_writes_records() {
-        let test_file_path = PathBuf::from(TEST_FLUSH_WRITES_WAL_FILE);
-        cleanup_file(&test_file_path);
+        let dir = tempfile::tempdir().unwrap();
+        let test_file_path = dir.path().join("writer.wal");
         // High max buffer, no periodic to isolate commit flush
         let config = WalWriterConfig { max_buffer_size: 100, flush_interval_ms: None };
 
@@ -566,14 +517,12 @@ mod tests {
         assert_eq!(records_from_file.len(), 2);
         assert_eq!(records_from_file[0], record1);
         assert_eq!(records_from_file[1], record2);
-
-        cleanup_file(&test_file_path);
     }
 
     #[test]
     fn test_flush_appends_records() {
-        let test_file_path = PathBuf::from(TEST_FLUSH_APPENDS_WAL_FILE);
-        cleanup_file(&test_file_path);
+        let dir = tempfile::tempdir().unwrap();
+        let test_file_path = dir.path().join("writer.wal");
         // High max buffer, no periodic to isolate explicit and commit flushes
         let config = WalWriterConfig { max_buffer_size: 100, flush_interval_ms: None };
 
@@ -622,8 +571,6 @@ mod tests {
         assert_eq!(records_from_file[0], record1);
         assert_eq!(records_from_file[1], record2);
         assert_eq!(records_from_file[2], record3);
-
-        cleanup_file(&test_file_path);
     }
 
     #[test]
@@ -631,7 +578,6 @@ mod tests {
         use tempfile::NamedTempFile;
         let temp_file = NamedTempFile::new().expect("Failed to create temp WAL file");
         let test_file_path = temp_file.path().to_path_buf();
-        // No need to cleanup_file, tempfile handles it
         // Flush when 2 records are in buffer, disable periodic flush
         let config = WalWriterConfig { max_buffer_size: 2, flush_interval_ms: None };
 
@@ -686,8 +632,8 @@ mod tests {
 
     #[test]
     fn test_periodic_flush_triggers_flush() {
-        let test_file_path = PathBuf::from(TEST_PERIODIC_FLUSH_FILE);
-        cleanup_file(&test_file_path);
+        let dir = tempfile::tempdir().unwrap();
+        let test_file_path = dir.path().join("writer.wal");
         let flush_interval_ms = 50;
         // Set high max_buffer_size to ensure periodic flush is the trigger
         let config =
@@ -744,14 +690,12 @@ mod tests {
         assert_eq!(records_from_file.len(), 2, "Should have flushed both records");
         assert_eq!(records_from_file[0], record1);
         assert_eq!(records_from_file[1], record2);
-
-        cleanup_file(&test_file_path);
     }
 
     #[test]
     fn test_periodic_flush_disabled_no_auto_flush() {
-        let test_file_path = PathBuf::from(TEST_PERIODIC_FLUSH_DISABLED_FILE);
-        cleanup_file(&test_file_path);
+        let dir = tempfile::tempdir().unwrap();
+        let test_file_path = dir.path().join("writer.wal");
         // Disable periodic flush, high max buffer size
         let config = WalWriterConfig { max_buffer_size: 100, flush_interval_ms: None };
 
@@ -790,14 +734,12 @@ mod tests {
         assert_eq!(records_from_file.len(), 2);
         assert_eq!(records_from_file[0], record1);
         assert_eq!(records_from_file[1], record2);
-
-        cleanup_file(&test_file_path);
     }
 
     #[test]
     fn test_max_buffer_size_zero_flushes_every_record() {
-        let test_file_path = PathBuf::from(TEST_MAX_BUFFER_SIZE_ZERO_FILE);
-        cleanup_file(&test_file_path);
+        let dir = tempfile::tempdir().unwrap();
+        let test_file_path = dir.path().join("writer.wal");
         // max_buffer_size = 0 means it should flush after every non-commit record if buffer becomes >= 0.
         // However, our current logic is `self.buffer.len() >= self.config.max_buffer_size`.
         // If max_buffer_size is 0, and buffer is empty, len (0) is not >= 0. This is wrong.
@@ -828,7 +770,7 @@ mod tests {
         assert_eq!(records_from_file1.len(), 1);
         assert_eq!(records_from_file1[0], record1);
 
-        cleanup_file(&test_file_path); // Clean up before next part of test
+        fs::remove_file(&test_file_path).expect("Remove the first phase WAL before the next check");
 
         let record2 = LogRecord::BeginTransaction { lsn: next_lsn(), tx_id: TransactionId(601) };
         assert!(writer.add_record(&record2.clone()).is_ok());
@@ -844,14 +786,12 @@ mod tests {
             "File should contain only the second record as it was flushed"
         );
         assert_eq!(records_from_file2[0], record2);
-
-        cleanup_file(&test_file_path);
     }
 
     #[test]
     fn test_max_buffer_size_one_flushes_every_record() {
-        let test_file_path = PathBuf::from(TEST_MAX_BUFFER_SIZE_ONE_FILE);
-        cleanup_file(&test_file_path);
+        let dir = tempfile::tempdir().unwrap();
+        let test_file_path = dir.path().join("writer.wal");
         let config = WalWriterConfig { max_buffer_size: 1, flush_interval_ms: None };
         let mut writer = WalWriter::new(test_file_path.clone(), config);
         let mut lsn_counter: u64 = 0;
@@ -874,7 +814,7 @@ mod tests {
         assert_eq!(records_from_file1.len(), 1);
         assert_eq!(records_from_file1[0], record1);
 
-        cleanup_file(&test_file_path); // Clean for next check
+        fs::remove_file(&test_file_path).expect("Remove the first phase WAL before the next check");
 
         let record2 = LogRecord::BeginTransaction { lsn: next_lsn(), tx_id: TransactionId(701) };
         // Add second record, buffer size becomes 1. Since 1 >= 1, it flushes.
@@ -887,14 +827,12 @@ mod tests {
             read_records_from_file(&test_file_path).expect("Read failed stage 2");
         assert_eq!(records_from_file2.len(), 1, "File should contain only the second record");
         assert_eq!(records_from_file2[0], record2);
-
-        cleanup_file(&test_file_path);
     }
 
     #[test]
     fn test_periodic_flush_interval_zero_flushes_every_record() {
-        let test_file_path = PathBuf::from(TEST_PERIODIC_FLUSH_INTERVAL_ZERO_FILE);
-        cleanup_file(&test_file_path);
+        let dir = tempfile::tempdir().unwrap();
+        let test_file_path = dir.path().join("writer.wal");
         // interval_ms = 0 means elapsed time will always be >= 0.
         let config = WalWriterConfig { max_buffer_size: 100, flush_interval_ms: Some(0) };
         let mut writer = WalWriter::new(test_file_path.clone(), config);
@@ -918,7 +856,7 @@ mod tests {
         assert_eq!(records_from_file1.len(), 1);
         assert_eq!(records_from_file1[0], record1);
 
-        cleanup_file(&test_file_path);
+        fs::remove_file(&test_file_path).expect("Remove the first phase WAL before the next check");
 
         let record2 = LogRecord::BeginTransaction { lsn: next_lsn(), tx_id: TransactionId(801) };
         assert!(writer.add_record(&record2).is_ok());
@@ -930,14 +868,12 @@ mod tests {
             read_records_from_file(&test_file_path).expect("Read failed stage 2");
         assert_eq!(records_from_file2.len(), 1);
         assert_eq!(records_from_file2[0], record2);
-
-        cleanup_file(&test_file_path);
     }
 
     #[test]
     fn test_periodic_flush_frequent_records() {
-        let test_file_path = PathBuf::from(TEST_PERIODIC_FREQUENT_RECORDS_FILE);
-        cleanup_file(&test_file_path);
+        let dir = tempfile::tempdir().unwrap();
+        let test_file_path = dir.path().join("writer.wal");
         let flush_interval_ms = 200;
         let config =
             WalWriterConfig { max_buffer_size: 100, flush_interval_ms: Some(flush_interval_ms) };
@@ -988,14 +924,12 @@ mod tests {
         assert_eq!(records_from_file[1], record2);
         assert_eq!(records_from_file[2], record3);
         assert_eq!(records_from_file[3], record4);
-
-        cleanup_file(&test_file_path);
     }
 
     #[test]
     fn test_periodic_flush_infrequent_records() {
-        let test_file_path = PathBuf::from(TEST_PERIODIC_INFREQUENT_RECORDS_FILE);
-        cleanup_file(&test_file_path);
+        let dir = tempfile::tempdir().unwrap();
+        let test_file_path = dir.path().join("writer.wal");
         let flush_interval_ms = 100;
         let config =
             WalWriterConfig { max_buffer_size: 100, flush_interval_ms: Some(flush_interval_ms) };
@@ -1036,7 +970,7 @@ mod tests {
         assert_eq!(records_from_file1[0], record1);
         assert_eq!(records_from_file1[1], record2);
 
-        cleanup_file(&test_file_path); // Clear file for next check
+        fs::remove_file(&test_file_path).expect("Remove the first phase WAL before the next check");
 
         let last_flush_time_after_r1_r2_flush = writer.last_flush_time;
         advance_clock(&mut writer, flush_interval_ms + 50);
@@ -1054,14 +988,12 @@ mod tests {
             read_records_from_file(&test_file_path).expect("Read failed stage 2");
         assert_eq!(records_from_file2.len(), 1, "File should contain only record3");
         assert_eq!(records_from_file2[0], record3);
-
-        cleanup_file(&test_file_path);
     }
 
     #[test]
     fn test_periodic_interaction_commit_before_periodic() {
-        let test_file_path = PathBuf::from(TEST_PERIODIC_INTERACTION_COMMIT_BEFORE_PERIODIC_FILE);
-        cleanup_file(&test_file_path);
+        let dir = tempfile::tempdir().unwrap();
+        let test_file_path = dir.path().join("writer.wal");
         let flush_interval_ms = 200;
         // High max_buffer_size to ensure it's not the trigger
         let config =
@@ -1144,14 +1076,12 @@ mod tests {
         );
         assert_eq!(records_after_wait_flush[2], buffered);
         assert_eq!(records_after_wait_flush[3], record_after_wait);
-
-        cleanup_file(&test_file_path);
     }
 
     #[test]
     fn test_periodic_interaction_commit_after_periodic() {
-        let test_file_path = PathBuf::from(TEST_PERIODIC_INTERACTION_COMMIT_AFTER_PERIODIC_FILE);
-        cleanup_file(&test_file_path);
+        let dir = tempfile::tempdir().unwrap();
+        let test_file_path = dir.path().join("writer.wal");
         let flush_interval_ms = 100;
         let config =
             WalWriterConfig { max_buffer_size: 100, flush_interval_ms: Some(flush_interval_ms) };
@@ -1199,14 +1129,12 @@ mod tests {
         );
         assert_eq!(flushed_records[0], record1);
         assert_eq!(flushed_records[1], record_commit);
-
-        cleanup_file(&test_file_path);
     }
 
     #[test]
     fn test_last_flush_time_updated_on_size_based_flush() {
-        let test_file_path = PathBuf::from(TEST_LAST_FLUSH_TIME_UPDATE_SIZE_BASED_FILE);
-        cleanup_file(&test_file_path);
+        let dir = tempfile::tempdir().unwrap();
+        let test_file_path = dir.path().join("writer.wal");
         let config = WalWriterConfig { max_buffer_size: 2, flush_interval_ms: Some(100_000) }; // Long interval
         let mut writer = WalWriter::new(test_file_path.clone(), config);
         deterministic_clock(&mut writer);
@@ -1243,14 +1171,12 @@ mod tests {
             "last_flush_time should update after size-based flush"
         );
         assert!(writer.buffer.is_empty());
-
-        cleanup_file(&test_file_path);
     }
 
     #[test]
     fn test_last_flush_time_updated_on_commit_based_flush() {
-        let test_file_path = PathBuf::from(TEST_LAST_FLUSH_TIME_UPDATE_COMMIT_BASED_FILE);
-        cleanup_file(&test_file_path);
+        let dir = tempfile::tempdir().unwrap();
+        let test_file_path = dir.path().join("writer.wal");
         let config = WalWriterConfig { max_buffer_size: 100, flush_interval_ms: Some(100_000) }; // Long interval
         let mut writer = WalWriter::new(test_file_path.clone(), config);
         deterministic_clock(&mut writer);
@@ -1286,7 +1212,5 @@ mod tests {
             "last_flush_time should update after commit-based flush"
         );
         assert!(writer.buffer.is_empty());
-
-        cleanup_file(&test_file_path);
     }
 }

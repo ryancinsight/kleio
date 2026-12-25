@@ -229,4 +229,4 @@ We welcome new examples! Please ensure your example:
 
 ## 📝 License
 
-All examples are provided under the same license as OxiDB (Apache 2.0).
+The examples use the same license as Kleio: MIT or Apache 2.0, at your option.
