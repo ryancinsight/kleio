@@ -188,6 +188,7 @@ fn open_profile(version: u8, path: &Path) -> Result<Connection, kleio::OxidbErro
         1 => Connection::open_transactional(path),
         2 => Connection::open_decimal_transactional(path),
         3 => Connection::open_indexed_decimal_transactional(path),
+        4 => Connection::open_sql_transactional(path),
         _ => unreachable!(),
     }
 }
@@ -478,7 +479,7 @@ fn assert_exact_records(db: &mut Connection, expected: &[(i64, &str)]) {
 
 fn assert_rejected_without_writes(path: &Path) {
     let before = snapshot(path);
-    for version in 1..=3 {
+    for version in 1..=4 {
         assert!(open_profile(version, path).is_err(), "accepted damaged profile as v{version}");
         assert_eq!(snapshot(path), before, "v{version} rewrote rejected profile");
     }
@@ -492,7 +493,7 @@ fn assert_rejected_without_writes(path: &Path) {
 fn damaged_profiles_cannot_turn_into_empty_or_legacy_databases() {
     let original = [(1, "original"), (3, "retained")];
     let continued = [(1, "original"), (2, "continued"), (3, "retained")];
-    for version in 1..=3 {
+    for version in 1..=4 {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("leased");
         let mut writer = seed_profile(version, &path);
@@ -538,6 +539,42 @@ fn damaged_profiles_cannot_turn_into_empty_or_legacy_databases() {
 }
 
 #[test]
+fn checkpointed_profiles_reject_displaced_authority_and_recover_after_restore() {
+    let expected = [(1, "original"), (2, "after checkpoint")];
+    for version in 1..=4 {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("checkpointed");
+        let mut db = seed_profile(version, &path);
+        let receipt = db.checkpoint().unwrap();
+        assert!(receipt.checkpoint_bytes > 0);
+        db.execute("INSERT INTO records VALUES (2,'after checkpoint')").unwrap();
+        drop(db);
+        let established = snapshot(&path);
+        // The checkpoint covers row 1, not the subsequently committed row 2.
+        // A valid checkpoint must not authorize recreating an absent WAL.
+        for name in ["rows.db.wal", "manifest"] {
+            let source = path.join(name);
+            let saved = dir.path().join("saved");
+            std::fs::rename(&source, &saved).unwrap();
+            let original = std::fs::read(&saved).unwrap();
+            assert_rejected_without_writes(&path);
+            assert_eq!(std::fs::read(&saved).unwrap(), original);
+            std::fs::rename(&saved, &source).unwrap();
+            assert_eq!(snapshot(&path), established);
+            assert_exact_records(&mut open_profile(version, &path).unwrap(), &expected);
+            assert_eq!(snapshot(&path), established);
+        }
+        let mut db = open_profile(version, &path).unwrap();
+        db.execute("INSERT INTO records VALUES (3,'continued')").unwrap();
+        drop(db);
+        assert_exact_records(
+            &mut open_profile(version, &path).unwrap(),
+            &[(1, "original"), (2, "after checkpoint"), (3, "continued")],
+        );
+    }
+}
+
+#[test]
 fn incomplete_initialization_with_wal_remains_unadmitted() {
     let dir = tempfile::tempdir().unwrap();
     // Synthetic directory states, not a simulation of physical power failure.
@@ -564,7 +601,7 @@ fn incomplete_initialization_with_wal_remains_unadmitted() {
 
 #[test]
 fn lock_only_initialization_can_retry_without_ambiguous_wal() {
-    for version in 1..=3 {
+    for version in 1..=4 {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("lock-only");
         std::fs::create_dir(&path).unwrap();
@@ -584,7 +621,7 @@ fn lock_only_initialization_can_retry_without_ambiguous_wal() {
 
 #[test]
 fn fresh_empty_profiles_establish_their_wal_before_reopen() {
-    for version in 1..=3 {
+    for version in 1..=4 {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("leased");
         drop(open_profile(version, &path).unwrap());
