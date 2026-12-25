@@ -353,6 +353,48 @@ impl BufferPoolManager {
         Ok(())
     }
 
+    /// Flush a dirty page without holding the shared manager during disk I/O.
+    /// The page stays read-locked until clean status is published. Other resident
+    /// pages remain accessible. A clean or absent page requires no disk access.
+    ///
+    /// # Errors
+    /// Contention is reported immediately. If publication conflicts after the
+    /// write, the page may already be on disk and a retry is safe. I/O failures
+    /// never clear the dirty bit.
+    pub fn flush_page_shared(owner: &Mutex<Self>, id: CommonPageId) -> Result<(), OxidbError> {
+        let lock = || owner.try_lock().map_err(|e| admission_error("manager", e));
+        let pool = lock()?;
+        let Some(&slot) = pool.page_table.get(&id) else {
+            return Ok(());
+        };
+        let frame = pool.frames[slot].try_lock().map_err(|e| admission_error("frame metadata", e))?;
+        if !frame.is_dirty {
+            return Ok(());
+        }
+        if frame.page_id != Some(id) {
+            return Err(OxidbError::BufferPool("Mismatched flush mapping".into()));
+        }
+        let disk = Arc::clone(&pool.disk_manager);
+        let data = Arc::clone(&frame.data);
+        let bytes = data.try_read().map_err(|e| admission_error("page data", e))?;
+        drop(frame);
+        drop(pool);
+        disk.try_lock().map_err(|e| admission_error("disk manager", e))?.write_page(id, &*bytes)?;
+
+        // A caller may even have replaced the whole pool while I/O was in flight.
+        let pool = lock()?;
+        if !Arc::ptr_eq(&pool.disk_manager, &disk) || pool.page_table.get(&id) != Some(&slot) {
+            return Err(OxidbError::LockConflict { message: "Flush owner changed".into() });
+        }
+        let mut frame =
+            pool.frames[slot].try_lock().map_err(|e| admission_error("frame metadata", e))?;
+        if frame.page_id != Some(id) || !Arc::ptr_eq(&frame.data, &data) {
+            return Err(OxidbError::LockConflict { message: "Flush frame changed".into() });
+        }
+        frame.is_dirty = false;
+        Ok(())
+    }
+
     /// Flushes a specific page to disk if it's dirty
     ///
     /// Writes the page data to disk and marks it as clean. If the page is not
@@ -366,6 +408,10 @@ impl BufferPoolManager {
     /// A dirty page held by a writer returns LockConflict without clearing
     /// its dirty bit; a poisoned page lock is a distinct Lock error.
     pub fn flush_page(&mut self, page_id: CommonPageId) -> Result<(), OxidbError> {
+        self.flush_resident(page_id)
+    }
+
+    fn flush_resident(&self, page_id: CommonPageId) -> Result<(), OxidbError> {
         if let Some(&frame_idx) = self.page_table.get(&page_id) {
             let mut frame = self.frames[frame_idx]
                 .try_lock()
@@ -411,13 +457,9 @@ impl BufferPoolManager {
     }
 
     pub fn flush_all_pages(&mut self) -> Result<(), OxidbError> {
-        // Collect all page IDs currently in the buffer pool.
-        // Cloning is important here to avoid issues with borrowing self.page_table
-        // while calling self.flush_page (which also borrows self).
-        let page_ids: Vec<CommonPageId> = self.page_table.keys().copied().collect();
-
-        for page_id in page_ids {
-            self.flush_page(page_id)?;
+        // Only frame metadata changes. The mapping stays borrowed throughout.
+        for &page_id in self.page_table.keys() {
+            self.flush_resident(page_id)?;
         }
         Ok(())
     }

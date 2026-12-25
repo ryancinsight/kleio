@@ -135,3 +135,23 @@ fn buffer_busy_rejection_cost() {
     assert_eq!(std::fs::read(file.path()).unwrap(), before);
     assert_eq!(pool.new_page().unwrap().0, PageId(target.0 + 1));
 }
+
+#[test]
+fn warmed_flush_paths_do_not_allocate_page_lists() {
+    calibrate_counter();
+    let (_file, _disk, mut pool) = setup();
+    let (id, data) = pool.new_page().unwrap();
+    data.write().unwrap()[0] = 17;
+    pool.unpin_page(id, true).unwrap();
+    let pool = Mutex::new(pool);
+    let (result, counts) = measure(|| BufferPoolManager::flush_page_shared(&pool, id));
+    result.unwrap();
+    assert_eq!(counts, (0, 0));
+
+    let mut guard = pool.lock().unwrap();
+    guard.fetch_page(id).unwrap().write().unwrap()[0] = 42;
+    guard.unpin_page(id, true).unwrap();
+    let (result, counts) = measure(|| guard.flush_all_pages());
+    result.unwrap();
+    assert_eq!(counts, (0, 0));
+}
