@@ -91,7 +91,11 @@ impl BufferPoolManager {
         let mut frames = Vec::with_capacity(pool_size);
         let mut free_list = VecDeque::with_capacity(pool_size);
         for i in 0..pool_size {
-            frames.push(Mutex::new(Frame::new()));
+            let frame = Mutex::new(Frame::new());
+            // Some targets allocate native mutex storage on first use. Pay
+            // that fixed per-frame cost here, before admitting any page.
+            drop(frame.try_lock());
+            frames.push(frame);
             free_list.push_back(i);
         }
 

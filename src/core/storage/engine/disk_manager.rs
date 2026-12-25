@@ -61,14 +61,15 @@ impl DiskManager {
             )
             .into());
         }
+        let buffer_pool_ownership =
+            Arc::new(Mutex::new(BufferPoolOwnership { epoch: 0, pins: 0, dirty: 0 }));
+        // Initialize lazy native mutex storage with the device. This private
+        // token is not the caller's disk lock and has no competing owners.
+        drop(buffer_pool_ownership.try_lock());
         Ok(Self {
             db_file,
             next_page_id: PageId(len / PAGE_SIZE as u64),
-            buffer_pool_ownership: Arc::new(Mutex::new(BufferPoolOwnership {
-                epoch: 0,
-                pins: 0,
-                dirty: 0,
-            })),
+            buffer_pool_ownership,
             #[cfg(test)]
             before_write: None,
             #[cfg(test)]
