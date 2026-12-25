@@ -1,5 +1,8 @@
 //! SQL connections and imports must not modify an enclosing leased profile.
 use crate::core::common::OxidbError;
+use crate::core::storage::engine::implementations::file_storage::checkpoint::{
+    CHECKPOINT_FILE, CHECKPOINT_TMP_FILE, WAL_NEXT_FILE,
+};
 use crate::core::storage::engine::lease::WriterLease;
 use std::fs;
 use std::io::{ErrorKind, Read};
@@ -25,8 +28,9 @@ fn ambiguous_manifest(metadata: &fs::Metadata) -> bool {
 // Reuse the path allocation within one traversal. Never cache metadata:
 // the post-lock pass must observe markers created after preflight.
 fn reject_manifest(directory: &Path, probe: &mut PathBuf) -> Result<(), OxidbError> {
-    // These two entries survive a lost or replaced manifest. Never let a
-    // legacy opener checkpoint (and retire) the authoritative physical WAL.
+    // A writer marker together with any WAL/checkpoint artifact reserves the
+    // leased namespace, even when the manifest and active WAL are missing.
+    // Do not probe the other markers on ordinary paths without a writer.
     let mut present = |name: &str| -> std::io::Result<bool> {
         probe.clear();
         probe.push(directory);
@@ -38,7 +42,12 @@ fn reject_manifest(directory: &Path, probe: &mut PathBuf) -> Result<(), OxidbErr
         }
     };
     let writer = present("writer.lock")?;
-    if writer && present("rows.db.wal")? {
+    if writer
+        && (present("rows.db.wal")?
+            || present(CHECKPOINT_FILE)?
+            || present(CHECKPOINT_TMP_FILE)?
+            || present(WAL_NEXT_FILE)?)
+    {
         return Err(OxidbError::Storage("Reserved transactional profile markers".into()));
     }
     probe.clear();
@@ -171,9 +180,9 @@ pub(super) fn validate_profile_entries(
             || (existing
                 && ((name == "manifest"
                     || name == "rows.db.wal"
-                    || name == "checkpoint.snap"
-                    || name == "checkpoint.snap.tmp"
-                    || name == "rows.db.wal.next")
+                    || name == CHECKPOINT_FILE
+                    || name == CHECKPOINT_TMP_FILE
+                    || name == WAL_NEXT_FILE)
                     && kind.is_file()
                     || name == "indexes" && kind.is_dir()));
         if !allowed || kind.is_symlink() {
