@@ -59,19 +59,32 @@ pub trait PathFinding {
 }
 
 /// Priority queue item for Dijkstra's algorithm
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 struct DijkstraItem {
     node: NodeId,
     distance: f64,
     path: Vec<NodeId>,
 }
 
+impl PartialEq for DijkstraItem {
+    fn eq(&self, other: &Self) -> bool {
+        self.node == other.node
+            && self.distance.total_cmp(&other.distance).is_eq()
+            && self.path == other.path
+    }
+}
+
 impl Eq for DijkstraItem {}
 
 impl Ord for DijkstraItem {
     fn cmp(&self, other: &Self) -> Ordering {
-        // Reverse ordering for min-heap behavior (smallest distance first)
-        other.distance.partial_cmp(&self.distance).unwrap_or(Ordering::Equal)
+        // Reverse distance ordering for min-heap behavior (smallest distance first),
+        // with total_cmp and deterministic tie-breaking for a consistent total order.
+        other
+            .distance
+            .total_cmp(&self.distance)
+            .then_with(|| self.node.cmp(&other.node))
+            .then_with(|| self.path.cmp(&other.path))
     }
 }
 
@@ -647,5 +660,22 @@ mod tests {
         assert_eq!(components.len(), 2);
         assert!(components.contains(&[1, 2]));
         assert!(components.contains(&[3, 4]));
+    }
+
+    #[test]
+    fn test_dijkstra_item_total_ord_with_nan() {
+        let nan_a = DijkstraItem { node: 1, distance: f64::NAN, path: vec![1] };
+        let nan_b = DijkstraItem { node: 2, distance: f64::NAN, path: vec![2] };
+        let fin = DijkstraItem { node: 3, distance: 1.5, path: vec![3] };
+
+        assert_eq!(nan_a, nan_a);
+        assert_eq!(nan_a.cmp(&nan_a), Ordering::Equal);
+        assert_eq!(nan_a.cmp(&fin), fin.cmp(&nan_a).reverse());
+        assert_eq!(nan_a.cmp(&nan_b), nan_b.cmp(&nan_a).reverse());
+
+        let mut items = [nan_a, fin.clone(), nan_b];
+        items.sort();
+        // Max element (popped first from BinaryHeap) must be the finite distance, not NaN.
+        assert_eq!(items.last(), Some(&fin));
     }
 }

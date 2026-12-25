@@ -299,8 +299,13 @@ impl GraphRAGEngine for GraphRAGEngineImpl {
             }
         }
 
-        // Sort paths by score (highest first)
-        paths.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+        // Sort paths by score (highest first, NaN last)
+        paths.sort_by(|a, b| match (a.score.is_nan(), b.score.is_nan()) {
+            (true, true) => std::cmp::Ordering::Equal,
+            (true, false) => std::cmp::Ordering::Greater,
+            (false, true) => std::cmp::Ordering::Less,
+            (false, false) => b.score.total_cmp(&a.score),
+        });
 
         Ok(paths)
     }

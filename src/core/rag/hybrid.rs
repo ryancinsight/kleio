@@ -273,8 +273,11 @@ impl<E: EmbeddingModel + Send + Sync> HybridRAGEngine<E> {
 
         // Sort results by hybrid score
         let mut results: Vec<_> = hybrid_results.into_values().collect();
-        results.sort_by(|a, b| {
-            b.hybrid_score.partial_cmp(&a.hybrid_score).unwrap_or(std::cmp::Ordering::Equal)
+        results.sort_by(|a, b| match (a.hybrid_score.is_nan(), b.hybrid_score.is_nan()) {
+            (true, true) => std::cmp::Ordering::Equal,
+            (true, false) => std::cmp::Ordering::Greater,
+            (false, true) => std::cmp::Ordering::Less,
+            (false, false) => b.hybrid_score.total_cmp(&a.hybrid_score),
         });
 
         // Limit results

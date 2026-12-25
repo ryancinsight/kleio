@@ -75,7 +75,12 @@ impl Retriever for InMemoryRetriever {
 
         // Sort by score. For cosine and dot product, higher is better.
         // If adding Euclidean, lower would be better, so sorting logic would need adjustment.
-        scored_documents.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(std::cmp::Ordering::Equal));
+        scored_documents.sort_by(|a, b| match (a.0.is_nan(), b.0.is_nan()) {
+            (true, true) => std::cmp::Ordering::Equal,
+            (true, false) => std::cmp::Ordering::Greater,
+            (false, true) => std::cmp::Ordering::Less,
+            (false, false) => b.0.total_cmp(&a.0),
+        });
 
         Ok(scored_documents
             .into_iter()
