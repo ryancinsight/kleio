@@ -25,6 +25,7 @@ pub(crate) mod parity_types;
 pub mod planner;
 pub mod processors;
 pub(crate) mod profile_rows;
+pub(crate) mod relational;
 pub mod select_execution;
 #[cfg(test)]
 pub mod tests;

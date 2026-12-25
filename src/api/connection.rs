@@ -356,10 +356,69 @@ impl Connection {
 
     pub fn query(&mut self, sql: &str) -> Result<QueryResult, OxidbError> {
         let start = self.start_query_timer();
-        let command = self.parse_command(sql)?;
-        let result = self.query_command(command);
+        let result = if let Some(ext) =
+            crate::core::query::executor::relational::try_execute_extended_select(
+                &self.executor,
+                sql,
+                &[],
+            )? {
+            Ok(Self::execution_result_to_query_result(ext))
+        } else {
+            let command = self.parse_command(sql)?;
+            self.query_command(command)
+        };
         self.record_query_metrics(sql, start, &result);
         result
+    }
+
+    fn execution_result_to_query_result(
+        result: crate::core::query::executor::ExecutionResult,
+    ) -> QueryResult {
+        use crate::core::query::executor::ExecutionResult;
+        match result {
+            ExecutionResult::Query { columns, rows } => {
+                let converted_rows = rows
+                    .into_iter()
+                    .map(|row_values| Row {
+                        values: row_values.into_vec().into_iter().map(data_type_to_value).collect(),
+                    })
+                    .collect();
+                QueryResult::Data(DataSet::new(columns, converted_rows))
+            }
+            ExecutionResult::Updated { count } => QueryResult::RowsAffected(count as u64),
+            ExecutionResult::Value(Some(dt)) => QueryResult::Data(DataSet::new(
+                vec!["value".to_string()],
+                vec![Row { values: vec![data_type_to_value(dt)] }],
+            )),
+            ExecutionResult::Value(None) => {
+                QueryResult::Data(DataSet::new(vec!["value".to_string()], vec![]))
+            }
+            ExecutionResult::Values(dts) => QueryResult::Data(DataSet::new(
+                vec!["value".to_string()],
+                dts.into_iter().map(|dt| Row { values: vec![data_type_to_value(dt)] }).collect(),
+            )),
+            ExecutionResult::Deleted(success) => QueryResult::Data(DataSet::new(
+                vec!["deleted".to_string()],
+                vec![Row { values: vec![Value::Boolean(success)] }],
+            )),
+            ExecutionResult::Success => QueryResult::Success,
+            ExecutionResult::RankedResults(results) => {
+                let columns = vec!["distance".to_string(), "data".to_string()];
+                let converted_rows = results
+                    .into_iter()
+                    .map(|(distance, data_values)| Row {
+                        values: vec![
+                            Value::Float(f64::from(distance)),
+                            Value::Text(
+                                serde_json::to_string(&data_values)
+                                    .unwrap_or_else(|_| "[]".to_string()),
+                            ),
+                        ],
+                    })
+                    .collect();
+                QueryResult::Data(DataSet::new(columns, converted_rows))
+            }
+        }
     }
 
     fn query_command(
@@ -443,6 +502,15 @@ impl Connection {
     /// ```
     pub fn execute(&mut self, sql: &str) -> Result<QueryResult, OxidbError> {
         let start = self.start_query_timer();
+        if let Some(ext) = crate::core::query::executor::relational::try_execute_extended_select(
+            &self.executor,
+            sql,
+            &[],
+        )? {
+            let result = Ok(Self::execution_result_to_query_result(ext));
+            self.record_query_metrics(sql, start, &result);
+            return result;
+        }
         // Parse SQL to Command
         let command = self.parse_command(sql)?;
         let result = self.executor.execute_command(command)?;
@@ -677,6 +745,15 @@ impl Connection {
         params: &[Value],
     ) -> Result<QueryResult, OxidbError> {
         let start = self.start_query_timer();
+        if let Some(ext) = crate::core::query::executor::relational::try_execute_extended_select(
+            &self.executor,
+            sql,
+            params,
+        )? {
+            let result = Ok(Self::execution_result_to_query_result(ext));
+            self.record_query_metrics(sql, start, &result);
+            return result;
+        }
         let command = if self.executor.decimal_profile {
             crate::core::query::parser::parse_query_decimal_deferred(sql, params)?
         } else if self.executor.physical_authority {
@@ -1026,7 +1103,7 @@ mod tests {
             "SELECT id FROM bound_limits WHERE id = ? LIMIT 0",
             &[Value::Integer(1)],
         );
-        assert!(matches!(result, Err(OxidbError::NotImplemented { .. })));
+        assert_eq!(result?.row_count(), 0);
         let result = conn
             .execute_with_params("SELECT id FROM bound_limits WHERE id = ?", &[Value::Float(1.0)]);
         assert!(matches!(result, Err(OxidbError::NotImplemented { .. })));
@@ -1145,12 +1222,22 @@ mod tests {
         let mut conn = Connection::open_in_memory()?;
         conn.execute("CREATE TABLE bound_star (id INTEGER, name TEXT)")?;
         conn.execute("INSERT INTO bound_star VALUES (1, 'one')")?;
-        let mixed = conn
-            .execute_with_params("SELECT id, * FROM bound_star WHERE id = ?", &[Value::Integer(1)]);
-        assert!(matches!(mixed, Err(OxidbError::NotImplemented { .. })), "{mixed:?}");
-        assert!(conn
-            .execute_with_params("SELECT *, * FROM bound_star WHERE id = ?", &[Value::Integer(1)],)
-            .is_err());
+        let QueryResult::Data(mixed) = conn.execute_with_params(
+            "SELECT id, * FROM bound_star WHERE id = ?",
+            &[Value::Integer(1)],
+        )?
+        else {
+            panic!("expected query data");
+        };
+        assert_eq!(mixed.rows.len(), 1);
+        assert_eq!(
+            mixed.rows[0].values,
+            vec![Value::Integer(1), Value::Integer(1), Value::Text("one".into())]
+        );
+        assert!(matches!(
+            conn.execute_with_params("SELECT wrong.* FROM bound_star", &[]),
+            Err(OxidbError::InvalidInput { .. })
+        ));
         assert_eq!(
             conn.execute_with_params(
                 "SELECT * FROM bound_star WHERE id = ?",

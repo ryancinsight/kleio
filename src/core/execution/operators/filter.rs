@@ -8,7 +8,8 @@ use crate::core::types::{schema::Schema, DataType};
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::sync::Arc;
-use three_valued::{eval_three_valued, Tribool};
+use three_valued::eval_three_valued;
+pub(crate) use three_valued::{like_match, Tribool};
 
 pub struct FilterOperator {
     /// The input operator that provides tuples.
@@ -20,7 +21,7 @@ pub struct FilterOperator {
 }
 
 /// Order two values that the comparison `op` can take.
-pub(super) fn order(left: &DataType, right: &DataType, op: &str) -> Result<Ordering, OxidbError> {
+pub(crate) fn order(left: &DataType, right: &DataType, op: &str) -> Result<Ordering, OxidbError> {
     match (left, right) {
         (DataType::Integer(a), DataType::Integer(b)) => Ok(a.cmp(b)),
         (DataType::Decimal(a), DataType::Decimal(b)) => Ok(a.cmp(b)),
@@ -46,7 +47,7 @@ pub(super) fn order(left: &DataType, right: &DataType, op: &str) -> Result<Order
 }
 
 /// Compare two non-null values for `=` / `!=` / `<>`, rejecting mismatched types.
-pub(super) fn equal(left: &DataType, right: &DataType, op: &str) -> Result<bool, OxidbError> {
+pub(crate) fn equal(left: &DataType, right: &DataType, op: &str) -> Result<bool, OxidbError> {
     match (left, right) {
         (DataType::Integer(a), DataType::Float(b)) => {
             Ok(cmp_signed_float(*a, b.0).is_some_and(Ordering::is_eq))
