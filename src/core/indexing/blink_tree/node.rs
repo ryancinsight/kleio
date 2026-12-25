@@ -1,3 +1,4 @@
+use crate::core::indexing::primary_keys::PrimaryKeyList;
 use serde::{Deserialize, Serialize};
 use std::io::{Cursor, Read, Write};
 
@@ -23,9 +24,9 @@ pub enum BlinkTreeNode {
         page_id: PageId,
         parent_page_id: Option<PageId>,
         keys: Vec<KeyType>,
-        values: Vec<Vec<PrimaryKey>>, // For leaf nodes, values are lists of PKs
-        right_link: Option<PageId>,   // NEW: Link to right sibling
-        high_key: Option<KeyType>,    // NEW: Highest key in this node
+        values: Vec<PrimaryKeyList>, // For leaf nodes, values are contiguous lists of PKs
+        right_link: Option<PageId>,  // NEW: Link to right sibling
+        high_key: Option<KeyType>,   // NEW: Highest key in this node
     },
 }
 
@@ -222,7 +223,7 @@ impl BlinkTreeNode {
                     }
 
                     keys.insert(insert_pos, key);
-                    values.insert(insert_pos, pk_list);
+                    values.insert(insert_pos, PrimaryKeyList::from(pk_list));
                     Ok(())
                 } else {
                     Err("Leaf nodes require PrimaryKey values")
@@ -371,7 +372,7 @@ impl BlinkTreeNode {
                 buffer.write_all(&(values.len() as u32).to_le_bytes())?;
                 for value_list in values {
                     buffer.write_all(&(value_list.len() as u32).to_le_bytes())?;
-                    for pk in value_list {
+                    for pk in value_list.iter() {
                         buffer.write_all(&(pk.len() as u32).to_le_bytes())?;
                         buffer.write_all(pk)?;
                     }
@@ -444,10 +445,11 @@ impl BlinkTreeNode {
                 let mut values = Vec::with_capacity(values_count as usize);
                 for _ in 0..values_count {
                     let pk_list_len = read_u32(&mut cursor)?;
-                    let mut pk_list = Vec::with_capacity(pk_list_len as usize);
+                    let mut pk_list = PrimaryKeyList::new();
                     for _ in 0..pk_list_len {
                         let pk_len = read_u32(&mut cursor)?;
-                        pk_list.push(read_vec_u8(&mut cursor, pk_len as usize)?);
+                        let pk = read_vec_u8(&mut cursor, pk_len as usize)?;
+                        pk_list.push(&pk);
                     }
                     values.push(pk_list);
                 }
@@ -528,7 +530,10 @@ mod tests {
             page_id: 1,
             parent_page_id: Some(5),
             keys: vec![k("apple"), k("banana")],
-            values: vec![vec![pk("pk1")], vec![pk("pk2"), pk("pk3")]],
+            values: vec![
+                PrimaryKeyList::from(vec![pk("pk1")]),
+                PrimaryKeyList::from(vec![pk("pk2"), pk("pk3")]),
+            ],
             right_link: Some(3),
             high_key: Some(k("banana")),
         };
@@ -569,7 +574,10 @@ mod tests {
             page_id: 1,
             parent_page_id: None,
             keys: vec![k("dog"), k("elephant")],
-            values: vec![vec![pk("pk1")], vec![pk("pk2")]],
+            values: vec![
+                PrimaryKeyList::from(vec![pk("pk1")]),
+                PrimaryKeyList::from(vec![pk("pk2")]),
+            ],
             right_link: Some(2),
             high_key: Some(k("elephant")),
         };

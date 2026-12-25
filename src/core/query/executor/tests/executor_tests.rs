@@ -67,7 +67,10 @@ mod tests {
         let insert = Command::SqlInsert {
             table_name: "smoke".to_string(),
             columns: Some(vec!["id".to_string(), "name".to_string()]),
-            values: vec![vec![DataType::Integer(1), DataType::String("alice".into())]],
+            values: crate::core::query::row_batch::RowBatch::from_single(vec![
+                DataType::Integer(1),
+                DataType::String("alice".into()),
+            ]),
         };
         assert!(matches!(exec.execute_command(insert)?, ExecutionResult::Updated { .. }));
 

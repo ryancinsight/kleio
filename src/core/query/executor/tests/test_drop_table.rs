@@ -56,10 +56,10 @@ mod tests {
         let insert = Command::SqlInsert {
             table_name: "users".to_string(),
             columns: Some(vec!["id".to_string(), "name".to_string()]),
-            values: vec![
+            values: crate::core::query::row_batch::RowBatch::from_rows([
                 vec![DataType::Integer(1), DataType::String("Alice".into())],
                 vec![DataType::Integer(2), DataType::String("Bob".into())],
-            ],
+            ]),
         };
         exec.execute_command(insert)?;
 

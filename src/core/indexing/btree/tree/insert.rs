@@ -2,6 +2,7 @@ use crate::core::indexing::btree::{
     error::OxidbError,
     node::{BPlusTreeNode, KeyType, PageId, PrimaryKey},
 };
+use crate::core::indexing::primary_keys::PrimaryKeyList;
 
 use super::BPlusTreeIndex;
 
@@ -18,7 +19,7 @@ impl BPlusTreeIndex {
             BPlusTreeNode::Leaf { keys, values, .. } => match keys.binary_search(&key) {
                 Ok(idx) => {
                     if !values[idx].contains(&value) {
-                        values[idx].push(value);
+                        values[idx].push(&value);
                         values[idx].sort();
                     } else {
                         return Ok(());
@@ -26,7 +27,7 @@ impl BPlusTreeIndex {
                 }
                 Err(idx) => {
                     keys.insert(idx, key.clone());
-                    values.insert(idx, vec![value]);
+                    values.insert(idx, PrimaryKeyList::from_single(&value));
                 }
             },
             _ => return Err(OxidbError::UnexpectedNodeType),

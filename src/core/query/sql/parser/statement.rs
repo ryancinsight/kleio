@@ -321,7 +321,7 @@ impl SqlParser {
 
         self.consume(Token::Values)?;
 
-        let mut values_list = Vec::new();
+        let mut values_list = crate::core::query::row_batch::RowBatch::new();
         loop {
             // Loop to parse multiple VALUES sets
             self.consume(Token::LParen)?;
@@ -339,7 +339,7 @@ impl SqlParser {
                 }
             }
             self.consume(Token::RParen)?;
-            values_list.push(current_values_set);
+            values_list.push_row(current_values_set);
 
             // Check for comma between VALUES sets
             if self.match_token(Token::Comma) {

@@ -145,6 +145,48 @@ mod tests {
     }
 
     #[test]
+    fn holds_complete_record_handles_empty_and_corrupted_op_tag() {
+        assert!(!WalEntry::holds_complete_record(&[]));
+        assert!(!WalEntry::holds_complete_record(&[PUT_OPERATION]));
+        let entries = [
+            WalEntry::Put { lsn: 5, transaction_id: 2, key: b"k".to_vec(), value: b"val".to_vec() },
+            WalEntry::Delete { lsn: 6, transaction_id: 2, key: b"k".to_vec() },
+            WalEntry::TransactionCommit { lsn: 7, transaction_id: 2 },
+            WalEntry::TransactionRollback { lsn: 8, transaction_id: 3 },
+        ];
+        for entry in entries {
+            let mut raw = Vec::new();
+            WalEntry::serialize(&entry, &mut raw).unwrap();
+            let mut flipped_op = raw.clone();
+            flipped_op[0] = if raw[0] == PUT_OPERATION { DELETE_OPERATION } else { PUT_OPERATION };
+            assert!(WalEntry::holds_complete_record(&flipped_op));
+            let mut prefixed = vec![0xaa, 0xbb, 0xcc];
+            prefixed.extend_from_slice(&raw);
+            assert!(WalEntry::holds_complete_record(&prefixed));
+            assert!(!WalEntry::holds_complete_record(&raw[..raw.len() - 1]));
+        }
+
+        // Large adversarial tail filled with valid op tags and huge lengths must not allocate or match.
+        let mut adversarial = vec![0u8; 64 * 1024];
+        for chunk in adversarial.chunks_exact_mut(32) {
+            chunk[0] = PUT_OPERATION;
+            chunk[17..25].copy_from_slice(&50_000u64.to_be_bytes());
+        }
+        assert!(!WalEntry::holds_complete_record(&adversarial));
+
+        // Corrupt 900 MB length prefix on a tiny buffer returns UnexpectedEof without huge allocation.
+        let mut corrupt_len = vec![PUT_OPERATION];
+        corrupt_len.extend_from_slice(&1u64.to_le_bytes());
+        corrupt_len.extend_from_slice(&2u64.to_le_bytes());
+        corrupt_len.extend_from_slice(&900_000_000u64.to_be_bytes());
+        corrupt_len.extend_from_slice(b"short");
+        assert!(matches!(
+            WalEntry::deserialize(&mut Cursor::new(corrupt_len)),
+            Err(OxidbError::Io(e)) if e.kind() == io::ErrorKind::UnexpectedEof
+        ));
+    }
+
+    #[test]
     fn legacy_wal_bytes_and_checksum_rejection() {
         // Independently generated with Python struct (<BQQ, >Q byte lengths)
         // and zlib.crc32. Include all four record types and non-ASCII payloads.
@@ -507,20 +549,64 @@ impl WalEntry {
         (rest.len() < CHECKSUM_BYTES).then_some(fields)
     }
 
+    /// Zero-allocation check whether `[operation, rest..]` starts with a valid,
+    /// checksum-verified WAL record whose fields fit within `rest`.
+    fn is_complete_record_slice(operation: u8, rest: &[u8]) -> bool {
+        fn skip_len_prefixed(slice: &[u8], offset: usize) -> Option<usize> {
+            let len_end = offset.checked_add(8)?;
+            let len_bytes: [u8; 8] = slice.get(offset..len_end)?.try_into().ok()?;
+            let field_len = usize::try_from(u64::from_be_bytes(len_bytes)).ok()?;
+            if field_len > MAX_FIELD_BYTES {
+                return None;
+            }
+            let body_end = len_end.checked_add(field_len)?;
+            (body_end <= slice.len()).then_some(body_end)
+        }
+
+        if rest.len() < 16 + 4 {
+            return false;
+        }
+        let body_end = match operation {
+            PUT_OPERATION => {
+                let Some(after_key) = skip_len_prefixed(rest, 16) else { return false };
+                let Some(after_val) = skip_len_prefixed(rest, after_key) else { return false };
+                after_val
+            }
+            DELETE_OPERATION => {
+                let Some(after_key) = skip_len_prefixed(rest, 16) else { return false };
+                after_key
+            }
+            TRANSACTION_COMMIT_OPERATION | TRANSACTION_ROLLBACK_OPERATION => 16,
+            _ => return false,
+        };
+        let Some(checksum_end) = body_end.checked_add(4) else {
+            return false;
+        };
+        let Some(checksum_slice) = rest.get(body_end..checksum_end) else {
+            return false;
+        };
+        let Ok(checksum_bytes) = <[u8; 4]>::try_from(checksum_slice) else {
+            return false;
+        };
+        let mut crc = Crc32::new();
+        crc.update(&[operation]);
+        crc.update(&rest[..body_end]);
+        crc.finalize() == u32::from_le_bytes(checksum_bytes)
+    }
+
     /// Whether `bytes`, which do not start with a complete record, still hold one: after
     /// the first byte, or from the start once the operation type is corrected.
     pub(crate) fn holds_complete_record(bytes: &[u8]) -> bool {
+        if bytes.is_empty() {
+            return false;
+        }
         const OPERATIONS: std::ops::RangeInclusive<u8> =
             PUT_OPERATION..=TRANSACTION_ROLLBACK_OPERATION;
-        let limit = bytes.len();
-        (1..limit).any(|start| {
-            OPERATIONS.contains(&bytes[start])
-                && Self::deserialize_bounded(&mut &bytes[start..], limit).is_ok()
-        }) || OPERATIONS.into_iter().any(|operation| {
-            let operation = [operation];
-            let mut record = operation.as_slice().chain(&bytes[1..]);
-            Self::deserialize_bounded(&mut record, limit).is_ok()
-        })
+        (1..bytes.len())
+            .any(|start| Self::is_complete_record_slice(bytes[start], &bytes[start + 1..]))
+            || OPERATIONS
+                .into_iter()
+                .any(|operation| Self::is_complete_record_slice(operation, &bytes[1..]))
     }
 }
 

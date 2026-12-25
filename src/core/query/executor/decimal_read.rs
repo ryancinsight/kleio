@@ -37,7 +37,7 @@ pub(crate) struct NamedDecimalRead<'a> {
 /// Complete, verified committed rows for exactly one implicit mutation.
 /// Privately constructed before beginning that transaction; consumed once by
 /// the existing UPDATE/DELETE pipeline rather than becoming a new write path.
-pub(crate) struct ValidatedDecimalRows(Option<Vec<Tuple>>);
+pub(crate) struct ValidatedDecimalRows(Option<Vec<Box<[DataType]>>>);
 
 impl ExecutionOperator for ValidatedDecimalRows {
     fn execute(
@@ -46,7 +46,7 @@ impl ExecutionOperator for ValidatedDecimalRows {
         let rows = self.0.take().ok_or_else(|| {
             OxidbError::Internal("Indexed mutation input already consumed".into())
         })?;
-        Ok(Box::new(rows.into_iter().map(Ok)))
+        Ok(Box::new(rows.into_iter().map(|row| Ok(row.into_vec()))))
     }
 }
 
@@ -150,7 +150,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         schema: &Arc<Schema>,
         projection: &SelectColumnSpec,
         committed: &HashSet<u64>,
-    ) -> Result<Vec<Vec<DataType>>, OxidbError> {
+    ) -> Result<Vec<Box<[DataType]>>, OxidbError> {
         let invariant =
             || OxidbError::Storage("Committed Decimal index and authoritative row disagree".into());
         self.verify_decimal_catalog(plan.catalog)?;
@@ -216,7 +216,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
             {
                 return Err(invariant());
             }
-            rows.push(project_tuple(tuple, &indices)?);
+            rows.push(project_tuple(tuple, &indices)?.into_boxed_slice());
             Ok(())
         };
         // Iterate the borrowed range/null postings directly; no intermediate

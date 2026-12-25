@@ -124,7 +124,9 @@ fn direct_select_command_with_order_or_limit_is_rejected_before_transactions() {
         exec.execute_command(parse_query("SELECT name FROM records WHERE id=1").unwrap()).unwrap(),
         ExecutionResult::Query {
             columns: vec!["name".into()],
-            rows: vec![vec![kleio::core::types::DataType::String("first".into())]]
+            rows: vec![
+                vec![kleio::core::types::DataType::String("first".into())].into_boxed_slice()
+            ],
         }
     );
 }

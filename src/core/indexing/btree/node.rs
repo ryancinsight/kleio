@@ -1,3 +1,5 @@
+use crate::core::indexing::primary_keys::PrimaryKeyList;
+
 // Type Aliases
 pub type KeyType = Vec<u8>;
 pub type PageId = u64; // Represents a page ID or offset in a file
@@ -15,8 +17,8 @@ pub enum BPlusTreeNode {
         page_id: PageId, // ID of this node's page
         parent_page_id: Option<PageId>,
         keys: Vec<KeyType>,
-        values: Vec<Vec<PrimaryKey>>, // For leaf nodes, values are lists of PKs
-        next_leaf: Option<PageId>,    // Pointer to the next leaf node
+        values: Vec<PrimaryKeyList>, // For leaf nodes, values are contiguous lists of PKs
+        next_leaf: Option<PageId>,   // Pointer to the next leaf node
     },
 }
 
@@ -166,7 +168,7 @@ impl BPlusTreeNode {
             }
             (Self::Leaf { keys, values, .. }, InsertValue::PrimaryKeys(pk_vec)) => {
                 keys.insert(insertion_point, key);
-                values.insert(insertion_point, pk_vec);
+                values.insert(insertion_point, PrimaryKeyList::from(pk_vec));
                 Ok(())
             }
             (Self::Internal { .. }, InsertValue::PrimaryKeys(_)) => {
@@ -237,7 +239,7 @@ impl BPlusTreeNode {
                 let median_key_copy = keys[mid_point].clone();
 
                 let new_keys = keys.drain(mid_point..).collect::<Vec<KeyType>>();
-                let new_values = values.drain(mid_point..).collect::<Vec<Vec<PrimaryKey>>>();
+                let new_values = values.drain(mid_point..).collect::<Vec<PrimaryKeyList>>();
 
                 let original_next_leaf = *next_leaf; // Save original next_leaf for the new node
                 *next_leaf = Some(new_page_id); // Current node points to the new sibling
@@ -339,7 +341,7 @@ impl BPlusTreeNode {
                         })?)
                         .to_be_bytes(),
                     ); // Number of PKs for this key
-                    for pk in pks {
+                    for pk in pks.iter() {
                         bytes.extend_from_slice(
                             &(u32::try_from(pk.len()).map_err(|_| {
                                 SerializationError::InvalidFormat(
@@ -397,10 +399,11 @@ impl BPlusTreeNode {
                 let mut values = Vec::with_capacity(num_values_vecs);
                 for _ in 0..num_values_vecs {
                     let num_pks_for_key = read_u32(&mut cursor)? as usize;
-                    let mut pks_for_key = Vec::with_capacity(num_pks_for_key);
+                    let mut pks_for_key = PrimaryKeyList::new();
                     for _ in 0..num_pks_for_key {
                         let pk_len = read_u32(&mut cursor)? as usize;
-                        pks_for_key.push(read_vec_u8(&mut cursor, pk_len)?);
+                        let pk = read_vec_u8(&mut cursor, pk_len)?;
+                        pks_for_key.push(&pk);
                     }
                     values.push(pks_for_key);
                 }
@@ -496,7 +499,7 @@ mod tests {
             page_id: TEST_PAGE_ID,
             parent_page_id: TEST_PARENT_PAGE_ID,
             keys: vec![k("cat"), k("dog")],
-            values: vec![vec![pk("pk_cat1")], vec![pk("pk_dog1"), pk("pk_dog2")]],
+            values: vec![vec![pk("pk_cat1")].into(), vec![pk("pk_dog1"), pk("pk_dog2")].into()],
             next_leaf: Some(200),
         };
         assert!(node.is_leaf());
@@ -736,10 +739,10 @@ mod tests {
             // Node is made "overfull" with `order` key-value pairs (4 for order 4)
             keys: vec![k("apple"), k("banana"), k("cherry"), k("date")],
             values: vec![
-                vec![pk("v_apple")],
-                vec![pk("v_banana")],
-                vec![pk("v_cherry")],
-                vec![pk("v_date")],
+                vec![pk("v_apple")].into(),
+                vec![pk("v_banana")].into(),
+                vec![pk("v_cherry")].into(),
+                vec![pk("v_date")].into(),
             ],
             next_leaf: original_next_leaf_id,
         };
@@ -830,11 +833,11 @@ mod tests {
             // Overfull node with `order` key-value pairs (5 for order 5)
             keys: vec![k("a"), k("b"), k("c"), k("d"), k("e")],
             values: vec![
-                vec![pk("v_a")],
-                vec![pk("v_b")],
-                vec![pk("v_c")],
-                vec![pk("v_d")],
-                vec![pk("v_e")],
+                vec![pk("v_a")].into(),
+                vec![pk("v_b")].into(),
+                vec![pk("v_c")].into(),
+                vec![pk("v_d")].into(),
+                vec![pk("v_e")].into(),
             ],
             next_leaf: None,
         };
@@ -894,7 +897,7 @@ mod tests {
             page_id: 789,
             parent_page_id: Some(101_112),
             keys: vec![k("leaf_key1"), k("leaf_key222")],
-            values: vec![vec![pk("pk1a"), pk("pk1b")], vec![pk("pk2")]],
+            values: vec![vec![pk("pk1a"), pk("pk1b")].into(), vec![pk("pk2")].into()],
             next_leaf: Some(999),
         };
         let bytes = node.to_bytes().unwrap();
@@ -908,7 +911,7 @@ mod tests {
             page_id: 789,
             parent_page_id: None,
             keys: vec![k("leaf_key1"), k("leaf_key222")],
-            values: vec![vec![pk("pk1a"), pk("pk1b")], vec![pk("pk2")]],
+            values: vec![vec![pk("pk1a"), pk("pk1b")].into(), vec![pk("pk2")].into()],
             next_leaf: None,
         };
         let bytes = node.to_bytes().unwrap();

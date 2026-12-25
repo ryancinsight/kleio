@@ -5,7 +5,7 @@
 //! with extensible algorithm implementations.
 
 use super::traversal::TraversalEngine;
-use super::types::NodeId;
+use super::types::{NodeGroups, NodeId};
 use crate::core::common::OxidbError;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap, HashSet, VecDeque};
@@ -22,7 +22,7 @@ pub trait GraphAlgorithms {
     fn degree_centrality(&self) -> Result<HashMap<NodeId, f64>, OxidbError>;
 
     /// Detect communities using simple modularity-based approach
-    fn detect_communities(&self) -> Result<Vec<Vec<NodeId>>, OxidbError>;
+    fn detect_communities(&self) -> Result<NodeGroups, OxidbError>;
 
     /// Check if the graph is connected
     fn is_connected(&self) -> Result<bool, OxidbError>;
@@ -55,7 +55,7 @@ pub trait PathFinding {
         start: NodeId,
         end: NodeId,
         k: usize,
-    ) -> Result<Vec<Vec<NodeId>>, OxidbError>;
+    ) -> Result<NodeGroups, OxidbError>;
 }
 
 /// Priority queue item for Dijkstra's algorithm
@@ -395,7 +395,7 @@ impl CommunityDetector {
     pub fn connected_components<F>(
         all_nodes: Vec<NodeId>,
         get_neighbors: F,
-    ) -> Result<Vec<Vec<NodeId>>, OxidbError>
+    ) -> Result<NodeGroups, OxidbError>
     where
         F: Fn(NodeId) -> Result<Vec<NodeId>, OxidbError>,
     {
@@ -645,7 +645,7 @@ mod tests {
         let components = CommunityDetector::connected_components(all_nodes, get_neighbors).unwrap();
 
         assert_eq!(components.len(), 2);
-        assert!(components.contains(&vec![1, 2]));
-        assert!(components.contains(&vec![3, 4]));
+        assert!(components.contains(&[1, 2]));
+        assert!(components.contains(&[3, 4]));
     }
 }

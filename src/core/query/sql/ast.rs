@@ -146,11 +146,13 @@ pub struct CreateTableStatement {
     pub columns: Vec<ColumnDef>,
 }
 
+use crate::core::query::row_batch::RowBatch;
+
 #[derive(Debug, PartialEq, Clone)]
 pub struct InsertStatement {
     pub table_name: String,
     pub columns: Option<Vec<String>>,
-    pub values: Vec<Vec<AstExpressionValue>>,
+    pub values: RowBatch<AstExpressionValue>,
 }
 
 #[derive(Debug, PartialEq, Clone)]

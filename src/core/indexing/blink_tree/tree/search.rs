@@ -27,7 +27,7 @@ impl BlinkTreeIndex {
                     // Scan through keys in this leaf
                     for (i, key) in keys.iter().enumerate() {
                         if key >= start_key && key <= end_key {
-                            results.push((key.clone(), values[i].clone()));
+                            results.push((key.clone(), values[i].to_primary_keys()));
                         } else if key > end_key {
                             // We've gone past the end range
                             return Ok(results);

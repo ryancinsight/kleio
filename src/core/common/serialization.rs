@@ -47,6 +47,9 @@ pub(crate) fn deserialize_bounded_bytes<R: Read>(
     reader: &mut R,
     max_len: usize,
 ) -> Result<Vec<u8>, OxidbError> {
+    const INITIAL_CHUNK: usize = 64 * 1024;
+    const MAX_CHUNK: usize = 1024 * 1024;
+
     let mut len_bytes = [0u8; 8];
     reader.read_exact(&mut len_bytes)?;
     let len_u64 = u64::from_be_bytes(len_bytes);
@@ -59,11 +62,27 @@ pub(crate) fn deserialize_bounded_bytes<R: Read>(
         )));
     }
     let mut bytes = Vec::new();
-    bytes
-        .try_reserve_exact(len)
-        .map_err(|e| OxidbError::Storage(format!("Cannot reserve bounded byte buffer: {e}")))?;
-    bytes.resize(len, 0);
-    reader.read_exact(&mut bytes)?;
+    if len <= INITIAL_CHUNK {
+        bytes
+            .try_reserve_exact(len)
+            .map_err(|e| OxidbError::Storage(format!("Cannot reserve bounded byte buffer: {e}")))?;
+        bytes.resize(len, 0);
+        reader.read_exact(&mut bytes)?;
+        return Ok(bytes);
+    }
+    let mut remaining = len;
+    let mut chunk = INITIAL_CHUNK;
+    while remaining > 0 {
+        let step = remaining.min(chunk);
+        let offset = bytes.len();
+        bytes
+            .try_reserve(step)
+            .map_err(|e| OxidbError::Storage(format!("Cannot reserve bounded byte buffer: {e}")))?;
+        bytes.resize(offset + step, 0);
+        reader.read_exact(&mut bytes[offset..offset + step])?;
+        remaining -= step;
+        chunk = (chunk * 2).min(MAX_CHUNK);
+    }
     Ok(bytes)
 }
 

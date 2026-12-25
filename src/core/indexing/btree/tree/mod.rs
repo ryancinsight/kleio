@@ -121,7 +121,7 @@ impl BPlusTreeIndex {
         let leaf_node = self.find_leaf_node_path(key, &mut path)?;
         match leaf_node {
             BPlusTreeNode::Leaf { keys, values, .. } => match keys.binary_search(key) {
-                Ok(idx) => Ok(Some(values[idx].clone())),
+                Ok(idx) => Ok(Some(values[idx].to_primary_keys())),
                 Err(_) => Ok(None),
             },
             _ => unreachable!("find_leaf_node_path should always return a Leaf node"),

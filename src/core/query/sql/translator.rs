@@ -248,13 +248,16 @@ fn translate_statement(
             Ok(Command::CreateTable { table_name: create_ast.table_name, columns: command_columns })
         }
         ast::Statement::Insert(insert_ast) => {
-            let mut translated_values_list = Vec::with_capacity(insert_ast.values.len());
-            for row_values_ast in insert_ast.values {
-                let mut translated_row = Vec::with_capacity(row_values_ast.len());
-                for val_ast in row_values_ast {
-                    translated_row.push(translate_expression_value(&val_ast, binder)?);
-                }
-                translated_values_list.push(translated_row);
+            let mut translated_values_list = crate::core::query::row_batch::RowBatch::with_capacity(
+                insert_ast.values.len(),
+                insert_ast.values.cells().len(),
+            );
+            for row_values_ast in &insert_ast.values {
+                translated_values_list.try_push_row(
+                    row_values_ast
+                        .iter()
+                        .map(|val_ast| translate_expression_value(val_ast, binder)),
+                )?;
             }
             Ok(Command::SqlInsert {
                 table_name: insert_ast.table_name,

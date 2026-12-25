@@ -14,7 +14,7 @@ struct JsonQueryResult {
     message: String,
     rows_affected: Option<u64>,
     columns: Option<Vec<String>>,
-    rows: Option<Vec<Vec<serde_json::Value>>>,
+    rows: Option<Vec<serde_json::Value>>,
 }
 
 #[cfg(target_arch = "wasm32")]
@@ -53,61 +53,63 @@ impl WasmDatabase {
                 rows: None,
             },
             QueryResult::Data(data) => {
-                let json_rows: Vec<Vec<serde_json::Value>> = data
+                let json_rows: Vec<serde_json::Value> = data
                     .rows
                     .iter()
                     .map(|row| {
-                        (0..data.columns.len())
-                            .map(|i| {
-                                row.get(i)
-                                    .map(|v| {
-                                        // Convert Value to serde_json::Value
-                                        match v {
-                                            crate::core::common::types::Value::Null => {
-                                                serde_json::Value::Null
+                        serde_json::Value::Array(
+                            (0..data.columns.len())
+                                .map(|i| {
+                                    row.get(i)
+                                        .map(|v| {
+                                            // Convert Value to serde_json::Value
+                                            match v {
+                                                crate::core::common::types::Value::Null => {
+                                                    serde_json::Value::Null
+                                                }
+                                                crate::core::common::types::Value::Boolean(b) => {
+                                                    serde_json::Value::Bool(*b)
+                                                }
+                                                crate::core::common::types::Value::Integer(i) => {
+                                                    serde_json::Value::Number(
+                                                        serde_json::Number::from(*i),
+                                                    )
+                                                }
+                                                crate::core::common::types::Value::Float(f) => {
+                                                    serde_json::Number::from_f64(*f)
+                                                        .map(serde_json::Value::Number)
+                                                        .unwrap_or(serde_json::Value::Null)
+                                                }
+                                                crate::core::common::types::Value::Decimal(d) => {
+                                                    // Preserve scale and digits beyond JS integer precision.
+                                                    serde_json::Value::String(d.to_string())
+                                                }
+                                                crate::core::common::types::Value::Text(s) => {
+                                                    serde_json::Value::String(s.clone())
+                                                }
+                                                crate::core::common::types::Value::Blob(b) => {
+                                                    serde_json::Value::String(
+                                                        crate::core::common::hex::encode(b),
+                                                    )
+                                                }
+                                                crate::core::common::types::Value::Vector(v) => {
+                                                    // Convert vector to array of numbers
+                                                    let vec_values: Vec<serde_json::Value> = v
+                                                        .iter()
+                                                        .map(|f| {
+                                                            serde_json::Number::from_f64(*f as f64)
+                                                                .map(serde_json::Value::Number)
+                                                                .unwrap_or(serde_json::Value::Null)
+                                                        })
+                                                        .collect();
+                                                    serde_json::Value::Array(vec_values)
+                                                }
                                             }
-                                            crate::core::common::types::Value::Boolean(b) => {
-                                                serde_json::Value::Bool(*b)
-                                            }
-                                            crate::core::common::types::Value::Integer(i) => {
-                                                serde_json::Value::Number(serde_json::Number::from(
-                                                    *i,
-                                                ))
-                                            }
-                                            crate::core::common::types::Value::Float(f) => {
-                                                serde_json::Number::from_f64(*f)
-                                                    .map(serde_json::Value::Number)
-                                                    .unwrap_or(serde_json::Value::Null)
-                                            }
-                                            crate::core::common::types::Value::Decimal(d) => {
-                                                // Preserve scale and digits beyond JS integer precision.
-                                                serde_json::Value::String(d.to_string())
-                                            }
-                                            crate::core::common::types::Value::Text(s) => {
-                                                serde_json::Value::String(s.clone())
-                                            }
-                                            crate::core::common::types::Value::Blob(b) => {
-                                                serde_json::Value::String(
-                                                    crate::core::common::hex::encode(b),
-                                                )
-                                            }
-                                            crate::core::common::types::Value::Vector(v) => {
-                                                // Convert vector to array of numbers
-                                                let vec_values: Vec<serde_json::Value> = v
-                                                    .iter()
-                                                    .map(|f| {
-                                                        serde_json::Number::from_f64(*f as f64)
-                                                            .map(serde_json::Value::Number)
-                                                            .unwrap_or(serde_json::Value::Null)
-                                                    })
-                                                    .collect();
-                                                serde_json::Value::Array(vec_values)
-                                            }
-                                        }
-                                    })
-                                    .unwrap_or(serde_json::Value::Null)
-                            })
-                            .collect()
+                                        })
+                                        .unwrap_or(serde_json::Value::Null)
+                                })
+                                .collect(),
+                        )
                     })
                     .collect();
 

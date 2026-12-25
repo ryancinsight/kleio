@@ -225,6 +225,72 @@ impl GraphData {
     }
 }
 
+/// Flat CSR-backed collection of node groups (connected components, communities, or paths).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NodeGroups {
+    nodes: Vec<NodeId>,
+    offsets: Vec<usize>,
+}
+
+impl Default for NodeGroups {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl NodeGroups {
+    /// Create an empty group collection.
+    #[must_use]
+    pub fn new() -> Self {
+        Self { nodes: Vec::new(), offsets: vec![0] }
+    }
+
+    /// Append a node group into the contiguous backing buffer.
+    pub fn push_group(&mut self, group: &[NodeId]) {
+        self.nodes.extend_from_slice(group);
+        self.offsets.push(self.nodes.len());
+    }
+
+    /// Number of stored node groups.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.offsets.len().saturating_sub(1)
+    }
+
+    /// Whether no groups are stored.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Borrow group `index` as a contiguous slice.
+    #[must_use]
+    pub fn get(&self, index: usize) -> Option<&[NodeId]> {
+        let start = *self.offsets.get(index)?;
+        let end = *self.offsets.get(index + 1)?;
+        Some(&self.nodes[start..end])
+    }
+
+    /// Iterate over all stored node groups.
+    pub fn iter(&self) -> impl Iterator<Item = &[NodeId]> {
+        self.offsets.windows(2).map(|w| &self.nodes[w[0]..w[1]])
+    }
+
+    /// Whether any stored group equals `group`.
+    #[must_use]
+    pub fn contains(&self, group: &[NodeId]) -> bool {
+        self.iter().any(|candidate| candidate == group)
+    }
+}
+
+impl std::ops::Index<usize> for NodeGroups {
+    type Output = [NodeId];
+
+    fn index(&self, index: usize) -> &Self::Output {
+        self.get(index).expect("node group index out of bounds")
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

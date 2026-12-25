@@ -3,6 +3,7 @@ use crate::core::indexing::blink_tree::error::BlinkTreeError;
 use crate::core::indexing::blink_tree::node::{
     BlinkTreeNode, InsertValue, KeyType, PageId, PrimaryKey,
 };
+use crate::core::indexing::primary_keys::PrimaryKeyList;
 
 impl BlinkTreeIndex {
     /// Insert a key-value pair into the Blink tree
@@ -83,7 +84,7 @@ impl BlinkTreeIndex {
             for (i, existing_key) in keys.iter().enumerate() {
                 if existing_key == &key {
                     // Key exists, add to the primary key list
-                    values[i].push(value);
+                    values[i].push(&value);
                     self.write_node(&leaf_node)?;
                     return Ok(());
                 }
@@ -183,14 +184,14 @@ impl BlinkTreeIndex {
                         break;
                     } else if &key == existing_key {
                         // Key exists, just add to values
-                        values[i].push(value);
+                        values[i].push(&value);
                         return Ok(());
                     }
                 }
 
                 // Insert the new key-value pair
                 keys.insert(insert_pos, key);
-                values.insert(insert_pos, vec![value]);
+                values.insert(insert_pos, PrimaryKeyList::from_single(&value));
                 Ok(())
             }
             _ => Err(BlinkTreeError::UnexpectedNodeType),
