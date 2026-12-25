@@ -60,7 +60,7 @@ fn issue_142_value_i64_f64_boundary_ordering() {
         (Value::Integer(i64::MAX), Value::Float(two_pow_63), Ordering::Less),
         (Value::Float(two_pow_63), Value::Integer(i64::MAX), Ordering::Greater),
         (Value::Integer(i64::MAX), Value::Float(below_two_pow_63), Ordering::Greater),
-        (Value::Integer(i64::MIN), Value::Float(neg_two_pow_63), Ordering::Equal),
+        (Value::Integer(i64::MIN), Value::Float(neg_two_pow_63), Ordering::Less),
         (Value::Integer(i64::MIN), Value::Float(neg_two_pow_63 - 2048.0), Ordering::Greater),
         (Value::Integer((1_i64 << 53) + 1), Value::Float((1_i64 << 53) as f64), Ordering::Greater),
         (Value::Float((1_i64 << 53) as f64), Value::Integer((1_i64 << 53) + 1), Ordering::Less),

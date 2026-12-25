@@ -241,3 +241,18 @@ fn verify_imported_tables(
     }
     Ok(())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn migration_comparison_preserves_numeric_storage_types() {
+        let integer = [Value::Integer(1024)];
+        let float = [Value::Float(1024.0)];
+        assert!(exact_values_equal(&integer, &integer));
+        assert!(exact_values_equal(&float, &float));
+        assert!(!exact_values_equal(&integer, &float));
+        assert!(!exact_values_equal(&float, &integer));
+    }
+}

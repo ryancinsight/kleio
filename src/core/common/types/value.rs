@@ -6,6 +6,12 @@ use std::cmp::Ordering; // Required for Ordering::Equal
 /// This enum encompasses all the data types that the database can handle,
 /// including integers, floating-point numbers, text, booleans, binary data,
 /// vectors for similarity search, and null values.
+///
+/// Equality preserves the variant (and IEEE equality for floats and vectors).
+/// Mixed integer/float ordering compares their exact numerical values, breaking
+/// ties with integer before float so ordering equality agrees with value equality.
+/// Unequal vectors and other incompatible types are unordered. SQL predicates
+/// implement their own numeric coercion rather than this representation order.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Value {
     /// A 64-bit signed integer value
@@ -98,27 +104,25 @@ pub(crate) fn cmp_unsigned_float(a: u64, b: f64) -> Option<Ordering> {
 }
 
 impl PartialOrd for Value {
-    /// Implements partial comparison for Value types.
-    ///
-    /// When comparing integers with floats, this implementation uses robust
-    /// precision-aware comparison that correctly handles large integers that
-    /// cannot be precisely represented as f64. This prevents incorrect query
-    /// results that could occur with naive casting approaches.
+    /// Compare exact numerical values before representation for mixed numerics.
+    /// The tie-break preserves variant-specific equality without losing precision
+    /// at integer boundaries; NaN remains unordered.
     fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
         match (self, other) {
             (Self::Integer(a), Self::Integer(b)) => a.partial_cmp(b),
             (Self::Float(a), Self::Float(b)) => a.partial_cmp(b),
-            // Exact comparison for Integer vs Float
-            (Self::Integer(a), Self::Float(b)) => cmp_signed_float(*a, *b),
-            // Exact comparison for Float vs Integer
-            (Self::Float(a), Self::Integer(b)) => cmp_signed_float(*b, *a).map(Ordering::reverse),
+            (Self::Integer(a), Self::Float(b)) => {
+                cmp_signed_float(*a, *b).map(|order| order.then(Ordering::Less))
+            }
+            (Self::Float(a), Self::Integer(b)) => {
+                cmp_signed_float(*b, *a).map(|order| order.reverse().then(Ordering::Greater))
+            }
             (Self::Decimal(a), Self::Decimal(b)) => a.partial_cmp(b),
             (Self::Text(a), Self::Text(b)) => a.partial_cmp(b),
             (Self::Boolean(a), Self::Boolean(b)) => a.partial_cmp(b),
             (Self::Blob(a), Self::Blob(b)) => a.partial_cmp(b),
-            // Vector comparison is not straightforward (e.g., lexicographical, magnitude)
-            // For now, vectors are not comparable for ordering purposes
-            (Self::Vector(_), Self::Vector(_)) => None,
+            // Equal vectors must compare equal; similarity is not a total order.
+            (Self::Vector(a), Self::Vector(b)) => (a == b).then_some(Ordering::Equal),
             (Self::Null, Self::Null) => Some(Ordering::Equal),
             // All other combinations are non-compatible
             _ => None,
@@ -201,8 +205,9 @@ mod tests {
         let precise_int = Value::Integer(1024);
         let precise_float = Value::Float(1024.0);
 
-        assert_eq!(precise_int.partial_cmp(&precise_float), Some(Ordering::Equal));
-        assert_eq!(precise_float.partial_cmp(&precise_int), Some(Ordering::Equal));
+        assert_ne!(precise_int, precise_float);
+        assert_eq!(precise_int.partial_cmp(&precise_float), Some(Ordering::Less));
+        assert_eq!(precise_float.partial_cmp(&precise_int), Some(Ordering::Greater));
 
         let precise_float_larger = Value::Float(1024.1);
         assert_eq!(precise_int.partial_cmp(&precise_float_larger), Some(Ordering::Less));

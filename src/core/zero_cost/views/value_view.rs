@@ -16,7 +16,7 @@ pub type BytesView<'a> = Cow<'a, [u8]>;
 ///
 /// Provides efficient access to value data without copying for scalar types
 /// and with minimal copying for complex types using Cow.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum ValueView<'a> {
     Integer(i64),
     Float(f64),
@@ -187,21 +187,6 @@ impl<'a> ValueView<'a> {
     #[inline]
     pub const fn is_text(&self) -> bool {
         matches!(self, ValueView::Text(_))
-    }
-}
-
-impl<'a> PartialEq for ValueView<'a> {
-    fn eq(&self, other: &Self) -> bool {
-        match (self, other) {
-            (ValueView::Integer(a), ValueView::Integer(b)) => a == b,
-            (ValueView::Float(a), ValueView::Float(b)) => a == b,
-            (ValueView::Text(a), ValueView::Text(b)) => a == b,
-            (ValueView::Boolean(a), ValueView::Boolean(b)) => a == b,
-            (ValueView::Blob(a), ValueView::Blob(b)) => a == b,
-            (ValueView::Vector(a), ValueView::Vector(b)) => a == b,
-            (ValueView::Null, ValueView::Null) => true,
-            _ => false,
-        }
     }
 }
 
