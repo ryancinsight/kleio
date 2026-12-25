@@ -139,7 +139,7 @@ impl BufferPoolManager {
         ownership.try_lock().map_err(|error| admission_error("ownership", error))
     }
 
-    // Borrow just the token for resident operations. Keep its guard through
+    // Borrow only the token for resident operations. Hold its guard through
     // pin publication so handoff cannot race the epoch check.
     fn lock_active(
         ownership: Option<&Arc<Mutex<BufferPoolOwnership>>>,

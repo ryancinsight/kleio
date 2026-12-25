@@ -209,32 +209,22 @@ fn issue_143_select_star_comma_aggregates_aliases_and_stoplist() {
     };
     assert_eq!(aliased.from_clause.alias.as_deref(), Some("u"));
 
-    // 4. Preserve #87 tokenizer behavior: <> stays separate tokens.
-    let mut tok = Tokenizer::new("a <> b");
-    let tokens = tok.tokenize().unwrap();
-    assert_eq!(
-        tokens,
-        vec![
-            Token::Identifier("a".into()),
-            Token::Operator("<".into()),
-            Token::Operator(">".into()),
-            Token::Identifier("b".into()),
-            Token::EOF,
-        ]
-    );
+    // 4. Reconciled per #147 (building on #87): adjacent <> tokenizes as a single inequality operator.
+    let tokens = Tokenizer::new("a <> b").tokenize().unwrap();
+    assert_eq!(tokens.len(), 4);
+    assert_eq!(tokens[1], Token::Operator("<>".into()));
 
-    // 5. Preserve #86 unsupported SELECT rejections at execution time.
+    // 5. Reconciled per #148: mixed wildcard and COUNT(*) execute; invalid qualifier still fails.
     let dir = tempfile::tempdir().unwrap();
     let mut db = Connection::open(dir.path().join("legacy.db")).unwrap();
     db.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name TEXT)").unwrap();
-    assert!(matches!(
-        db.query("SELECT *, name FROM users"),
-        Err(OxidbError::NotImplemented { .. })
-    ));
-    assert!(matches!(
-        db.query("SELECT COUNT(*) AS total FROM users"),
-        Err(OxidbError::NotImplemented { .. })
-    ));
+    db.execute("INSERT INTO users VALUES (1, 'Ada')").unwrap();
+    let mixed = db.query_all("SELECT *, name FROM users").unwrap();
+    assert_eq!(mixed[0].values.len(), 3);
+    assert_eq!(mixed[0].values[2], Value::Text("Ada".into()));
+    let cnt = db.query_all("SELECT COUNT(*) AS total FROM users").unwrap();
+    assert_eq!(cnt[0].values, vec![Value::Integer(1)]);
+    assert!(matches!(db.query("SELECT wrong.* FROM users"), Err(OxidbError::InvalidInput { .. })));
 }
 
 #[test]

@@ -8,4 +8,14 @@ pub enum ColumnType {
     Vector(Option<usize>), // Represents a vector of floats, optional dimension
     Null,
     Decimal(super::DecimalType),
+    Varchar(u32),
+    Date,
+    Time,
+    Timestamp,
+    TimestampTz,
+    Interval,
+    Uuid,
+    Json,
+    Jsonb,
+    Numeric,
 }

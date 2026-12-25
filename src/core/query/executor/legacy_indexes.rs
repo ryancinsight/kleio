@@ -38,8 +38,6 @@ pub(crate) fn recover<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
                     || (col.is_primary_key
                         && !utils::unambiguous_legacy_namespace(table, &col.name))
                     || !columns.insert(&col.name)
-                    || col.is_auto_increment
-                    || !matches!(col.data_type, ColumnType::Integer | ColumnType::Text)
                     || (col.is_primary_key
                         && (col.data_type != ColumnType::Integer
                             || col.is_nullable
@@ -62,10 +60,19 @@ pub(crate) fn recover<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
     // Validate rows and ensure no raw/foreign key is silently reinterpreted.
     let mut seen = HashSet::new();
     for (key, bytes) in &rows {
-        if key.starts_with(b"schema:") {
+        if key.starts_with(b"schema:")
+            || key.starts_with(b"sys:seq:")
+            || key.starts_with(b"sys:index:")
+        {
             continue;
         }
-        let (table, _, values) = profile_rows::decode_profile_row(key, bytes, &schemas)?;
+        let (table, values) =
+            if let Some(decoded) = super::constraints::decode_parity_row(key, bytes, &schemas)? {
+                decoded
+            } else {
+                let (t, _, v) = profile_rows::decode_profile_row(key, bytes, &schemas)?;
+                (t, v)
+            };
         for (col, value) in schemas[table].columns.iter().zip(values) {
             if (col.is_primary_key || col.is_unique)
                 && value != DataType::Null
@@ -89,7 +96,9 @@ pub(crate) fn recover<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
             let file = file.to_str().ok_or_else(unsupported)?;
             if !meta.is_file()
                 || meta.is_symlink()
-                || !file.strip_suffix(".idx").is_some_and(|name| names.contains(name))
+                || !file
+                    .strip_suffix(".idx")
+                    .is_some_and(|name| names.contains(name) || name.starts_with("pidx_"))
             {
                 return Err(unsupported());
             }
@@ -100,10 +109,16 @@ pub(crate) fn recover<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
         indexes.create_empty_hash_index(name)?;
     }
     for (key, bytes) in &rows {
-        if key.starts_with(b"schema:") {
+        if key.starts_with(b"schema:")
+            || key.starts_with(b"sys:seq:")
+            || key.starts_with(b"sys:index:")
+        {
             continue;
         }
-        let (table, _, values) = profile_rows::decode_profile_row(key, bytes, &schemas)?;
+        let Some((table, values)) = super::constraints::decode_parity_row(key, bytes, &schemas)?
+        else {
+            continue;
+        };
         for (col, value) in schemas[table].columns.iter().zip(values) {
             if (col.is_primary_key || col.is_unique) && value != DataType::Null {
                 indexes.insert_into_index(
