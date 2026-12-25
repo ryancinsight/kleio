@@ -29,6 +29,34 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     out
 }
 
+#[cfg(unix)]
+fn directory_alias(target: &Path, alias: &Path) {
+    std::os::unix::fs::symlink(target, alias).unwrap();
+}
+
+#[cfg(windows)]
+fn directory_alias(target: &Path, alias: &Path) {
+    if std::os::windows::fs::symlink_dir(target, alias).is_ok() {
+        return;
+    }
+    // A junction does not require the symlink privilege of Windows hosted CI.
+    let output = std::process::Command::new("powershell.exe")
+        .args(["-NoProfile", "-NonInteractive", "-Command", "$ErrorActionPreference='Stop'; New-Item -ItemType Junction -Path $env:KLEIO_TEST_LINK -Target $env:KLEIO_TEST_TARGET | Out-Null"])
+        .env("KLEIO_TEST_LINK", alias)
+        .env("KLEIO_TEST_TARGET", target)
+        .output().unwrap();
+    assert!(output.status.success(), "{:?}", String::from_utf8_lossy(&output.stderr));
+}
+
+#[cfg(unix)]
+fn remove_directory_alias(alias: &Path) {
+    std::fs::remove_file(alias).unwrap();
+}
+#[cfg(windows)]
+fn remove_directory_alias(alias: &Path) {
+    std::fs::remove_dir(alias).unwrap();
+}
+
 fn open_profile(version: u8, path: &Path) -> Connection {
     match version {
         1 => Connection::open_transactional(path),
@@ -138,6 +166,33 @@ fn checkpoint_remnant_excludes_legacy_and_nested_import_then_restores_exactly() 
             )
             .is_err());
             assert_eq!(snapshot(&path), damaged);
+            #[cfg(any(unix, windows))]
+            {
+                // Check both the damaged root itself and an alias whose
+                // canonical ancestors (rather than lexical ones) expose it.
+                for target in [path.clone(), path.join("indexes")] {
+                    let alias = dir.path().join("damaged-alias");
+                    directory_alias(&target, &alias);
+                    let legacy = Connection::open(alias.join("alias-child/rows.db"));
+                    let reviewed = Connection::migrate_reviewed_legacy_snapshot(
+                        &reviewed_file,
+                        &alias.join("alias-import"),
+                    );
+                    let vendor = Connection::migrate_vendor_logical_v1(
+                        include_bytes!("fixtures/logical-migration/v1/import-manifest.json"),
+                        include_bytes!("fixtures/logical-migration/v1/projection.expected.tsv"),
+                        &alias.join("alias-vendor"),
+                    );
+                    remove_directory_alias(&alias);
+                    assert!(legacy.is_err());
+                    assert!(reviewed.is_err());
+                    assert!(vendor.is_err());
+                    assert!(!target.join("alias-child").exists());
+                    assert!(!target.join("alias-import").exists());
+                    assert!(!target.join("alias-vendor").exists());
+                    assert_eq!(snapshot(&path), damaged);
+                }
+            }
             assert_eq!(fs::read(&reviewed_file).unwrap(), reviewed_bytes);
             assert_eq!(fs::read(&wal).unwrap(), wal_bytes);
             assert_eq!(fs::read(&manifest).unwrap(), manifest_bytes);
