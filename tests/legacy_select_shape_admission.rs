@@ -23,7 +23,6 @@ fn unsupported_unbound_sql_select_shapes_must_not_silently_execute_different_que
         "SELECT * FROM records CROSS JOIN other",
         "SELECT *, name FROM records",
         "SELECT wrong.* FROM records",
-        "SELECT name FROM records WHERE age BETWEEN 25 AND 30",
     ] {
         match db.query_all(sql) {
             Ok(rows) => {

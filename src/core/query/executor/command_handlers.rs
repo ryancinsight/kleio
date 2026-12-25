@@ -243,6 +243,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
             let primary =
                 schema.columns.iter().find(|col| col.is_primary_key).ok_or_else(unsupported)?;
             match condition {
+                Some(_) if self.sql_parity_profile => Ok(()),
                 Some(SqlConditionTree::Comparison(c))
                     if c.column == primary.name && c.operator == "=" =>
                 {
@@ -430,21 +431,27 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
     }
 }
 
-fn contains_sql_decimal(command: &Command) -> bool {
-    use crate::core::common::types::ColumnType;
+fn condition_has_decimal(c: &crate::core::query::commands::SqlConditionTree) -> bool {
     use crate::core::query::commands::{ConditionValue, SqlConditionTree};
     use crate::core::types::DataType;
-    fn condition_has_decimal(c: &SqlConditionTree) -> bool {
-        match c {
-            SqlConditionTree::Comparison(c) => {
-                matches!(c.value, ConditionValue::Literal(DataType::Decimal(_)))
-            }
-            SqlConditionTree::And(a, b) | SqlConditionTree::Or(a, b) => {
-                condition_has_decimal(a) || condition_has_decimal(b)
-            }
-            SqlConditionTree::Not(c) => condition_has_decimal(c),
+    let is_dec = |v: &ConditionValue| matches!(v, ConditionValue::Literal(DataType::Decimal(_)));
+    match c {
+        SqlConditionTree::Comparison(c) => is_dec(&c.value),
+        SqlConditionTree::And(a, b) | SqlConditionTree::Or(a, b) => {
+            condition_has_decimal(a) || condition_has_decimal(b)
         }
+        SqlConditionTree::Not(c) => condition_has_decimal(c),
+        SqlConditionTree::InList { values, .. } => values.iter().any(is_dec),
+        SqlConditionTree::Between { low, high, .. } => is_dec(low) || is_dec(high),
+        SqlConditionTree::Like { pattern, .. } => is_dec(pattern),
+        SqlConditionTree::IsDistinctFrom { left, right, .. } => is_dec(left) || is_dec(right),
+        SqlConditionTree::BooleanLiteral(_) => false,
     }
+}
+
+fn contains_sql_decimal(command: &Command) -> bool {
+    use crate::core::common::types::ColumnType;
+    use crate::core::types::DataType;
     match command {
         Command::CreateTable { columns, .. } => {
             columns.iter().any(|col| matches!(col.data_type, ColumnType::Decimal(_)))

@@ -42,6 +42,7 @@ pub struct QueryExecutor<S: KeyValueStore<Vec<u8>, Vec<u8>>> {
     pub(crate) physical_authority: bool,
     pub(crate) decimal_profile: bool,
     pub(crate) decimal_catalog_mode: bool,
+    pub(crate) sql_parity_profile: bool,
     pub(crate) decimal_catalog: Option<super::decimal_catalog::DecimalCatalog>,
     // Identity of this one leased executor, not a persisted index field.
     decimal_catalog_owner: Option<Arc<()>>,
@@ -59,7 +60,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         let (committed, next) = store.recovered_transactions();
         manager.initialize_physical_epoch(committed, next);
         manager.add_committed_tx_id(TransactionId(0));
-        Self::construct(store, index_base_path, manager, log_manager, false, false, false)
+        Self::construct(store, index_base_path, manager, log_manager, false, false, false, false)
     }
 
     pub(crate) fn new_external(
@@ -80,9 +81,22 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
             true,
             decimal_profile,
             decimal_catalog_mode,
+            false,
         )
     }
 
+    pub(crate) fn new_external_parity(
+        store: S,
+        index_base_path: PathBuf,
+        log_manager: Arc<LogManager>,
+    ) -> Result<Self, OxidbError> {
+        let mut manager = TransactionManager::new_external(log_manager.clone());
+        let (committed, next) = store.recovered_transactions();
+        manager.initialize_physical_epoch(committed, next);
+        Self::construct(store, index_base_path, manager, log_manager, true, true, false, true)
+    }
+
+    #[expect(clippy::too_many_arguments)]
     fn construct(
         mut store: S,
         index_base_path: PathBuf,
@@ -91,6 +105,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         physical_authority: bool,
         decimal_profile: bool,
         decimal_catalog_mode: bool,
+        sql_parity_profile: bool,
     ) -> Result<Self, OxidbError> {
         let recovered = if !physical_authority && store.supports_physical_decisions() {
             let committed = transaction_manager
@@ -131,6 +146,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
             physical_authority,
             decimal_profile,
             decimal_catalog_mode,
+            sql_parity_profile,
             decimal_catalog: None,
             decimal_catalog_owner: decimal_catalog_mode.then(|| Arc::new(())),
         };

@@ -32,6 +32,7 @@ enum ProfileVersion {
     V1,
     V2,
     V3,
+    V4,
 }
 
 impl ProfileVersion {
@@ -40,6 +41,7 @@ impl ProfileVersion {
             Self::V1 => b"KLEIO_SQL_TX_V1\n",
             Self::V2 => b"KLEIO_SQL_TX_V2_DECIMAL\n",
             Self::V3 => b"KLEIO_SQL_TX_V3_DECIMAL_INDEX\n",
+            Self::V4 => b"KLEIO_SQL_TX_V4_SQL\n",
         }
     }
 }
@@ -464,7 +466,9 @@ impl Connection {
         if !self.executor.physical_authority || self.executor.poisoned {
             return Err(rejected("requires a healthy leased writer"));
         }
-        let version = if self.executor.decimal_catalog_mode {
+        let version = if self.executor.sql_parity_profile {
+            ProfileVersion::V4
+        } else if self.executor.decimal_catalog_mode {
             ProfileVersion::V3
         } else if self.executor.decimal_profile {
             ProfileVersion::V2
