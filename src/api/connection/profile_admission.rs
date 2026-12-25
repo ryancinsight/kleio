@@ -169,7 +169,12 @@ pub(super) fn validate_profile_entries(
         has_wal |= name == "rows.db.wal";
         let allowed = (name == "writer.lock" && kind.is_file())
             || (existing
-                && ((name == "manifest" || name == "rows.db.wal") && kind.is_file()
+                && ((name == "manifest"
+                    || name == "rows.db.wal"
+                    || name == "checkpoint.snap"
+                    || name == "checkpoint.snap.tmp"
+                    || name == "rows.db.wal.next")
+                    && kind.is_file()
                     || name == "indexes" && kind.is_dir()));
         if !allowed || kind.is_symlink() {
             return Err(OxidbError::Storage(

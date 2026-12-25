@@ -1,5 +1,7 @@
+mod checkpoint;
 mod decimal_snapshot;
 mod index_catalog;
+pub use checkpoint::CheckpointReceipt;
 pub use decimal_snapshot::DecimalIndexSnapshot;
 mod migration;
 mod vendor_import;
@@ -179,14 +181,17 @@ impl Connection {
         } else {
             // Publish the marker last. An interrupted initialization with
             // a WAL but no manifest must require explicit recovery.
-            OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(path.join("rows.db.wal"))?
-                .sync_all()?;
+            let wal_path = path.join("rows.db.wal");
+            OpenOptions::new().create_new(true).write(true).open(&wal_path)?.sync_all()?;
+            crate::core::storage::engine::implementations::file_storage::fsync::sync_parent_dir(
+                &wal_path,
+            )?;
             let mut file = OpenOptions::new().create_new(true).write(true).open(&manifest)?;
             file.write_all(manifest_bytes)?;
             file.sync_all()?;
+            crate::core::storage::engine::implementations::file_storage::fsync::sync_parent_dir(
+                &manifest,
+            )?;
         }
         let store = SimpleFileKvStore::open_wal_only(&path.join("rows.db"), lease)?;
         let log_manager = Arc::new(LogManager::with_next_lsn(store.recovered_lsn()));
