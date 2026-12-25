@@ -198,9 +198,10 @@ mod tests {
     fn test_parse_sql_create_table() {
         let result = parse_query("CREATE TABLE users (id INTEGER, name TEXT)");
         match result {
-            Ok(Command::CreateTable { table_name, columns }) => {
+            Ok(Command::CreateTable { table_name, columns, if_not_exists }) => {
                 assert_eq!(table_name, "users");
                 assert_eq!(columns.len(), 2);
+                assert!(!if_not_exists);
             }
             _ => panic!("Expected CreateTable command"),
         }

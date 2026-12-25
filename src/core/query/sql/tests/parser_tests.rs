@@ -2202,8 +2202,9 @@ fn test_translate_create_table_with_autoincrement() {
     let command = translate_ast_to_command(ast).unwrap();
 
     match command {
-        Command::CreateTable { table_name, columns } => {
+        Command::CreateTable { table_name, columns, if_not_exists } => {
             assert_eq!(table_name, "users");
+            assert!(!if_not_exists);
             assert_eq!(columns.len(), 2);
 
             // id INTEGER PRIMARY KEY AUTOINCREMENT

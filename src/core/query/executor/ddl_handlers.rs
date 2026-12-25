@@ -16,13 +16,12 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         &mut self,
         table_name: String,
         columns: Vec<crate::core::types::schema::ColumnDef>,
+        if_not_exists: bool,
     ) -> Result<ExecutionResult, OxidbError> {
         let schema_key = Self::schema_key(&table_name); // Use helper from QueryExecutor in mod.rs
 
-        // Check if schema already exists (optional, depends on IF NOT EXISTS behavior)
-        // For now, assume CREATE TABLE should fail if table (schema) already exists.
-        // The get_schema method uses snapshot_id 0 and default committed_ids.
-        if self.get_table_schema(&table_name)?.is_some() {
+        let table_exists = self.get_table_schema(&table_name)?.is_some();
+        if table_exists && !if_not_exists {
             return Err(OxidbError::AlreadyExists { name: format!("Table '{table_name}'") });
         }
 
@@ -34,18 +33,25 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         // The old index naming convention is not injective when identifiers
         // contain underscores. Reject collisions before writing any schema.
         let mut names = std::collections::HashSet::new();
-        let manager = self
-            .index_manager
-            .read()
-            .map_err(|e| OxidbError::LockTimeout(format!("index read: {e}")))?;
         for col in &columns {
-            if !super::utils::unambiguous_legacy_namespace(&table_name, &col.name)
+            if !super::utils::unambiguous_legacy_column(&table_name, &col.name)
+                || (col.is_primary_key
+                    && !super::utils::unambiguous_legacy_namespace(&table_name, &col.name))
                 || !names.insert(&col.name)
             {
                 return Err(OxidbError::ConstraintViolation(
                     "Ambiguous or duplicate SQL identifier".into(),
                 ));
             }
+        }
+        if table_exists {
+            return Ok(ExecutionResult::Success);
+        }
+        let manager = self
+            .index_manager
+            .read()
+            .map_err(|e| OxidbError::LockTimeout(format!("index read: {e}")))?;
+        for col in &columns {
             if (col.is_primary_key || col.is_unique)
                 && manager.get_index(&format!("idx_{table_name}_{}", col.name)).is_some()
             {
@@ -173,6 +179,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         // Resolve every owned row before removing any index or row.
         let primary = schema.columns.iter().find(|col| col.is_primary_key);
         if table_name.contains("_pk_")
+            || table_name.ends_with("_pk")
             || primary.is_some_and(|col| {
                 !super::utils::unambiguous_legacy_namespace(&table_name, &col.name)
             })

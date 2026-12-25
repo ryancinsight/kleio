@@ -245,7 +245,11 @@ fn translate_statement(
                     is_auto_increment,
                 });
             }
-            Ok(Command::CreateTable { table_name: create_ast.table_name, columns: command_columns })
+            Ok(Command::CreateTable {
+                table_name: create_ast.table_name,
+                columns: command_columns,
+                if_not_exists: create_ast.if_not_exists,
+            })
         }
         ast::Statement::Insert(insert_ast) => {
             let mut translated_values_list = crate::core::query::row_batch::RowBatch::with_capacity(

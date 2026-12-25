@@ -228,9 +228,11 @@ impl Decimal {
         self.scale_plus_one.get() - 1
     }
 
-    /// Restricted fixed-point ASCII decimal grammar: optional sign, integer
-    /// digits, optional point followed by digits. Exponents, whitespace,
-    /// Unicode digits and unbounded literals are deliberately unsupported.
+    /// Restricted fixed-point ASCII decimal grammar: optional sign, optional
+    /// integer digits, optional point followed by fractional digits (requiring
+    /// at least one digit overall, and at least one fractional digit after a
+    /// point). Exponents, whitespace, Unicode digits and unbounded literals
+    /// are deliberately unsupported.
     pub fn parse_literal(text: &str) -> Result<Self, DecimalError> {
         if text.is_empty() || text.len() > MAX_LITERAL_BYTES {
             return Err(DecimalError::InvalidLiteral);
@@ -247,7 +249,7 @@ impl Decimal {
         let mut point = false;
         for byte in digits {
             match byte {
-                b'.' if !point && integer_digits != 0 => point = true,
+                b'.' if !point => point = true,
                 b'0'..=b'9' => {
                     coefficient = coefficient
                         .checked_mul(10)
@@ -265,7 +267,7 @@ impl Decimal {
                 _ => return Err(DecimalError::InvalidLiteral),
             }
         }
-        if integer_digits == 0 || (point && scale == 0) {
+        if (point && scale == 0) || (!point && integer_digits == 0) {
             return Err(DecimalError::InvalidLiteral);
         }
         Self::from_coefficient(if negative { -coefficient } else { coefficient }, scale)
