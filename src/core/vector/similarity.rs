@@ -55,7 +55,8 @@ pub fn dot_product(v1: &[f32], v2: &[f32]) -> Result<f32, OxidbError> {
         return Err(OxidbError::VectorDimensionMismatch { dim1: v1.len(), dim2: v2.len() });
     }
 
-    Ok(v1.iter().zip(v2.iter()).map(|(a, b)| a * b).sum())
+    hermes_simd::dot(v1, v2)
+        .map_err(|_| OxidbError::VectorDimensionMismatch { dim1: v1.len(), dim2: v2.len() })
 }
 
 /// Calculates the cosine similarity of two vectors.
@@ -75,8 +76,8 @@ pub fn cosine_similarity(v1: &[f32], v2: &[f32]) -> Result<f32, OxidbError> {
     }
 
     let dot_prod = dot_product(v1, v2)?;
-    let magnitude_v1 = v1.iter().map(|x| x.powi(2)).sum::<f32>().sqrt();
-    let magnitude_v2 = v2.iter().map(|x| x.powi(2)).sum::<f32>().sqrt();
+    let magnitude_v1 = dot_product(v1, v1)?.sqrt();
+    let magnitude_v2 = dot_product(v2, v2)?.sqrt();
 
     if magnitude_v1 == 0.0 || magnitude_v2 == 0.0 {
         return Err(OxidbError::VectorMagnitudeZero);
