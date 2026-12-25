@@ -21,6 +21,7 @@ pub mod delete_execution; // Added delete_execution
 )]
 pub mod executor;
 mod legacy_indexes;
+pub(crate) mod parity_types;
 pub mod planner;
 pub mod processors;
 pub(crate) mod profile_rows;

@@ -8,6 +8,14 @@ pub fn datatype_to_ast_literal(data_type: &DataType) -> Result<AstLiteralValue, 
     match data_type {
         DataType::Integer(i) => Ok(AstLiteralValue::Number(i.to_string())),
         DataType::Decimal(value) => Ok(AstLiteralValue::Decimal(*value)),
+        DataType::Date(d) => Ok(AstLiteralValue::String(d.to_string())),
+        DataType::Time(t) => Ok(AstLiteralValue::String(t.to_string())),
+        DataType::Timestamp(ts) => Ok(AstLiteralValue::String(ts.to_string())),
+        DataType::TimestampTz(ts) => Ok(AstLiteralValue::String(ts.to_string())),
+        DataType::Interval(iv) => Ok(AstLiteralValue::String(iv.to_string())),
+        DataType::Uuid(bytes) => {
+            Ok(AstLiteralValue::String(uuid::Uuid::from_bytes(*bytes).hyphenated().to_string()))
+        }
         DataType::String(s) => Ok(AstLiteralValue::String(s.clone())),
         DataType::Boolean(b) => Ok(AstLiteralValue::Boolean(*b)),
         DataType::Float(f) => Ok(AstLiteralValue::Number(f.0.to_string())), // Consider precision if needed

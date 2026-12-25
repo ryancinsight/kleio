@@ -27,6 +27,13 @@ pub(super) fn order(left: &DataType, right: &DataType, op: &str) -> Result<Order
         (DataType::Float(a), DataType::Float(b)) => Ok(a.cmp(b)),
         (DataType::String(a), DataType::String(b)) => Ok(a.cmp(b)),
         (DataType::Boolean(a), DataType::Boolean(b)) => Ok(a.cmp(b)),
+        (DataType::Date(a), DataType::Date(b)) => Ok(a.cmp(b)),
+        (DataType::Time(a), DataType::Time(b)) => Ok(a.cmp(b)),
+        (DataType::Timestamp(a), DataType::Timestamp(b)) => Ok(a.cmp(b)),
+        (DataType::TimestampTz(a), DataType::TimestampTz(b)) => Ok(a.cmp(b)),
+        (DataType::Interval(a), DataType::Interval(b)) => Ok(a.cmp(b)),
+        (DataType::Uuid(a), DataType::Uuid(b)) => Ok(a.cmp(b)),
+        (DataType::RawBytes(a), DataType::RawBytes(b)) => Ok(a.cmp(b)),
         // OrderedFloat puts NaN after all numbers.
         (DataType::Float(a), DataType::Integer(b)) => {
             Ok(cmp_signed_float(*b, a.0).map_or(Ordering::Greater, Ordering::reverse))

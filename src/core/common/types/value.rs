@@ -23,6 +23,13 @@ pub enum Value {
     /// Represents a null/missing value
     Null,
     Decimal(super::Decimal),
+    Date(super::SqlDate),
+    Time(super::SqlTime),
+    Timestamp(super::SqlTimestamp),
+    TimestampTz(super::SqlTimestampTz),
+    Interval(super::SqlInterval),
+    Uuid([u8; 16]),
+    Json(serde_json::Value),
 }
 
 impl Value {
@@ -48,6 +55,13 @@ impl Value {
             Self::Vector(_) => ColumnType::Vector(None), // Or determine dimension if stored
             Self::Null => ColumnType::Null,
             Self::Decimal(value) => ColumnType::Decimal(value.inferred_type()),
+            Self::Date(_) => ColumnType::Date,
+            Self::Time(_) => ColumnType::Time,
+            Self::Timestamp(_) => ColumnType::Timestamp,
+            Self::TimestampTz(_) => ColumnType::TimestampTz,
+            Self::Interval(_) => ColumnType::Interval,
+            Self::Uuid(_) => ColumnType::Uuid,
+            Self::Json(_) => ColumnType::Jsonb,
         }
     }
 }
@@ -120,6 +134,12 @@ impl PartialOrd for Value {
             // For now, vectors are not comparable for ordering purposes
             (Self::Vector(_), Self::Vector(_)) => None,
             (Self::Null, Self::Null) => Some(Ordering::Equal),
+            (Self::Date(a), Self::Date(b)) => a.partial_cmp(b),
+            (Self::Time(a), Self::Time(b)) => a.partial_cmp(b),
+            (Self::Timestamp(a), Self::Timestamp(b)) => a.partial_cmp(b),
+            (Self::TimestampTz(a), Self::TimestampTz(b)) => a.partial_cmp(b),
+            (Self::Interval(a), Self::Interval(b)) => a.partial_cmp(b),
+            (Self::Uuid(a), Self::Uuid(b)) => a.partial_cmp(b),
             // All other combinations are non-compatible
             _ => None,
         }

@@ -70,7 +70,13 @@ fn data_type_to_value(data_type: crate::core::types::DataType) -> Value {
         DataType::Map(map) => {
             Value::Text(serde_json::to_string(&map.0).unwrap_or_else(|_| "{}".to_string()))
         }
-        DataType::JsonBlob(json) => Value::Text(json.0.to_string()),
+        DataType::JsonBlob(json) => Value::Json(json.0),
+        DataType::Date(d) => Value::Date(d),
+        DataType::Time(t) => Value::Time(t),
+        DataType::Timestamp(ts) => Value::Timestamp(ts),
+        DataType::TimestampTz(ts) => Value::TimestampTz(ts),
+        DataType::Interval(iv) => Value::Interval(iv),
+        DataType::Uuid(u) => Value::Uuid(u),
     }
 }
 

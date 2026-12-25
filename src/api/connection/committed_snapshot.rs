@@ -3,7 +3,7 @@ use crate::api::types::{DataSet, Row};
 use crate::core::common::OxidbError;
 use crate::core::query::executor::{
     decimal_catalog::{validate_observed_catalog, CATALOG_KEY},
-    profile_rows::{collect_profile_schemas_iter, decode_profile_row},
+    profile_rows::{collect_profile_schemas_flags, decode_profile_row},
 };
 use crate::core::storage::engine::implementations::file_storage::{
     checkpoint::{CHECKPOINT_FILE, MAX_CHECKPOINT_BYTES},
@@ -383,7 +383,11 @@ fn visit_profile_rows<T>(
     {
         return Err(rejected("visible row/schema limit exceeded"));
     }
-    let schemas = collect_profile_schemas_iter(rows.clone(), version != ProfileVersion::V1)?;
+    let schemas = collect_profile_schemas_flags(
+        rows.clone(),
+        version != ProfileVersion::V1,
+        version == ProfileVersion::V4,
+    )?;
     if schemas.values().any(|schema| schema.columns.len() > COLUMN_LIMIT) {
         return Err(rejected("column limit exceeded"));
     }

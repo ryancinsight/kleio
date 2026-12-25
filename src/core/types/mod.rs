@@ -96,6 +96,12 @@ pub enum DataType {
     Vector(HashableVectorData), // Added Vector variant
     // Potentially other types like Timestamp, etc. could be added later
     Decimal(crate::core::common::types::Decimal),
+    Date(crate::core::common::types::SqlDate),
+    Time(crate::core::common::types::SqlTime),
+    Timestamp(crate::core::common::types::SqlTimestamp),
+    TimestampTz(crate::core::common::types::SqlTimestampTz),
+    Interval(crate::core::common::types::SqlInterval),
+    Uuid([u8; 16]),
 }
 
 /// An `f64` with a total order: every NaN equals every other and follows all
@@ -591,6 +597,12 @@ impl DataType {
             Self::RawBytes(_) => "RawBytes",
             Self::Vector(_) => "Vector",
             Self::Decimal(_) => "Decimal",
+            Self::Date(_) => "Date",
+            Self::Time(_) => "Time",
+            Self::Timestamp(_) => "Timestamp",
+            Self::TimestampTz(_) => "TimestampTz",
+            Self::Interval(_) => "Interval",
+            Self::Uuid(_) => "Uuid",
         }
     }
 }

@@ -23,10 +23,40 @@ pub(crate) fn validate_profile_schema_mode(
     columns: &[crate::core::types::schema::ColumnDef],
     allow_decimal: bool,
 ) -> Result<(), OxidbError> {
+    validate_profile_schema_flags(name, columns, allow_decimal, false)
+}
+
+pub(crate) fn validate_profile_schema_flags(
+    name: &str,
+    columns: &[crate::core::types::schema::ColumnDef],
+    allow_decimal: bool,
+    allow_parity: bool,
+) -> Result<(), OxidbError> {
     let identifier = |name: &str| {
         !name.is_empty()
             && name.bytes().all(|b| b.is_ascii_alphanumeric())
             && name.as_bytes()[0].is_ascii_alphabetic()
+    };
+    let type_allowed = |kind: &ColumnType| {
+        matches!(kind, ColumnType::Integer | ColumnType::Text)
+            || (allow_decimal && matches!(kind, ColumnType::Decimal(_)))
+            || (allow_parity
+                && matches!(
+                    kind,
+                    ColumnType::Varchar(_)
+                        | ColumnType::Boolean
+                        | ColumnType::Float
+                        | ColumnType::Blob
+                        | ColumnType::Date
+                        | ColumnType::Time
+                        | ColumnType::Timestamp
+                        | ColumnType::TimestampTz
+                        | ColumnType::Interval
+                        | ColumnType::Uuid
+                        | ColumnType::Json
+                        | ColumnType::Jsonb
+                        | ColumnType::Numeric
+                ))
     };
     let mut names = HashSet::new();
     if !identifier(name)
@@ -40,8 +70,7 @@ pub(crate) fn validate_profile_schema_mode(
                 || (col.is_unique && !col.is_primary_key)
                 || (col.is_primary_key
                     && (col.data_type != ColumnType::Integer || col.is_nullable || !col.is_unique))
-                || !(matches!(col.data_type, ColumnType::Integer | ColumnType::Text)
-                    || (allow_decimal && matches!(col.data_type, ColumnType::Decimal(_))))
+                || !type_allowed(&col.data_type)
         })
     {
         return Err(OxidbError::NotImplemented { feature: "Leased profile requires one nonnullable integer primary key and simple alphanumeric identifiers; integer/text payloads (DECIMAL only in the explicitly versioned profile)".into() });
@@ -53,12 +82,7 @@ pub(crate) fn profile_value_matches(kind: &ColumnType, value: &DataType) -> bool
     if let (ColumnType::Decimal(spec), DataType::Decimal(value)) = (kind, value) {
         return spec.validate(*value).is_ok();
     }
-    matches!(
-        (kind, value),
-        (ColumnType::Integer, DataType::Integer(_))
-            | (ColumnType::Text, DataType::String(_))
-            | (_, DataType::Null)
-    )
+    super::parity_types::canonical_parity_value_matches(kind, value)
 }
 
 pub(crate) fn profile_column_value_matches(
@@ -88,6 +112,14 @@ pub(crate) fn collect_profile_schemas_iter<'a>(
     rows: impl Iterator<Item = (&'a [u8], &'a [u8])>,
     allow_decimal: bool,
 ) -> Result<BTreeMap<String, Schema>, OxidbError> {
+    collect_profile_schemas_flags(rows, allow_decimal, false)
+}
+
+pub(crate) fn collect_profile_schemas_flags<'a>(
+    rows: impl Iterator<Item = (&'a [u8], &'a [u8])>,
+    allow_decimal: bool,
+    allow_parity: bool,
+) -> Result<BTreeMap<String, Schema>, OxidbError> {
     let mut schemas = BTreeMap::new();
     for (key, bytes) in rows {
         if let Some(table) = key.strip_prefix(b"schema:") {
@@ -103,7 +135,7 @@ pub(crate) fn collect_profile_schemas_iter<'a>(
                     "Unknown schema metadata in reviewed profile".into(),
                 ));
             }
-            validate_profile_schema_mode(name, &schema.columns, allow_decimal)?;
+            validate_profile_schema_flags(name, &schema.columns, allow_decimal, allow_parity)?;
             if schemas.insert(name.to_owned(), schema).is_some() {
                 return Err(OxidbError::Storage("duplicate schema key".into()));
             }

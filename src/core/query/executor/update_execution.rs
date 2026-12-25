@@ -166,7 +166,9 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
                 column.data_type,
                 crate::core::common::types::ColumnType::Integer
                     | crate::core::common::types::ColumnType::Text
+                    | crate::core::common::types::ColumnType::Varchar(_)
                     | crate::core::common::types::ColumnType::Decimal(_)
+                    | crate::core::common::types::ColumnType::Numeric
             ) && !super::profile_rows::profile_value_matches(&column.data_type, value)
             {
                 return Err(OxidbError::ConstraintViolation(format!(
