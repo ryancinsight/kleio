@@ -316,8 +316,8 @@ impl BPlusTreeIndex {
             }
         }
 
-        let right_node_pid = right_node.get_page_id();
-        self.deallocate_page_id(right_node_pid)?;
+        // Caller (handle_underflow) writes the surviving merged node and then
+        // calls deallocate_page_id once for the retired sibling.
         Ok(())
     }
 }

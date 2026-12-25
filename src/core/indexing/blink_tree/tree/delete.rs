@@ -62,7 +62,11 @@ impl BlinkTreeIndex {
                     if existing_key == key {
                         if let Some(pk_to_remove) = primary_key {
                             // Remove specific primary key
+                            let original_len = values[i].len();
                             values[i].retain(|pk| pk != pk_to_remove.as_slice());
+                            if values[i].len() == original_len {
+                                return Ok(false);
+                            }
 
                             // If no primary keys left, remove the entire entry
                             if values[i].is_empty() {

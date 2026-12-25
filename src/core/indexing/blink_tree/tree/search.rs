@@ -23,7 +23,7 @@ impl BlinkTreeIndex {
             let leaf_node = self.read_node(current_page_id)?;
 
             match &leaf_node {
-                BlinkTreeNode::Leaf { keys, values, right_link, .. } => {
+                BlinkTreeNode::Leaf { keys, values, right_link, high_key, .. } => {
                     // Scan through keys in this leaf
                     for (i, key) in keys.iter().enumerate() {
                         if key >= start_key && key <= end_key {
@@ -34,16 +34,14 @@ impl BlinkTreeIndex {
                         }
                     }
 
-                    // Check if we need to continue to right sibling
+                    // Follow right_link even across empty leaves; stop early only when
+                    // this leaf's inclusive high_key already covers end_key.
                     if let Some(right_page_id) = right_link {
-                        // Check if the right sibling might contain keys in our range
-                        let right_node = self.read_node(*right_page_id)?;
-                        if let BlinkTreeNode::Leaf { keys, .. } = &right_node {
-                            if !keys.is_empty() && keys[0] <= *end_key {
-                                current_page_id = *right_page_id;
-                                continue;
-                            }
+                        if high_key.as_ref().is_some_and(|hk| hk >= end_key) {
+                            break;
                         }
+                        current_page_id = *right_page_id;
+                        continue;
                     }
                     break;
                 }
@@ -55,7 +53,10 @@ impl BlinkTreeIndex {
     }
 
     /// Find the leftmost leaf that might contain the given key
-    fn find_leftmost_leaf_for_key(&self, key: &KeyType) -> Result<super::PageId, BlinkTreeError> {
+    pub(super) fn find_leftmost_leaf_for_key(
+        &self,
+        key: &KeyType,
+    ) -> Result<super::PageId, BlinkTreeError> {
         let mut current_page_id = self.root_page_id;
 
         loop {
@@ -86,14 +87,14 @@ impl BlinkTreeIndex {
                     }
                 }
 
-                // Find the appropriate child
+                // Find the appropriate child (matches inclusive high_key: <= goes left)
                 for (i, key) in keys.iter().enumerate() {
-                    if search_key < key {
+                    if search_key <= key {
                         return Ok(children[i]);
                     }
                 }
 
-                // Key is >= all keys in this node, go to rightmost child
+                // Key is > all keys in this node, go to rightmost child
                 Ok(children[children.len() - 1])
             }
             _ => Err(BlinkTreeError::UnexpectedNodeType),
@@ -107,7 +108,15 @@ impl BlinkTreeIndex {
             return Ok(()); // Empty tree is valid
         }
 
-        self.verify_node_structure(self.root_page_id, None)?;
+        let mut last_at_depth: Vec<(super::PageId, Option<super::PageId>)> = Vec::new();
+        self.verify_node_structure(self.root_page_id, None, 0, &mut last_at_depth)?;
+        for (depth, (page_id, right_link)) in last_at_depth.into_iter().enumerate() {
+            if let Some(target) = right_link {
+                return Err(BlinkTreeError::TreeLogicError(format!(
+                    "Rightmost node {page_id} at depth {depth} has dangling right_link {target}"
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -116,6 +125,8 @@ impl BlinkTreeIndex {
         &self,
         page_id: super::PageId,
         expected_parent: Option<super::PageId>,
+        depth: usize,
+        last_at_depth: &mut Vec<(super::PageId, Option<super::PageId>)>,
     ) -> Result<(), BlinkTreeError> {
         let node = self.read_node(page_id)?;
 
@@ -127,6 +138,19 @@ impl BlinkTreeIndex {
                 expected_parent,
                 node.get_parent_page_id()
             )));
+        }
+
+        // Verify level-order right_link chain (cousins across parents are valid).
+        if depth == last_at_depth.len() {
+            last_at_depth.push((page_id, node.get_right_link()));
+        } else {
+            let (prev_page_id, prev_right_link) = last_at_depth[depth];
+            if prev_right_link != Some(page_id) {
+                return Err(BlinkTreeError::TreeLogicError(format!(
+                    "Node {prev_page_id} at depth {depth} has right_link {prev_right_link:?}, expected Some({page_id})"
+                )));
+            }
+            last_at_depth[depth] = (page_id, node.get_right_link());
         }
 
         match &node {
@@ -161,19 +185,24 @@ impl BlinkTreeIndex {
                     }
                 }
 
-                // Recursively verify children
-                for child_page_id in children {
-                    self.verify_node_structure(*child_page_id, Some(page_id))?;
-                }
-
-                // Verify right link if present
+                // Verify right link target node type if present
                 if let Some(right_page_id) = right_link {
                     let right_node = self.read_node(*right_page_id)?;
-                    if right_node.get_parent_page_id() != expected_parent {
+                    if right_node.is_leaf() {
                         return Err(BlinkTreeError::TreeLogicError(format!(
-                            "Right sibling {right_page_id} has incorrect parent"
+                            "Internal node {page_id} right_link {right_page_id} points to a leaf"
                         )));
                     }
+                }
+
+                // Recursively verify children
+                for child_page_id in children {
+                    self.verify_node_structure(
+                        *child_page_id,
+                        Some(page_id),
+                        depth + 1,
+                        last_at_depth,
+                    )?;
                 }
             }
             BlinkTreeNode::Leaf { keys, values, right_link, high_key, .. } => {
@@ -207,12 +236,12 @@ impl BlinkTreeIndex {
                     }
                 }
 
-                // Verify right link if present
+                // Verify right link target node type if present
                 if let Some(right_page_id) = right_link {
                     let right_node = self.read_node(*right_page_id)?;
-                    if right_node.get_parent_page_id() != expected_parent {
+                    if !right_node.is_leaf() {
                         return Err(BlinkTreeError::TreeLogicError(format!(
-                            "Right sibling {right_page_id} has incorrect parent"
+                            "Leaf node {page_id} right_link {right_page_id} points to an internal node"
                         )));
                     }
                 }

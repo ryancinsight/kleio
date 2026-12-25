@@ -70,22 +70,46 @@ impl BlinkTreeIndex {
     }
 
     /// Insert into a leaf node, handling splits if necessary
-    fn insert_into_leaf(
+    pub(super) fn insert_into_leaf(
         &mut self,
         leaf_page_id: PageId,
         key: KeyType,
         value: PrimaryKey,
-        path: Vec<PageId>,
+        mut path: Vec<PageId>,
     ) -> Result<(), BlinkTreeError> {
-        let mut leaf_node = self.read_node(leaf_page_id)?;
+        let mut current_leaf_id = leaf_page_id;
+        let mut leaf_node = self.read_node(current_leaf_id)?;
 
-        // Check if the key already exists and update it
+        // Follow right links if this leaf is no longer safe for key (concurrent split).
+        while !leaf_node.is_safe_for_key(&key) {
+            if let Some(right_page_id) = leaf_node.get_right_link() {
+                current_leaf_id = right_page_id;
+                leaf_node = self.read_node(current_leaf_id)?;
+            } else {
+                break;
+            }
+        }
+        if current_leaf_id != leaf_page_id {
+            path.clear();
+            let mut cursor_pid = current_leaf_id;
+            let mut parent_opt = leaf_node.get_parent_page_id();
+            path.push(cursor_pid);
+            while let Some(parent_pid) = parent_opt {
+                path.push(parent_pid);
+                cursor_pid = parent_pid;
+                parent_opt = self.read_node(cursor_pid)?.get_parent_page_id();
+            }
+            path.reverse();
+        }
+
+        // Check if the key already exists and deduplicate primary keys.
         if let BlinkTreeNode::Leaf { keys, values, .. } = &mut leaf_node {
             for (i, existing_key) in keys.iter().enumerate() {
                 if existing_key == &key {
-                    // Key exists, add to the primary key list
-                    values[i].push(&value);
-                    self.write_node(&leaf_node)?;
+                    if !values[i].contains(&value) {
+                        values[i].push(&value);
+                        self.write_node(&leaf_node)?;
+                    }
                     return Ok(());
                 }
             }
@@ -183,8 +207,10 @@ impl BlinkTreeIndex {
                         insert_pos = i;
                         break;
                     } else if &key == existing_key {
-                        // Key exists, just add to values
-                        values[i].push(&value);
+                        // Key exists, add primary key if not already present
+                        if !values[i].contains(&value) {
+                            values[i].push(&value);
+                        }
                         return Ok(());
                     }
                 }

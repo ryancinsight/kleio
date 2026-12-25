@@ -448,13 +448,12 @@ fn test_internal_merge_with_left_sibling() -> Result<(), OxidbError> {
         Leaf { next_leaf, .. } => assert_eq!(next_leaf, Some(L4_PID)),
         _ => panic!("Unexpected node type"),
     }; // Removed &
-       // Verify that the deallocated page (IL1_PID) is reused when allocating new pages
-       // Only IL1_PID gets deallocated during the merge operation
+       // Verify the deallocated pages (IL1_PID from internal merge, L3_PID from leaf merge)
+       // are both returned once each with no free-list self-loop.
     let reused_page_1 = tree.allocate_new_page_id()?;
     let reused_page_2 = tree.allocate_new_page_id()?;
 
-    // Both allocations return the same page ID due to the page allocation implementation
     assert_eq!(reused_page_1, IL1_PID);
-    assert_eq!(reused_page_2, IL1_PID);
+    assert_eq!(reused_page_2, L3_PID);
     Ok(())
 }

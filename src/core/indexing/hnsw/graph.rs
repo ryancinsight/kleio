@@ -6,18 +6,23 @@ use super::error::{HnswError, HnswResult};
 use super::node::{DistanceFunction, HnswNode, NodeId, Vector};
 
 /// Priority queue item for distance-based searches
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 pub struct SearchCandidate {
     pub node_id: NodeId,
     pub distance: f32,
+}
+
+impl PartialEq for SearchCandidate {
+    fn eq(&self, other: &Self) -> bool {
+        self.node_id == other.node_id && self.distance.total_cmp(&other.distance).is_eq()
+    }
 }
 
 impl Eq for SearchCandidate {}
 
 impl Ord for SearchCandidate {
     fn cmp(&self, other: &Self) -> Ordering {
-        // Reverse ordering for min-heap behavior (smallest distance first)
-        other.distance.partial_cmp(&self.distance).unwrap_or(Ordering::Equal)
+        other.distance.total_cmp(&self.distance).then_with(|| self.node_id.cmp(&other.node_id))
     }
 }
 
@@ -31,7 +36,7 @@ impl PartialOrd for SearchCandidate {
 #[derive(Debug)]
 pub struct HnswGraph {
     /// All nodes in the graph
-    nodes: HashMap<NodeId, HnswNode>,
+    pub(super) nodes: HashMap<NodeId, HnswNode>,
 
     /// Entry point node ID (highest layer node)
     entry_point: Option<NodeId>,
@@ -43,22 +48,22 @@ pub struct HnswGraph {
     dimension: usize,
 
     /// Maximum connections per layer (M parameter)
-    max_connections: usize,
+    pub(super) max_connections: usize,
 
     /// Maximum connections for layer 0 (`M_L` parameter, typically 2*M)
-    max_connections_layer0: usize,
+    pub(super) max_connections_layer0: usize,
 
     /// Construction parameter (`ef_construction`)
-    ef_construction: usize,
+    pub(super) ef_construction: usize,
 
     /// Distance function to use
-    distance_function: DistanceFunction,
+    pub(super) distance_function: DistanceFunction,
 
     /// Maximum layer level
-    max_layer: usize,
+    pub(super) max_layer: usize,
 
     /// Layer assignment probability multiplier (ml parameter)
-    ml: f64,
+    pub(super) ml: f64,
 }
 
 impl HnswGraph {
@@ -79,8 +84,15 @@ impl HnswGraph {
             ef_construction,
             distance_function,
             max_layer: 0,
-            ml: 1.0 / (2.0_f64).ln(),
+            ml: if max_connections > 1 { 1.0 / (max_connections as f64).ln() } else { 0.0 },
         }
+    }
+
+    pub fn clear(&mut self) {
+        self.nodes.clear();
+        self.entry_point = None;
+        self.next_node_id = 0;
+        self.max_layer = 0;
     }
 
     /// Get the number of nodes in the graph
@@ -134,9 +146,8 @@ impl HnswGraph {
         self.next_node_id = self.next_node_id.saturating_add(1);
 
         let layer = self.random_layer();
-        let mut new_node = HnswNode::new(node_id, vector.clone(), primary_key, layer);
+        let new_node = HnswNode::new(node_id, vector.clone(), primary_key, layer);
 
-        // If this is the first node, make it the entry point
         if self.is_empty() {
             self.entry_point = Some(node_id);
             self.max_layer = layer;
@@ -144,46 +155,35 @@ impl HnswGraph {
             return Ok(node_id);
         }
 
-        // Search for closest nodes starting from top layer
-        let mut current_closest = vec![self.entry_point.unwrap()];
-
-        // Search from top layer down to node's layer + 1
+        let mut current_closest = vec![self.entry_point.ok_or(HnswError::EmptyGraph)?];
         for lc in (layer + 1..=self.max_layer).rev() {
             current_closest = self.search_layer(&vector, &current_closest, 1, lc)?;
         }
 
-        // Insert and connect from node's layer down to 0
+        // Insert before connecting/pruning so neighbor pruning sees this node's vector.
+        self.nodes.insert(node_id, new_node);
         for lc in (0..=layer).rev() {
             let candidates =
                 self.search_layer(&vector, &current_closest, self.ef_construction, lc)?;
-
-            // Select neighbors
             let max_conn = if lc == 0 { self.max_connections_layer0 } else { self.max_connections };
             let neighbors = self.select_neighbors_simple(&vector, &candidates, max_conn)?;
-
-            // Add connections
             for &neighbor_id in &neighbors {
-                new_node.add_connection(lc, neighbor_id);
-
-                // Add bidirectional connection
-                if let Some(neighbor) = self.nodes.get_mut(&neighbor_id) {
-                    neighbor.add_connection(lc, node_id);
-
-                    // Prune connections if needed
+                let connected =
+                    self.nodes.get_mut(&neighbor_id).is_some_and(|n| n.add_connection(lc, node_id));
+                if connected {
+                    if let Some(n) = self.nodes.get_mut(&node_id) {
+                        n.add_connection(lc, neighbor_id);
+                    }
                     self.prune_connections(neighbor_id, lc, max_conn)?;
                 }
             }
-
             current_closest = neighbors;
         }
 
-        // Update entry point if this node is on a higher layer
         if layer > self.max_layer {
             self.entry_point = Some(node_id);
             self.max_layer = layer;
         }
-
-        self.nodes.insert(node_id, new_node);
         Ok(node_id)
     }
 
@@ -288,7 +288,7 @@ impl HnswGraph {
 
         // Convert max-heap to sorted result (closest first)
         let mut result: Vec<_> = w.into_vec();
-        result.sort_by(|a, b| (-a.distance).partial_cmp(&(-b.distance)).unwrap_or(Ordering::Equal));
+        result.sort_by(|a, b| (-a.distance).total_cmp(&(-b.distance)));
 
         Ok(result.into_iter().map(|c| c.node_id).collect())
     }
@@ -310,8 +310,7 @@ impl HnswGraph {
             })
             .collect();
 
-        scored_candidates
-            .sort_by(|a, b| a.distance.partial_cmp(&b.distance).unwrap_or(Ordering::Equal));
+        scored_candidates.sort_by(|a, b| a.distance.total_cmp(&b.distance));
 
         Ok(scored_candidates.into_iter().take(max_neighbors).map(|c| c.node_id).collect())
     }
@@ -366,23 +365,15 @@ impl HnswGraph {
 
     /// Remove a node from the graph
     pub fn remove_node(&mut self, node_id: NodeId) -> HnswResult<bool> {
-        if let Some(node) = self.nodes.remove(&node_id) {
-            // Remove all connections to this node
-            for layer in 0..=node.layer {
-                if let Some(connections) = node.connections_at_layer(layer) {
-                    for &neighbor_id in connections {
-                        if let Some(neighbor) = self.nodes.get_mut(&neighbor_id) {
-                            neighbor.remove_connection(layer, node_id);
-                        }
-                    }
+        if self.nodes.remove(&node_id).is_some() {
+            for neighbor in self.nodes.values_mut() {
+                for connections in &mut neighbor.connections {
+                    connections.remove(&node_id);
                 }
             }
-
-            // Update entry point if necessary
             if self.entry_point == Some(node_id) {
                 self.entry_point = self.find_new_entry_point();
             }
-
             Ok(true)
         } else {
             Ok(false)
