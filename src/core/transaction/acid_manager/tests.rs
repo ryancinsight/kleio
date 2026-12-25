@@ -1,4 +1,5 @@
 use super::*;
+use crate::core::wal::{LogRecord, WalReader};
 use tempfile::NamedTempFile;
 
 #[test]
@@ -141,15 +142,30 @@ fn a_failed_commit_leaves_the_transaction_to_an_abort() {
     assert!(manager.commit_transaction(tx).is_err());
     assert!(manager.commit_transaction(tx).is_err());
     let mut seen = Vec::new();
-    // Its log entry is lost with the failed commit, but the rows are restored.
-    let _ = manager.abort_transaction(tx, |modification| {
+    std::fs::remove_dir(&path).unwrap();
+    let aborted = manager.abort_transaction(tx, |modification| {
         seen.push(modification.clone());
         Ok(())
     });
+    aborted.unwrap();
     assert_eq!(seen, [insert(1)]);
-    std::fs::remove_dir(&path).unwrap();
     let next = manager.begin_transaction(IsolationLevel::ReadCommitted).unwrap();
     manager.acquire_lock(next, "row", LockMode::Exclusive).unwrap();
+    manager.commit_transaction(next).unwrap();
+
+    // The writer still held the commit record. The abort must be the last word on it.
+    let decisions: Vec<_> = WalReader::with_defaults(&path)
+        .iter_records()
+        .unwrap()
+        .filter_map(|record| match record.unwrap() {
+            LogRecord::CommitTransaction { tx_id, .. } => Some((tx_id, true)),
+            LogRecord::AbortTransaction { tx_id, .. } => Some((tx_id, false)),
+            _ => None,
+        })
+        .collect();
+    let last = |id| decisions.iter().rfind(|(tx_id, _)| *tx_id == id).map(|(_, commit)| *commit);
+    assert_eq!(last(tx), Some(false), "{decisions:?}");
+    assert_eq!(last(next), Some(true), "{decisions:?}");
 }
 
 #[test]

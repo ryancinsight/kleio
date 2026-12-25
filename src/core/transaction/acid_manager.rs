@@ -12,7 +12,7 @@ use crate::core::types::TransactionId;
 use crate::core::wal::log_manager::LogManager;
 use crate::core::wal::writer::WalWriter;
 use std::collections::HashMap;
-use std::sync::{Arc, Mutex, RwLock};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 
 /// Transaction decisions, locks and undo lists for a separate storage owner
 pub struct AcidTransactionManager {
@@ -141,7 +141,9 @@ impl AcidTransactionManager {
     ///
     /// # Errors
     /// If the log write fails, the transaction keeps its locks and
-    /// modifications, and only [`Self::abort_transaction`] can end it.
+    /// modifications, and only [`Self::abort_transaction`] can end it. The
+    /// commit record may still reach the log, and the abort record after it
+    /// then decides.
     pub fn commit_transaction(&self, tx_id: TransactionId) -> Result<(), OxidbError> {
         let ending = self.claim(tx_id, &[Phase::Active])?;
         let mut tx_manager = self.transaction_manager.lock().unwrap();
@@ -168,10 +170,10 @@ impl AcidTransactionManager {
         tx_id: TransactionId,
         mut undo: impl FnMut(&Modification) -> Result<(), OxidbError>,
     ) -> Result<(), OxidbError> {
-        let ending = self.claim(tx_id, &[Phase::Active, Phase::MustAbort])?;
-        while let Some(newest) = ending.newest_modification() {
-            undo(&newest)?;
-            ending.drop_newest_modification();
+        let mut ending = self.claim(tx_id, &[Phase::Active, Phase::MustAbort])?;
+        while let Some(newest) = ending.modifications.last() {
+            undo(newest)?;
+            ending.modifications.pop();
         }
         let mut tx_manager = self.transaction_manager.lock().unwrap();
         let logged = tx_manager.abort_transaction_by_id(tx_id);
@@ -181,14 +183,14 @@ impl AcidTransactionManager {
 
     /// Make the caller the only one that ends the transaction.
     fn claim(&self, tx_id: TransactionId, from: &[Phase]) -> Result<Ending<'_>, OxidbError> {
-        self.active_transactions
-            .write()
-            .unwrap()
+        let mut transactions = self.active_transactions.write().unwrap();
+        let metadata = transactions
             .get_mut(&tx_id)
             .filter(|metadata| from.contains(&metadata.phase))
-            .ok_or_else(|| not_active(tx_id))?
-            .phase = Phase::Ending;
-        Ok(Ending { manager: self, tx_id })
+            .ok_or_else(|| not_active(tx_id))?;
+        metadata.phase = Phase::Ending;
+        let modifications = std::mem::take(&mut metadata.modifications);
+        Ok(Ending { manager: self, tx_id, modifications })
     }
 
     fn finish_lock_ownership(&self, tx_id: TransactionId) {
@@ -221,26 +223,16 @@ impl AcidTransactionManager {
     }
 }
 
-/// The right to end one transaction. Dropped early, by an error or a panic, it
-/// leaves the transaction to a later abort.
+/// The right to end one transaction, with the modifications not yet undone.
+/// Dropped early, by an error or a panic, it returns them and leaves the
+/// transaction to a later abort.
 struct Ending<'a> {
     manager: &'a AcidTransactionManager,
     tx_id: TransactionId,
+    modifications: Vec<Modification>,
 }
 
 impl Ending<'_> {
-    fn newest_modification(&self) -> Option<Modification> {
-        let transactions = self.manager.active_transactions.read().unwrap();
-        transactions.get(&self.tx_id)?.modifications.last().cloned()
-    }
-
-    fn drop_newest_modification(&self) {
-        let mut transactions = self.manager.active_transactions.write().unwrap();
-        if let Some(metadata) = transactions.get_mut(&self.tx_id) {
-            metadata.modifications.pop();
-        }
-    }
-
     fn finish(self) {
         self.manager.finish_lock_ownership(self.tx_id);
     }
@@ -248,11 +240,14 @@ impl Ending<'_> {
 
 impl Drop for Ending<'_> {
     fn drop(&mut self) {
+        // This also runs while a panic unwinds, where a second one would abort
+        // the process. The map itself is never left half changed.
+        let mut transactions =
+            self.manager.active_transactions.write().unwrap_or_else(PoisonError::into_inner);
         // After `finish` the transaction is gone and nothing remains to do.
-        if let Some(metadata) =
-            self.manager.active_transactions.write().unwrap().get_mut(&self.tx_id)
-        {
+        if let Some(metadata) = transactions.get_mut(&self.tx_id) {
             metadata.phase = Phase::MustAbort;
+            metadata.modifications = std::mem::take(&mut self.modifications);
         }
     }
 }
