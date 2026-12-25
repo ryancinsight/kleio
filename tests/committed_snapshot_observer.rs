@@ -1,5 +1,5 @@
 use kleio::core::common::types::Decimal;
-use kleio::{CommittedSnapshot, Connection, Value};
+use kleio::{CommittedSnapshot, Connection, QueryResult, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -75,7 +75,7 @@ fn observer_writer_worker() {
     ) else {
         return;
     };
-    assert!(matches!(mode.as_str(), "v1" | "v2" | "v3"));
+    assert!(matches!(mode.as_str(), "v1" | "v2" | "v3" | "v3-growth"));
     let root = std::path::PathBuf::from(path);
     assert!(nonce.starts_with("kleio-observer-") && root.file_name().unwrap() == nonce.as_str());
     assert!(std::fs::symlink_metadata(&root).unwrap().file_type().is_dir());
@@ -88,6 +88,9 @@ fn observer_writer_worker() {
     assert_eq!(root.join("ipc").canonicalize().unwrap(), root.join("ipc"));
     let profile = root.join("profile");
     assert!(!profile.exists());
+    if mode == "v3-growth" {
+        growth_worker(&root, &profile);
+    }
     let mut db = connect(&profile, &mode);
     let kind = if mode == "v1" { "INTEGER" } else { "DECIMAL(20,4)" };
     db.execute(&format!("CREATE TABLE Samples (id INTEGER PRIMARY KEY,amount {kind},memo TEXT)"))
@@ -116,6 +119,44 @@ fn observer_writer_worker() {
     pending(&mut db, &mode, 1, "abandoned", 4);
     stage(&db, &root, "abandon_pending");
     eprintln!("SYNTHETIC OBSERVER WRITER {mode}");
+    std::process::exit(0);
+}
+
+// The public documented admission limit, independent of the implementation constant.
+const OBSERVER_PREFIX_BOUND: u64 = 16 * 1024 * 1024;
+
+fn growth_worker(root: &Path, profile: &Path) -> ! {
+    let mut db = connect(profile, "v3");
+    db.execute("CREATE TABLE sample (id INTEGER PRIMARY KEY, memo TEXT)").unwrap();
+    db.execute("INSERT INTO sample VALUES (1,'seed')").unwrap();
+    stage(&db, root, "growth_before");
+    db.begin_transaction().unwrap();
+    db.execute("UPDATE sample SET memo='committed' WHERE id=1").unwrap();
+    stage(&db, root, "growth_pending");
+    db.commit().unwrap();
+    stage(&db, root, "growth_committed");
+
+    let wal = profile.join("rows.db.wal");
+    let filler = "g".repeat(256 * 1024);
+    let mut updates = 0;
+    while std::fs::metadata(&wal).unwrap().len() <= OBSERVER_PREFIX_BOUND {
+        assert!(updates < 70, "healthy SQL writes did not grow WAL");
+        db.execute_with_params(
+            "UPDATE sample SET memo=? WHERE id=1",
+            &[Value::Text(format!("{updates}:{filler}"))],
+        )
+        .unwrap();
+        updates += 1;
+    }
+    let bytes = std::fs::metadata(&wal).unwrap().len();
+    let refused = db.committed_snapshot_receipt(&KEY).unwrap_err();
+    assert!(refused.to_string().contains("exceeds 16 MiB receipt bound"));
+    assert_eq!(std::fs::metadata(&wal).unwrap().len(), bytes);
+    // Commit after refusal, then abandon another update without destructors.
+    db.execute("UPDATE sample SET memo='latest' WHERE id=1").unwrap();
+    db.begin_transaction().unwrap();
+    db.execute("UPDATE sample SET memo='abandoned' WHERE id=1").unwrap();
+    eprintln!("SYNTHETIC OBSERVER WRITER v3-growth");
     std::process::exit(0);
 }
 
@@ -280,5 +321,71 @@ fn separate_process_observes_exact_acknowledged_prefix_across_all_profiles() {
         let snapshot = CommittedSnapshot::open(&profile, &receipt, &KEY).unwrap();
         assert_eq!(snapshot.transaction(), committed_id);
         assert_snapshot(&snapshot, mode, true);
+    }
+}
+
+fn assert_growth_snapshot(snapshot: &CommittedSnapshot, expected: &str) {
+    assert_eq!(snapshot.tables().len(), 1);
+    let table = snapshot.table("sample").unwrap();
+    assert_eq!(table.columns, ["id", "memo"]);
+    assert_eq!(table.rows.len(), 1);
+    assert_eq!(table.rows[0].values, [Value::Integer(1), Value::Text(expected.into())]);
+}
+
+#[test]
+fn old_bounded_receipts_and_writer_recovery_survive_abrupt_exit_after_wal_growth() {
+    let dir = tempfile::Builder::new().prefix("kleio-observer-").tempdir().unwrap();
+    let root = dir.path();
+    let nonce = root.file_name().unwrap().to_str().unwrap();
+    std::fs::write(root.join("fixture-marker"), nonce.as_bytes()).unwrap();
+    std::fs::create_dir(root.join("ipc")).unwrap();
+    let child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "observer_writer_worker", "--nocapture"])
+        .env("KLEIO_OBSERVER_FIXTURE", root)
+        .env("KLEIO_OBSERVER_NONCE", nonce)
+        .env("KLEIO_OBSERVER_MODE", "v3-growth")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let mut child = OwnedChild(Some(child));
+    let profile = root.join("profile");
+    let mut receipts = Vec::new();
+    for (name, expected) in
+        [("growth_before", "seed"), ("growth_pending", "seed"), ("growth_committed", "committed")]
+    {
+        let path = root.join("ipc").join(format!("{name}.receipt"));
+        child.wait_for_stage(&path);
+        let receipt = std::fs::read(path).unwrap();
+        let snapshot = CommittedSnapshot::open(&profile, &receipt, &KEY).unwrap();
+        assert_growth_snapshot(&snapshot, expected);
+        receipts.push((receipt, expected, snapshot.transaction()));
+        std::fs::write(root.join("ipc").join(format!("{name}.ack")), b"ok").unwrap();
+    }
+    assert_eq!(receipts[0].2, receipts[1].2);
+    assert!(receipts[2].2 > receipts[0].2);
+    let output = child.0.take().unwrap().wait_with_output().unwrap();
+    assert!(output.status.success(), "{output:?}");
+    assert!(String::from_utf8_lossy(&output.stderr).contains("SYNTHETIC OBSERVER WRITER v3-growth"));
+    assert!(std::fs::metadata(profile.join("rows.db.wal")).unwrap().len() > OBSERVER_PREFIX_BOUND);
+    let physical = profile_bytes(&profile);
+    for (receipt, expected, tx) in &receipts {
+        let snapshot = CommittedSnapshot::open(&profile, receipt, &KEY).unwrap();
+        assert_eq!(snapshot.transaction(), *tx);
+        assert_growth_snapshot(&snapshot, expected);
+    }
+    assert_eq!(profile_bytes(&profile), physical);
+    let mut db = connect(&profile, "v3");
+    let QueryResult::Data(rows) = db.query("SELECT id,memo FROM sample WHERE id=1").unwrap() else {
+        panic!("expected committed SQL row");
+    };
+    assert_eq!(rows.rows.len(), 1);
+    assert_eq!(rows.rows[0].values, [Value::Integer(1), Value::Text("latest".into())]);
+    let refused = db.committed_snapshot_receipt(&KEY).unwrap_err();
+    assert!(refused.to_string().contains("exceeds 16 MiB receipt bound"));
+    for (receipt, expected, tx) in &receipts {
+        let snapshot = CommittedSnapshot::open(&profile, receipt, &KEY).unwrap();
+        assert_eq!(snapshot.transaction(), *tx);
+        assert_growth_snapshot(&snapshot, expected);
     }
 }
