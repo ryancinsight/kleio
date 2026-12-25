@@ -59,14 +59,33 @@ pub(crate) fn validate_profile_schema_flags(
                 ))
     };
     let mut names = HashSet::new();
-    if !identifier(name)
-        || columns.iter().filter(|col| col.is_primary_key).count() != 1
+    if !identifier(name) {
+        return Err(OxidbError::NotImplemented {
+            feature: "Leased profile requires simple alphanumeric identifiers".into(),
+        });
+    }
+    if allow_parity {
+        let mut seen = HashSet::new();
+        let bad = columns.iter().any(|col| {
+            !identifier(&col.name) || !seen.insert(&col.name) || !type_allowed(&col.data_type)
+        });
+        if bad || columns.is_empty() {
+            return Err(OxidbError::NotImplemented {
+                feature: "SQL parity profile requires valid column names and types".into(),
+            });
+        }
+        return Ok(());
+    }
+    if columns.iter().filter(|col| col.is_primary_key).count() != 1
         || columns.iter().any(|col| {
             !identifier(&col.name)
                 || (col.is_primary_key
                     && !super::utils::unambiguous_legacy_namespace(name, &col.name))
                 || !names.insert(&col.name)
                 || col.is_auto_increment
+                || col.default_expr.is_some()
+                || col.check_expr.is_some()
+                || col.sequence.is_some()
                 || (col.is_unique && !col.is_primary_key)
                 || (col.is_primary_key
                     && (col.data_type != ColumnType::Integer || col.is_nullable || !col.is_unique))
@@ -130,6 +149,7 @@ pub(crate) fn collect_profile_schemas_flags<'a>(
             // format outside the qualified profile. Struct decoding already
             // rejects duplicate known fields; normalized JSON checks unknown ones.
             if serde_json::from_slice::<serde_json::Value>(bytes)? != serde_json::to_value(&schema)?
+                || (!allow_parity && !schema.constraints.is_empty())
             {
                 return Err(OxidbError::Storage(
                     "Unknown schema metadata in reviewed profile".into(),

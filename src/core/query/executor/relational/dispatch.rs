@@ -31,7 +31,12 @@ pub(crate) fn try_execute_extended_select<
         Ok(t) => t,
         Err(_) => return Ok(None),
     };
-    if !should_route_to_relational(&tokens) {
+    if !executor.sql_parity_profile && !should_route_to_relational(&tokens) {
+        return Ok(None);
+    }
+    if executor.sql_parity_profile
+        && !tokens.first().is_some_and(|l| l.is_kw("SELECT") || l.is_kw("WITH"))
+    {
         return Ok(None);
     }
     let mut cursor = Cursor::new(&tokens);

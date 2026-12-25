@@ -17,6 +17,7 @@ const MAX_JSON_RECURSION_DEPTH: usize = 1000;
 /// Maximum string size for JSON comparison fallback (10KB limit)
 const MAX_JSON_STRING_SIZE: usize = 10_000;
 
+pub mod constraints;
 pub mod schema;
 
 // Re-export the modules for direct access if needed

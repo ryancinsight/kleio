@@ -167,8 +167,50 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
 
     /// Load auto-increment state from storage
     fn load_auto_increment_state(&mut self) -> Result<(), OxidbError> {
-        // This is a placeholder - in a real implementation, this would
-        // read from storage to restore auto-increment counters
+        let committed: std::collections::HashSet<u64> = self
+            .transaction_manager
+            .get_committed_tx_ids_snapshot()
+            .into_iter()
+            .map(|id| id.0)
+            .collect();
+        let rows = self
+            .store
+            .read()
+            .map_err(|e| OxidbError::LockTimeout(format!("store read: {e}")))?
+            .scan_visible(0, &committed)?;
+        let mut schemas = std::collections::BTreeMap::new();
+        for (key, bytes) in &rows {
+            if let Some(rest) = key.strip_prefix(b"schema:") {
+                if let (Ok(name), Ok(schema)) =
+                    (std::str::from_utf8(rest), serde_json::from_slice::<Schema>(bytes))
+                {
+                    schemas.insert(name.to_owned(), schema);
+                }
+            }
+        }
+        for (key, bytes) in &rows {
+            if key.starts_with(b"schema:")
+                || key.starts_with(b"sys:seq:")
+                || key.starts_with(b"sys:index:")
+            {
+                continue;
+            }
+            if let Ok(Some((table, values))) =
+                super::constraints::decode_parity_row(key, bytes, &schemas)
+            {
+                for (col, val) in schemas[table].columns.iter().zip(&values) {
+                    if col.is_auto_increment || col.sequence.is_some() {
+                        if let crate::core::types::DataType::Integer(id) = val {
+                            let k = format!("{table}.{}", col.name);
+                            let cur = self.auto_increment_state.get(&k).copied().unwrap_or(0);
+                            if *id > cur {
+                                self.auto_increment_state.insert(k, *id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -340,6 +382,12 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
             self.sql_parity_profile,
         )?;
         for (table, schema) in &schemas {
+            if self.sql_parity_profile {
+                for col in schema.columns.iter().filter(|c| c.is_primary_key || c.is_unique) {
+                    indexes.create_empty_hash_index(format!("idx_{table}_{}", col.name))?;
+                }
+                continue;
+            }
             let col = schema
                 .columns
                 .iter()
@@ -349,8 +397,37 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         }
         for (key, bytes) in &rows {
             if key.starts_with(b"schema:")
+                || key.starts_with(b"sys:seq:")
+                || key.starts_with(b"sys:index:")
                 || (self.decimal_catalog_mode && key == super::decimal_catalog::CATALOG_KEY)
             {
+                continue;
+            }
+            if self.sql_parity_profile {
+                if let Some((table, values)) =
+                    super::constraints::decode_parity_row(key, bytes, &schemas)?
+                {
+                    let schema = &schemas[table];
+                    for (col, val) in schema.columns.iter().zip(&values) {
+                        if (col.is_primary_key || col.is_unique) && *val != DataType::Null {
+                            indexes.insert_into_index(
+                                &format!("idx_{table}_{}", col.name),
+                                &serialize_data_type(val)?,
+                                key,
+                            )?;
+                        }
+                        if col.sequence.is_some() || col.is_auto_increment {
+                            if let DataType::Integer(id) = val {
+                                let k = format!("{table}.{}", col.name);
+                                let cur = self.auto_increment_state.get(&k).copied().unwrap_or(0);
+                                if *id > cur {
+                                    self.auto_increment_state.insert(k, *id);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
                 continue;
             }
             let (table, pk, _) = decode_profile_row(key, bytes, &schemas)?;
@@ -497,10 +574,6 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         }
         if primary.data_type != ColumnType::Integer
             || !super::profile_rows::profile_value_matches(&column.data_type, value)
-            || schema
-                .columns
-                .iter()
-                .any(|col| !matches!(col.data_type, ColumnType::Integer | ColumnType::Text))
         {
             return Err(OxidbError::NotImplemented {
                 feature: "Secondary UNIQUE requires a canonical integer primary key; migrate the legacy database".into(),

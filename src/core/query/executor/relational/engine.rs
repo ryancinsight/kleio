@@ -264,18 +264,28 @@ fn scan_base_table<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
         .map_err(|e| OxidbError::LockTimeout(format!("store read: {e}")))?
         .scan_visible(snapshot_id, &committed)?;
 
-    let primary = schema.columns.iter().find(|c| c.is_primary_key).map(|c| c.name.as_str());
-    let prefix =
-        primary.map_or_else(|| format!("{table_name}_"), |c| format!("{table_name}_pk_{c}_"));
+    let pk_cols = schema.primary_key_columns();
+    let single_pk = (pk_cols.len() == 1).then(|| pk_cols[0]);
+    let prefix = if pk_cols.len() > 1 {
+        format!("{table_name}_cpk_")
+    } else if let Some(col) = single_pk {
+        format!("{table_name}_pk_{col}_")
+    } else {
+        format!("{table_name}_")
+    };
     let mut rows = Vec::new();
     for (key, bytes) in raw {
-        if key.starts_with(b"schema:") || key.starts_with(b"_schema_") {
+        if key.starts_with(b"schema:")
+            || key.starts_with(b"_schema_")
+            || key.starts_with(b"sys:seq:")
+            || key.starts_with(b"sys:index:")
+        {
             continue;
         }
         let Some(suffix) = key.strip_prefix(prefix.as_bytes()) else {
             continue;
         };
-        if primary.is_none()
+        if pk_cols.is_empty()
             && std::str::from_utf8(suffix)
                 .ok()
                 .and_then(|s| uuid::Uuid::parse_str(s).ok())
@@ -283,7 +293,14 @@ fn scan_base_table<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
         {
             continue;
         }
-        let cells = if executor.sql_parity_profile {
+        let cells = if executor.sql_parity_profile
+            && pk_cols.len() == 1
+            && schema
+                .columns
+                .iter()
+                .find(|c| c.name == pk_cols[0])
+                .is_some_and(|c| c.data_type == crate::core::common::types::ColumnType::Integer)
+        {
             let (_, vals) = super::super::profile_rows::decode_profile_row_for_schema(
                 &key, &bytes, table_name, &schema,
             )?;

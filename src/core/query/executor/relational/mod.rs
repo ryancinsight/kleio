@@ -5,15 +5,15 @@
 //! and scalar expressions with exact `DECIMAL` arithmetic and SQL 3VL.
 
 mod agg;
-mod ast;
+pub(crate) mod ast;
 mod dispatch;
 mod engine;
-mod eval;
+pub(crate) mod eval;
 mod eval_arith;
 mod eval_funcs;
-mod expr_parser;
+pub(crate) mod expr_parser;
 mod expr_types;
-mod lexer;
+pub(crate) mod lexer;
 mod post_ops;
 mod project;
 mod select_parser;

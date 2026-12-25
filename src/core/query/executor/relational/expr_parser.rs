@@ -7,38 +7,38 @@ use crate::core::common::OxidbError;
 
 const MAX_EXPR_DEPTH: usize = 64;
 
-pub(super) struct Cursor<'a> {
-    pub(super) tokens: &'a [Lexeme],
-    pub(super) pos: usize,
-    pub(super) next_question_param: usize,
-    pub(super) saw_question: bool,
-    pub(super) saw_dollar: bool,
+pub(crate) struct Cursor<'a> {
+    pub(crate) tokens: &'a [Lexeme],
+    pub(crate) pos: usize,
+    pub(crate) next_question_param: usize,
+    pub(crate) saw_question: bool,
+    pub(crate) saw_dollar: bool,
 }
 
 impl<'a> Cursor<'a> {
-    pub(super) const fn new(tokens: &'a [Lexeme]) -> Self {
+    pub(crate) const fn new(tokens: &'a [Lexeme]) -> Self {
         Self { tokens, pos: 0, next_question_param: 0, saw_question: false, saw_dollar: false }
     }
 
-    pub(super) fn peek(&self) -> Option<&'a Lexeme> {
+    pub(crate) fn peek(&self) -> Option<&'a Lexeme> {
         self.tokens.get(self.pos)
     }
 
-    pub(super) fn peek_at(&self, offset: usize) -> Option<&'a Lexeme> {
+    pub(crate) fn peek_at(&self, offset: usize) -> Option<&'a Lexeme> {
         self.tokens.get(self.pos + offset)
     }
 
-    pub(super) fn bump(&mut self) -> Option<&'a Lexeme> {
+    pub(crate) fn bump(&mut self) -> Option<&'a Lexeme> {
         let tok = self.tokens.get(self.pos)?;
         self.pos += 1;
         Some(tok)
     }
 
-    pub(super) fn is_kw(&self, kw: &str) -> bool {
+    pub(crate) fn is_kw(&self, kw: &str) -> bool {
         self.peek().is_some_and(|l| l.is_kw(kw))
     }
 
-    pub(super) fn eat_kw(&mut self, kw: &str) -> bool {
+    pub(crate) fn eat_kw(&mut self, kw: &str) -> bool {
         if self.is_kw(kw) {
             self.pos += 1;
             true
@@ -47,7 +47,7 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    pub(super) fn expect_kw(&mut self, kw: &str) -> Result<(), OxidbError> {
+    pub(crate) fn expect_kw(&mut self, kw: &str) -> Result<(), OxidbError> {
         if self.eat_kw(kw) {
             Ok(())
         } else {
@@ -55,7 +55,7 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    pub(super) fn eat_tok(&mut self, expected: &Tok) -> bool {
+    pub(crate) fn eat_tok(&mut self, expected: &Tok) -> bool {
         if self.peek().is_some_and(|l| &l.tok == expected) {
             self.pos += 1;
             true
@@ -64,7 +64,7 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    pub(super) fn expect_tok(&mut self, expected: &Tok, label: &str) -> Result<(), OxidbError> {
+    pub(crate) fn expect_tok(&mut self, expected: &Tok, label: &str) -> Result<(), OxidbError> {
         if self.eat_tok(expected) {
             Ok(())
         } else {
@@ -72,14 +72,14 @@ impl<'a> Cursor<'a> {
         }
     }
 
-    pub(super) fn expect_ident(&mut self) -> Result<String, OxidbError> {
+    pub(crate) fn expect_ident(&mut self) -> Result<String, OxidbError> {
         match self.bump().map(|l| &l.tok) {
             Some(Tok::Word(s) | Tok::QuotedIdent(s)) => Ok(s.clone()),
             _ => Err(OxidbError::SqlParsing("Expected identifier".into())),
         }
     }
 
-    pub(super) fn parse_expr(&mut self) -> Result<ScalarExpr, OxidbError> {
+    pub(crate) fn parse_expr(&mut self) -> Result<ScalarExpr, OxidbError> {
         self.parse_or(0)
     }
 
