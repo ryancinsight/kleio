@@ -45,7 +45,7 @@ impl ProjectionPlan {
         Self { kind }
     }
 
-    fn prepare(indices: Vec<usize>) -> ProjectionKind {
+    fn prepare(indices: &mut Vec<usize>) -> ProjectionKind {
         let max_index = *indices.iter().max().expect("nonempty projection");
         if indices.len() <= u64::BITS as usize {
             // Bounded suffix check on the first actual row only; reuse indices.
@@ -55,14 +55,15 @@ impl ProjectionPlan {
                     last_uses |= 1 << position;
                 }
             }
-            ProjectionKind::Small { indices, last_uses, max_index }
+            ProjectionKind::Small { indices: std::mem::take(indices), last_uses, max_index }
         } else {
+            // Keep pending indices intact until wide allocations succeed.
             let ascending_unique = indices.windows(2).all(|pair| pair[0] < pair[1]);
             let mut seen = HashSet::new();
             let mut columns: Vec<_> = indices
-                .into_iter()
+                .iter()
                 .rev()
-                .map(|index| ProjectedColumn {
+                .map(|&index| ProjectedColumn {
                     index,
                     last_use: ascending_unique || seen.insert(index),
                 })
@@ -98,7 +99,7 @@ impl ProjectionPlan {
                 Ok(vec![tuple.swap_remove(*index)])
             }
             ProjectionKind::Pending(indices) => {
-                self.kind = Self::prepare(std::mem::take(indices));
+                self.kind = Self::prepare(indices);
                 self.project(tuple)
             }
             ProjectionKind::Small { indices, last_uses, max_index } => project_explicit(
