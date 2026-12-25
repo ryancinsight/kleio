@@ -61,6 +61,7 @@ mod tests {
                     is_auto_increment: false,
                 },
             ],
+            if_not_exists: false,
         };
         assert!(matches!(exec.execute_command(create)?, ExecutionResult::Success));
 

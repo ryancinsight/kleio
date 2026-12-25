@@ -387,12 +387,17 @@ impl<'a> Tokenizer<'a> {
                         tokens.push(self.read_identifier_or_keyword(idx, tokens.is_empty())?);
                     }
                     '+' | '-'
-                        if self.signed_literals
-                            && self
-                                .chars
-                                .clone()
-                                .nth(1)
-                                .is_some_and(|(_, next)| next.is_ascii_digit()) =>
+                        if self.signed_literals && {
+                            let mut lookahead = self.chars.clone();
+                            lookahead.next();
+                            match lookahead.next() {
+                                Some((_, next)) if next.is_ascii_digit() => true,
+                                Some((_, '.')) => {
+                                    lookahead.next().is_some_and(|(_, d)| d.is_ascii_digit())
+                                }
+                                _ => false,
+                            }
+                        } =>
                     {
                         tokens.push(self.read_numeric_literal(idx)?);
                     }

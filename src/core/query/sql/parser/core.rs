@@ -31,6 +31,14 @@ impl SqlParser {
         self.tokens.get(self.current)
     }
 
+    pub(super) fn peek_nth(&self, offset: usize) -> Option<&Token> {
+        self.current.checked_add(offset).and_then(|idx| self.tokens.get(idx))
+    }
+
+    pub(super) fn peek_is_identifier(&self) -> bool {
+        matches!(self.peek(), Some(Token::Identifier(_) | Token::Table(_)))
+    }
+
     // Helper to check if the current token is an Identifier with a specific string value (case-insensitive)
     pub(super) fn peek_is_identifier_str(&self, expected_str: &str) -> bool {
         match self.peek() {

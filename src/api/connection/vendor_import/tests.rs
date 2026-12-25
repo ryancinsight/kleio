@@ -308,3 +308,61 @@ fn bounded_projection_handles_empty_table_exact_identifiers_and_nullable_numeric
     .is_err());
     assert!(!absent.exists());
 }
+
+#[test]
+fn write_import_transaction_rolls_back_cleanly_on_preflight_rejections() {
+    use super::super::migration::ReviewedTable;
+    use crate::core::types::{ColumnDef, DataType, Schema};
+    use std::collections::BTreeMap;
+
+    let dir = tempfile::tempdir().unwrap();
+    let staging = dir.path().join("staging");
+    let mut db = Connection::open_decimal_transactional(&staging).unwrap();
+    // Pre-create `ledger` so importing `alpha` then `ledger` hits preflight AlreadyExists
+    // after `alpha` and its row were already written inside BEGIN.
+    db.execute("CREATE TABLE ledger (id INTEGER PRIMARY KEY, amount DECIMAL(20, 4) NOT NULL)")
+        .unwrap();
+    db.execute("INSERT INTO ledger VALUES (99, 1.0000)").unwrap();
+
+    let (_, mut tables) = prepare(MANIFEST, PROJECTION).unwrap();
+    tables.insert(
+        "alpha".into(),
+        ReviewedTable {
+            schema: Schema::new(vec![
+                ColumnDef::primary_key("id".into(), ColumnType::Integer),
+                ColumnDef::new("label".into(), ColumnType::Text, false),
+            ]),
+            rows: BTreeMap::from([(1, vec![DataType::Integer(1), DataType::String("ok".into())])]),
+        },
+    );
+    let err = write_import_transaction(&mut db, &tables, |_| Ok(())).unwrap_err();
+    assert!(
+        matches!(err, OxidbError::AlreadyExists { .. }),
+        "expected clean AlreadyExists (not rollback uncertainty), got {err:?}"
+    );
+    assert!(matches!(db.query_all("SELECT id FROM alpha"), Err(OxidbError::TableNotFound(_))));
+    assert_eq!(db.query_all("SELECT id FROM ledger").unwrap().len(), 1);
+
+    // Explicit NULL into a NOT NULL column on the second row must also fail preflight
+    // without dropping the active transaction, rolling back the first row and table.
+    let mut bad_null = BTreeMap::new();
+    bad_null.insert(
+        "beta".into(),
+        ReviewedTable {
+            schema: Schema::new(vec![
+                ColumnDef::primary_key("id".into(), ColumnType::Integer),
+                ColumnDef::new("label".into(), ColumnType::Text, false),
+            ]),
+            rows: BTreeMap::from([
+                (1, vec![DataType::Integer(1), DataType::String("good".into())]),
+                (2, vec![DataType::Integer(2), DataType::Null]),
+            ]),
+        },
+    );
+    let err = write_import_transaction(&mut db, &bad_null, |_| Ok(())).unwrap_err();
+    assert!(
+        matches!(err, OxidbError::ConstraintViolation(_)),
+        "expected clean ConstraintViolation (not rollback uncertainty), got {err:?}"
+    );
+    assert!(matches!(db.query_all("SELECT id FROM beta"), Err(OxidbError::TableNotFound(_))));
+}
