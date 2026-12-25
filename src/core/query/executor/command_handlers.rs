@@ -50,6 +50,15 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
         {
             return command.process_validated(self, None);
         }
+        if self.physical_authority
+            && matches!(
+                &command,
+                Command::CreateTable { table_name, if_not_exists: true, .. }
+                    if self.get_table_schema(table_name)?.is_some()
+            )
+        {
+            return Ok(ExecutionResult::Success);
+        }
         if !self.physical_authority
             && self.transaction_manager.current_active_transaction_id().is_some_and(|id| id.0 != 0)
             && matches!(command, Command::CreateTable { .. } | Command::DropTable { .. })
@@ -169,7 +178,9 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
             };
         match statement {
             Statement::Insert(insert) => {
-                let schema = self.get_table_schema(&insert.table_name)?.ok_or_else(missing)?;
+                let schema = self
+                    .get_table_schema(&insert.table_name)?
+                    .ok_or_else(|| OxidbError::TableNotFound(insert.table_name.clone()))?;
                 let fields = match &insert.columns {
                     Some(names) => names
                         .iter()
@@ -189,7 +200,9 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
                 }
             }
             Statement::Update(update) => {
-                let schema = self.get_table_schema(&update.source)?.ok_or_else(missing)?;
+                let schema = self
+                    .get_table_schema(&update.source)?
+                    .ok_or_else(|| OxidbError::TableNotFound(update.source.clone()))?;
                 for assignment in &mut update.assignments {
                     let col = schema
                         .columns
@@ -201,12 +214,15 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
                 bind_predicate(&mut update.condition, &schema)?;
             }
             Statement::Select(select) => {
-                let schema =
-                    self.get_table_schema(&select.from_clause.name)?.ok_or_else(missing)?;
+                let schema = self
+                    .get_table_schema(&select.from_clause.name)?
+                    .ok_or_else(|| OxidbError::TableNotFound(select.from_clause.name.clone()))?;
                 bind_predicate(&mut select.condition, &schema)?;
             }
             Statement::Delete(delete) => {
-                let schema = self.get_table_schema(&delete.table_name)?.ok_or_else(missing)?;
+                let schema = self
+                    .get_table_schema(&delete.table_name)?
+                    .ok_or_else(|| OxidbError::TableNotFound(delete.table_name.clone()))?;
                 bind_predicate(&mut delete.condition, &schema)?;
             }
             _ => {}
@@ -214,8 +230,10 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
         Ok(())
     }
     fn validate_transactional_command(&self, command: &Command) -> Result<(), OxidbError> {
-        use super::profile_rows::{profile_value_matches, validate_profile_schema_mode};
-        use crate::core::query::commands::{ConditionValue, SqlConditionTree};
+        use super::profile_rows::{
+            profile_column_value_matches, profile_value_matches, validate_profile_schema_mode,
+        };
+        use crate::core::query::commands::{ConditionValue, SelectColumnSpec, SqlConditionTree};
         use crate::core::types::DataType;
         let unsupported = || OxidbError::NotImplemented {
             feature: "Command is outside transactional profile v1".into(),
@@ -267,11 +285,19 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
             Command::BeginTransaction
             | Command::CommitTransaction
             | Command::RollbackTransaction => Ok(()),
-            Command::CreateTable { table_name, columns } => {
-                validate_profile_schema_mode(table_name, columns, self.decimal_profile)
+            Command::CreateTable { table_name, columns, if_not_exists } => {
+                validate_profile_schema_mode(table_name, columns, self.decimal_profile)?;
+                if !*if_not_exists && self.get_table_schema(table_name)?.is_some() {
+                    return Err(OxidbError::AlreadyExists {
+                        name: format!("Table '{table_name}'"),
+                    });
+                }
+                Ok(())
             }
             Command::SqlInsert { table_name, columns, values } => {
-                let schema = self.get_table_schema(table_name)?.ok_or_else(unsupported)?;
+                let schema = self
+                    .get_table_schema(table_name)?
+                    .ok_or_else(|| OxidbError::TableNotFound(table_name.clone()))?;
                 let fields: Vec<&str> = match columns {
                     Some(columns) => columns.iter().map(String::as_str).collect(),
                     None => schema.columns.iter().map(|col| col.name.as_str()).collect(),
@@ -286,15 +312,21 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
                     schema.columns.iter().find(|col| col.is_primary_key).ok_or_else(unsupported)?;
                 let primary_index =
                     fields.iter().position(|name| *name == primary.name).ok_or_else(unsupported)?;
+                for col in &schema.columns {
+                    if !col.is_nullable && !names.contains(col.name.as_str()) {
+                        return Err(OxidbError::ConstraintViolation(format!(
+                            "NOT NULL constraint failed for column '{}' in table '{table_name}'",
+                            col.name
+                        )));
+                    }
+                }
                 let mut batch_keys = std::collections::HashSet::new();
                 for row in values {
                     if row.len() != fields.len() {
                         return Err(unsupported());
                     }
                     let primary_value = &row[primary_index];
-                    if !profile_value_matches(&primary.data_type, primary_value)
-                        || *primary_value == DataType::Null
-                    {
+                    if !profile_column_value_matches(primary, primary_value) {
                         return Err(unsupported());
                     }
                     let key = super::utils::legacy_sql_primary_key(
@@ -313,7 +345,13 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
                             .iter()
                             .find(|col| col.name == *name)
                             .ok_or_else(unsupported)?;
-                        if !profile_value_matches(&col.data_type, value) {
+                        if !col.is_nullable && *value == DataType::Null {
+                            return Err(OxidbError::ConstraintViolation(format!(
+                                "NOT NULL constraint failed for column '{}' in table '{table_name}'",
+                                col.name
+                            )));
+                        }
+                        if !profile_column_value_matches(col, value) {
                             return Err(unsupported());
                         }
                     }
@@ -321,9 +359,25 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
                 Ok(())
             }
             Command::Select { columns, source, condition, order_by, limit } => {
-                let schema = self.get_table_schema(source)?.ok_or_else(unsupported)?;
+                let schema = self
+                    .get_table_schema(source)?
+                    .ok_or_else(|| OxidbError::TableNotFound(source.clone()))?;
                 if limit.is_some() {
                     return Err(unsupported());
+                }
+                if let SelectColumnSpec::Specific(cols) = columns {
+                    if cols.is_empty() {
+                        return Err(OxidbError::SqlParsing(
+                            "SELECT projection must contain at least one column".into(),
+                        ));
+                    }
+                    for col_name in cols {
+                        if !schema.columns.iter().any(|col| col.name == *col_name) {
+                            return Err(OxidbError::SqlParsing(format!(
+                                "Column '{col_name}' not found in table '{source}'"
+                            )));
+                        }
+                    }
                 }
                 if let Some(order) = order_by {
                     if !self.decimal_profile {
@@ -337,24 +391,38 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
                 Ok(())
             }
             Command::Update { source, assignments, condition } => {
-                let schema = self.get_table_schema(source)?.ok_or_else(unsupported)?;
+                let schema = self
+                    .get_table_schema(source)?
+                    .ok_or_else(|| OxidbError::TableNotFound(source.clone()))?;
                 check_predicate(&schema, condition)?;
+                let mut assigned = std::collections::HashSet::new();
                 for assignment in assignments {
                     let col = schema
                         .columns
                         .iter()
                         .find(|col| col.name == assignment.column)
                         .ok_or_else(unsupported)?;
-                    if col.is_primary_key
-                        || !profile_value_matches(&col.data_type, &assignment.value)
-                    {
+                    if !assigned.insert(col.name.as_str()) {
+                        return Err(OxidbError::ConstraintViolation(
+                            "Duplicate UPDATE column".into(),
+                        ));
+                    }
+                    if !col.is_nullable && assignment.value == DataType::Null {
+                        return Err(OxidbError::ConstraintViolation(format!(
+                            "NOT NULL constraint failed for column '{}' in table '{source}'",
+                            col.name
+                        )));
+                    }
+                    if col.is_primary_key || !profile_column_value_matches(col, &assignment.value) {
                         return Err(unsupported());
                     }
                 }
                 Ok(())
             }
             Command::SqlDelete { table_name, condition } => {
-                let schema = self.get_table_schema(table_name)?.ok_or_else(unsupported)?;
+                let schema = self
+                    .get_table_schema(table_name)?
+                    .ok_or_else(|| OxidbError::TableNotFound(table_name.clone()))?;
                 check_predicate(&schema, condition)
             }
             _ => Err(unsupported()),

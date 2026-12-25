@@ -3,7 +3,7 @@ use crate::core::common::OxidbError;
 use crate::core::storage::engine::lease::WriterLease;
 use std::fs;
 use std::io::{ErrorKind, Read};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 const PROFILE_MAGIC: &[u8] = b"KLEIO_SQL_TX_";
 
@@ -22,11 +22,16 @@ fn ambiguous_manifest(metadata: &fs::Metadata) -> bool {
     false
 }
 
-fn reject_manifest(directory: &Path) -> Result<(), OxidbError> {
+// Reuse the path allocation within one traversal. Never cache metadata:
+// the post-lock pass must observe markers created after preflight.
+fn reject_manifest(directory: &Path, probe: &mut PathBuf) -> Result<(), OxidbError> {
     // These two entries survive a lost or replaced manifest. Never let a
     // legacy opener checkpoint (and retire) the authoritative physical WAL.
-    let present = |name: &str| -> std::io::Result<bool> {
-        match fs::symlink_metadata(directory.join(name)) {
+    let mut present = |name: &str| -> std::io::Result<bool> {
+        probe.clear();
+        probe.push(directory);
+        probe.push(name);
+        match fs::symlink_metadata(probe.as_path()) {
             Ok(_) => Ok(true),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(false),
             Err(e) => Err(e),
@@ -36,8 +41,10 @@ fn reject_manifest(directory: &Path) -> Result<(), OxidbError> {
     if writer && present("rows.db.wal")? {
         return Err(OxidbError::Storage("Reserved transactional profile markers".into()));
     }
-    let manifest = directory.join("manifest");
-    let metadata = match fs::symlink_metadata(&manifest) {
+    probe.clear();
+    probe.push(directory);
+    probe.push("manifest");
+    let metadata = match fs::symlink_metadata(probe.as_path()) {
         Ok(metadata) => metadata,
         Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
         Err(error) => return Err(error.into()),
@@ -46,7 +53,7 @@ fn reject_manifest(directory: &Path) -> Result<(), OxidbError> {
         return Err(OxidbError::Storage("Ambiguous SQL directory manifest".into()));
     }
     // Read only the version namespace, not the contents of arbitrary manifests.
-    let mut file = fs::File::open(manifest)?;
+    let mut file = fs::File::open(probe.as_path())?;
     let mut magic = [0; PROFILE_MAGIC.len()];
     let mut filled = 0;
     while filled < magic.len() {
@@ -77,6 +84,7 @@ fn reject_manifest(directory: &Path) -> Result<(), OxidbError> {
 fn reject_containing_profile_directory(directory: &Path) -> Result<(), OxidbError> {
     let directory = if directory.as_os_str().is_empty() { Path::new(".") } else { directory };
     let absolute = std::path::absolute(directory)?;
+    let mut probe = PathBuf::new();
     let mut canonical_directory = None;
     for ancestor in absolute.ancestors() {
         match fs::symlink_metadata(ancestor) {
@@ -84,7 +92,7 @@ fn reject_containing_profile_directory(directory: &Path) -> Result<(), OxidbErro
                 if canonical_directory.is_none() {
                     canonical_directory = Some(ancestor.canonicalize()?);
                 }
-                reject_manifest(ancestor)?;
+                reject_manifest(ancestor, &mut probe)?;
             }
             Err(error) if error.kind() == ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
@@ -92,15 +100,16 @@ fn reject_containing_profile_directory(directory: &Path) -> Result<(), OxidbErro
     }
     if let Some(canonical_directory) = canonical_directory {
         for ancestor in canonical_directory.ancestors() {
-            reject_manifest(ancestor)?;
+            reject_manifest(ancestor, &mut probe)?;
         }
     }
     Ok(())
 }
 
 fn reject_canonical_profile_directory(directory: &Path) -> Result<(), OxidbError> {
+    let mut probe = PathBuf::new();
     for ancestor in directory.ancestors() {
-        reject_manifest(ancestor)?;
+        reject_manifest(ancestor, &mut probe)?;
     }
     Ok(())
 }
@@ -137,9 +146,7 @@ pub(super) fn reject_leased_profile_ancestor(directory: &Path) -> Result<(), Oxi
         Ok(_) => {
             let actual = absolute.canonicalize()?;
             if let Some(parent) = actual.parent() {
-                for ancestor in parent.ancestors() {
-                    reject_manifest(ancestor)?;
-                }
+                reject_canonical_profile_directory(parent)?;
             }
         }
         Err(error) if error.kind() == ErrorKind::NotFound => {}
@@ -239,4 +246,38 @@ pub(super) fn lock_legacy_directory(
     let file =
         fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(path)?;
     WriterLease::acquire(file)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reused_probe_reads_each_directory_and_observes_new_markers() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().canonicalize().unwrap();
+        let child = parent.join("long-child-directory");
+        fs::create_dir(&child).unwrap();
+        let mut probe = PathBuf::new();
+        reject_manifest(&child, &mut probe).unwrap();
+        assert_eq!(probe, child.join("manifest"));
+        #[cfg(unix)]
+        let capacity = probe.capacity();
+        reject_manifest(&parent, &mut probe).unwrap();
+        assert_eq!(probe, parent.join("manifest"));
+        #[cfg(unix)]
+        assert_eq!(probe.capacity(), capacity);
+
+        fs::write(parent.join("writer.lock"), []).unwrap();
+        fs::write(parent.join("rows.db.wal"), []).unwrap();
+        assert!(reject_manifest(&parent, &mut probe).is_err());
+        assert_eq!(probe, parent.join("rows.db.wal"));
+        reject_manifest(&child, &mut probe).unwrap();
+        assert!(reject_canonical_legacy_profile_directory(&child).is_err());
+
+        fs::remove_file(parent.join("rows.db.wal")).unwrap();
+        fs::write(parent.join("manifest"), PROFILE_MAGIC).unwrap();
+        assert!(reject_manifest(&parent, &mut probe).is_err());
+        assert_eq!(probe, parent.join("manifest"));
+    }
 }

@@ -460,11 +460,9 @@ impl TablePage {
                 message: "New record data cannot be empty".to_string(),
             });
         }
-        if new_data.len() > u16::MAX as usize {
-            return Err(OxidbError::InvalidInput {
-                message: "New record data too large for u16 length".to_string(),
-            });
-        }
+        let new_data_len = u16::try_from(new_data.len()).map_err(|_| OxidbError::InvalidInput {
+            message: "New record data too large for u16 length".to_string(),
+        })?;
 
         let num_records = Self::get_num_records(page_data)?;
         if slot_id.0 >= num_records {
@@ -481,13 +479,45 @@ impl TablePage {
             }
         };
 
-        let new_data_len = new_data.len() as u16;
-
         if new_data_len <= current_slot_info.length {
+            let page_len = page_data.len();
+            let directory_end =
+                SLOTS_ARRAY_DATA_OFFSET + usize::from(num_records) * Slot::SERIALIZED_SIZE;
+            let start = usize::from(current_slot_info.offset);
+            if start < directory_end {
+                return Err(OxidbError::Internal(format!(
+                    "Record at SlotId {} (offset: {}) overlaps header/slot directory (end: {})",
+                    slot_id.0, current_slot_info.offset, directory_end
+                )));
+            }
+            let existing_end =
+                start.checked_add(usize::from(current_slot_info.length)).ok_or_else(|| {
+                    OxidbError::Internal(format!(
+                        "Record at SlotId {} overflows offset bounds (offset: {}, length: {})",
+                        slot_id.0, current_slot_info.offset, current_slot_info.length
+                    ))
+                })?;
+            if existing_end > page_len {
+                return Err(OxidbError::Internal(format!(
+                    "Record at SlotId {} (offset: {}, length: {}) exceeds page_data bounds (len: {})",
+                    slot_id.0, current_slot_info.offset, current_slot_info.length, page_len
+                )));
+            }
+            let end =
+                start.checked_add(new_data.len()).ok_or_else(|| {
+                    OxidbError::Internal(format!(
+                    "Record update for SlotId {} overflows offset bounds (offset: {}, new_len: {})",
+                    slot_id.0, current_slot_info.offset, new_data.len()
+                ))
+                })?;
+            let target = page_data.get_mut(start..end).ok_or_else(|| {
+                OxidbError::Internal(format!(
+                    "Record update for SlotId {} (offset: {}, new_len: {}) exceeds page_data bounds (len: {})",
+                    slot_id.0, current_slot_info.offset, new_data.len(), page_len
+                ))
+            })?;
             // New data is smaller or same size, update in place
-            page_data[current_slot_info.offset as usize
-                ..(current_slot_info.offset + new_data_len) as usize]
-                .copy_from_slice(new_data);
+            target.copy_from_slice(new_data);
             // If new data is smaller, the remaining part of the old record is now "dead space" within that slot's allocation.
             // Update slot length.
             let updated_slot_info = Slot { offset: current_slot_info.offset, length: new_data_len };

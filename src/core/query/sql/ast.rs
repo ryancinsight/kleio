@@ -144,6 +144,7 @@ pub struct ColumnDef {
 pub struct CreateTableStatement {
     pub table_name: String,
     pub columns: Vec<ColumnDef>,
+    pub if_not_exists: bool,
 }
 
 use crate::core::query::row_batch::RowBatch;

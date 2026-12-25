@@ -64,7 +64,9 @@ fn v2_rejects_unqualified_decimal_semantics_and_bad_batches_before_wal_mutation(
     for sql in [
         "CREATE TABLE invalid (id INTEGER PRIMARY KEY,x DECIMAL(39,4))",
         "CREATE TABLE invalid (id INTEGER PRIMARY KEY,x DECIMAL(20,21))",
-        "CREATE TABLE invalid (id INTEGER PRIMARY KEY,x DECIMAL(20))",
+        "CREATE TABLE invalid (id INTEGER PRIMARY KEY,x DECIMAL())",
+        "CREATE TABLE invalid (id INTEGER PRIMARY KEY,x DECIMAL(0))",
+        "CREATE TABLE invalid (id INTEGER PRIMARY KEY,x DECIMAL(39))",
         "CREATE TABLE invalid (id DECIMAL(20,4) PRIMARY KEY)",
         "CREATE TABLE invalid (id INTEGER PRIMARY KEY,x DECIMAL(20,4) UNIQUE)",
         "INSERT INTO measures VALUES (2,1.0000,'good'),(3,1.00001,'bad')",

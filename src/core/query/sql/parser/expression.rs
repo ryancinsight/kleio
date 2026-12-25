@@ -23,23 +23,7 @@ impl SqlParser {
 
     pub(super) fn parse_select_column_list(&mut self) -> Result<Vec<SelectColumn>, SqlParseError> {
         let mut columns = Vec::new();
-        if self.match_token(Token::Asterisk) {
-            self.consume(Token::Asterisk)?;
-            columns.push(SelectColumn::Asterisk);
-            // If only an asterisk, no more columns expected unless there's a comma,
-            // but standard SQL usually doesn't mix '*' with specific columns in the main list this way
-            // (though some dialects might allow `SELECT *, col1 FROM ...`).
-            // For now, if it's just "*", we return. If it's part of a list, the loop handles it.
-            if !self.match_token(Token::Comma) {
-                // If just "SELECT *", return early
-                return Ok(columns);
-            }
-        }
-
-        if !matches!(self.peek(), Some(Token::Identifier(_)))
-            && !self.match_token(Token::Asterisk)
-            && columns.is_empty()
-        {
+        if !self.peek_is_identifier() && !self.match_token(Token::Asterisk) {
             return Err(SqlParseError::UnexpectedToken {
                 expected: "column name or '*'".to_string(),
                 found: format!("{:?}", self.peek().unwrap_or(&Token::EOF)),
@@ -52,39 +36,40 @@ impl SqlParser {
                 self.consume(Token::Asterisk)?;
                 columns.push(SelectColumn::Asterisk);
             } else {
-                // Check for aggregate functions
-                let column = if let Some(Token::Identifier(name)) = self.peek() {
-                    let upper_name = name.to_uppercase();
-                    if matches!(upper_name.as_str(), "COUNT" | "SUM" | "AVG" | "MIN" | "MAX") {
-                        self.parse_aggregate_function()?
-                    } else {
-                        // Custom logic to handle qualified asterisk (table.*)
-                        // Look ahead to check for dot and asterisk
-                        // Since we don't have infinite lookahead easily, we'll parse parts manually.
+                // Check for aggregate functions only when followed by '('
+                let is_aggregate = matches!(
+                    self.peek(),
+                    Some(Token::Identifier(name))
+                        if matches!(
+                            name.to_ascii_uppercase().as_str(),
+                            "COUNT" | "SUM" | "AVG" | "MIN" | "MAX"
+                        )
+                ) && self.peek_nth(1) == Some(&Token::LParen);
+                let column = if is_aggregate {
+                    self.parse_aggregate_function()?
+                } else if self.peek_is_identifier() {
+                    // Handle simple identifiers, qualified identifiers (t.col),
+                    // and qualified asterisks (t.*).
+                    let mut parts = Vec::new();
+                    parts.push(self.expect_identifier("Expected identifier")?);
 
-                        // We expect an identifier (checked by peek)
-                        let mut parts = Vec::new();
-                        parts.push(self.expect_identifier("Expected identifier")?);
+                    let mut is_qualified_asterisk = false;
 
-                        let mut is_qualified_asterisk = false;
-
-                        while self.match_token(Token::Dot) {
-                            self.consume(Token::Dot)?;
-                            if self.match_token(Token::Asterisk) {
-                                self.consume(Token::Asterisk)?;
-                                is_qualified_asterisk = true;
-                                break;
-                            } else {
-                                parts
-                                    .push(self.expect_identifier("Expected identifier after dot")?);
-                            }
-                        }
-
-                        if is_qualified_asterisk {
-                            SelectColumn::QualifiedAsterisk(parts.join("."))
+                    while self.match_token(Token::Dot) {
+                        self.consume(Token::Dot)?;
+                        if self.match_token(Token::Asterisk) {
+                            self.consume(Token::Asterisk)?;
+                            is_qualified_asterisk = true;
+                            break;
                         } else {
-                            SelectColumn::ColumnName(parts.join("."))
+                            parts.push(self.expect_identifier("Expected identifier after dot")?);
                         }
+                    }
+
+                    if is_qualified_asterisk {
+                        SelectColumn::QualifiedAsterisk(parts.join("."))
+                    } else {
+                        SelectColumn::ColumnName(parts.join("."))
                     }
                 } else {
                     let qualified_col_name =
@@ -99,7 +84,9 @@ impl SqlParser {
             }
             self.consume(Token::Comma)?;
             match self.peek() {
-                Some(Token::Identifier(_) | Token::Asterisk) => { /* Good, loop will continue */ }
+                Some(Token::Identifier(_) | Token::Table(_) | Token::Asterisk) => {
+                    /* Good, loop will continue */
+                }
                 Some(next_token) => {
                     return Err(SqlParseError::UnexpectedToken {
                         expected: "column name or '*' after comma".to_string(),
@@ -128,7 +115,7 @@ impl SqlParser {
 
     pub(super) fn parse_assignment_list(&mut self) -> Result<Vec<Assignment>, SqlParseError> {
         let mut assignments = Vec::new();
-        if !matches!(self.peek(), Some(Token::Identifier(_))) {
+        if !self.peek_is_identifier() {
             return Err(SqlParseError::UnexpectedToken {
                 expected: "column name for assignment".to_string(),
                 found: format!("{:?}", self.peek().unwrap_or(&Token::EOF)),
@@ -147,7 +134,7 @@ impl SqlParser {
             }
             self.consume(Token::Comma)?;
             match self.peek() {
-                Some(Token::Identifier(_)) => { /* Good, loop will continue */ }
+                Some(Token::Identifier(_) | Token::Table(_)) => { /* Good, loop will continue */ }
                 Some(next_token) => {
                     return Err(SqlParseError::UnexpectedToken {
                         expected: "column name for assignment after comma".to_string(),
@@ -411,8 +398,8 @@ impl SqlParser {
         self.consume(Token::RParen)?;
 
         // Check for optional alias (AS alias_name)
-        let alias = if self.peek_is_identifier_str("AS") {
-            self.consume_any().ok_or(SqlParseError::UnexpectedEOF)?; // Consume AS
+        let alias = if self.match_token(Token::As) {
+            self.consume(Token::As)?;
             Some(self.expect_identifier("Expected alias name after AS")?)
         } else {
             None

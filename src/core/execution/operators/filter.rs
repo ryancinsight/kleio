@@ -1,7 +1,8 @@
+use crate::core::common::types::value::cmp_signed_float;
 use crate::core::common::OxidbError;
 use crate::core::execution::{ExecutionOperator, Tuple};
 use crate::core::optimizer::Expression;
-use crate::core::types::{schema::Schema, DataType, OrderedFloat};
+use crate::core::types::{schema::Schema, DataType};
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::sync::Arc;
@@ -22,9 +23,49 @@ fn order(left: &DataType, right: &DataType, op: &str) -> Result<Ordering, OxidbE
         (DataType::Decimal(a), DataType::Decimal(b)) => Ok(a.cmp(b)),
         (DataType::Float(a), DataType::Float(b)) => Ok(a.cmp(b)),
         (DataType::String(a), DataType::String(b)) => Ok(a.cmp(b)),
-        (DataType::Float(a), DataType::Integer(b)) => Ok(a.cmp(&OrderedFloat(*b as f64))),
-        (DataType::Integer(a), DataType::Float(b)) => Ok(OrderedFloat(*a as f64).cmp(b)),
+        // OrderedFloat puts NaN after all numbers.
+        (DataType::Float(a), DataType::Integer(b)) => {
+            Ok(cmp_signed_float(*b, a.0).map_or(Ordering::Greater, Ordering::reverse))
+        }
+        (DataType::Integer(a), DataType::Float(b)) => {
+            Ok(cmp_signed_float(*a, b.0).unwrap_or(Ordering::Less))
+        }
         _ => Err(OxidbError::Type(format!("Type mismatch for '{op}' operator"))),
+    }
+}
+
+/// Compare two non-null values for `=` / `!=`, rejecting mismatched types.
+fn equal(left: &DataType, right: &DataType, op: &str) -> Result<bool, OxidbError> {
+    match (left, right) {
+        (DataType::Integer(a), DataType::Float(b)) => {
+            Ok(cmp_signed_float(*a, b.0).is_some_and(Ordering::is_eq))
+        }
+        (DataType::Float(a), DataType::Integer(b)) => {
+            Ok(cmp_signed_float(*b, a.0).is_some_and(Ordering::is_eq))
+        }
+        _ if std::mem::discriminant(left) == std::mem::discriminant(right) => Ok(left == right),
+        _ => Err(OxidbError::Type(format!("Type mismatch for '{op}' operator"))),
+    }
+}
+
+/// Ensure every column referenced in `expr` exists in `schema` so unknown columns
+/// fail explicitly even when the input table is empty.
+fn validate_predicate_columns(expr: &Expression, schema: &Schema) -> Result<(), OxidbError> {
+    match expr {
+        Expression::Column(col_name) => {
+            if schema.get_column_index(col_name).is_none() {
+                return Err(OxidbError::InvalidInput {
+                    message: format!("Column '{col_name}' not found in schema"),
+                });
+            }
+            Ok(())
+        }
+        Expression::CompareOp { left, right, .. } | Expression::BinaryOp { left, right, .. } => {
+            validate_predicate_columns(left, schema)?;
+            validate_predicate_columns(right, schema)
+        }
+        Expression::UnaryOp { expr, .. } => validate_predicate_columns(expr, schema),
+        Expression::Literal(_) => Ok(()),
     }
 }
 
@@ -90,8 +131,8 @@ impl FilterOperator {
                 }
 
                 match op.as_str() {
-                    "=" => Ok(left_val == right_val),
-                    "!=" => Ok(left_val != right_val),
+                    "=" => equal(left_val, right_val, op),
+                    "!=" => equal(left_val, right_val, op).map(|eq| !eq),
                     ">" => Ok(order(left_val, right_val, op)?.is_gt()),
                     "<" => Ok(order(left_val, right_val, op)?.is_lt()),
                     ">=" => Ok(order(left_val, right_val, op)?.is_ge()),
@@ -147,17 +188,20 @@ impl FilterOperator {
             Expression::Column(col_name) => {
                 // First, try to resolve column name using schema if available
                 if let Some(schema) = schema {
-                    if let Some(column_index) = schema.get_column_index(col_name) {
-                        if column_index >= tuple.len() {
-                            return Err(OxidbError::Internal(format!(
-                                "Column index {} (for column '{}') out of bounds for tuple with len {}.",
-                                column_index,
-                                col_name,
-                                tuple.len()
-                            )));
+                    let column_index = schema.get_column_index(col_name).ok_or_else(|| {
+                        OxidbError::InvalidInput {
+                            message: format!("Column '{col_name}' not found in schema"),
                         }
-                        return Ok(Cow::Borrowed(&tuple[column_index]));
+                    })?;
+                    if column_index >= tuple.len() {
+                        return Err(OxidbError::Internal(format!(
+                            "Column index {} (for column '{}') out of bounds for tuple with len {}.",
+                            column_index,
+                            col_name,
+                            tuple.len()
+                        )));
                     }
+                    return Ok(Cow::Borrowed(&tuple[column_index]));
                 }
 
                 // If schema is not available or column not found, try parsing as numeric index
@@ -222,7 +266,9 @@ impl ExecutionOperator for FilterOperator {
     fn execute(
         &mut self,
     ) -> Result<Box<dyn Iterator<Item = Result<Tuple, OxidbError>> + Send + Sync>, OxidbError> {
-        // Changed
+        if let Some(ref schema) = self.schema {
+            validate_predicate_columns(&self.predicate, schema)?;
+        }
         let input_iter = self.input.execute()?;
         let predicate_clone = self.predicate.clone();
         let schema_clone = self.schema.clone();
