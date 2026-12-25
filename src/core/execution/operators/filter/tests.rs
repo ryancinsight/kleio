@@ -329,3 +329,24 @@ fn a_nan_sorts_after_every_number_in_a_filter() -> Result<(), OxidbError> {
     }
     Ok(())
 }
+
+#[test]
+fn mixed_numeric_sql_predicates_do_not_use_value_representation_tie_break() {
+    for (row, literal_value) in [
+        (DataType::Integer(1024), DataType::Float(OrderedFloat(1024.0))),
+        (DataType::Float(OrderedFloat(1024.0)), DataType::Integer(1024)),
+        (DataType::Integer(i64::MIN), DataType::Float(OrderedFloat(i64::MIN as f64))),
+    ] {
+        for (op, expected) in
+            [("=", true), ("!=", false), ("<", false), (">", false), ("<=", true), (">=", true)]
+        {
+            let predicate = compare_op(column(0), op, literal(literal_value.clone()));
+            assert_eq!(
+                FilterOperator::static_evaluate_predicate(&vec![row.clone()], &predicate, None)
+                    .unwrap(),
+                expected,
+                "{op}"
+            );
+        }
+    }
+}
