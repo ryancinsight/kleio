@@ -128,6 +128,9 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
                     ))
                 }
             };
+            if self.sql_parity_profile {
+                super::constraints::enforce_fk_on_delete(self, &table_name, &row_map, 0)?;
+            }
 
             // --- Start: Update indexes and add Undo Logs ---
             // 1. RevertInsert for the main row deletion (so we can re-insert it on rollback)

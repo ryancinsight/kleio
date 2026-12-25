@@ -148,7 +148,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
                                 new_columns.push(col_def.clone());
                             }
                         }
-                        Arc::new(crate::core::types::schema::Schema { columns: new_columns })
+                        Arc::new(crate::core::types::schema::Schema::new(new_columns))
                     }
                     _ => {
                         // For non-projection inputs, use the table schema directly

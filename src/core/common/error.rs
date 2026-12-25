@@ -39,6 +39,7 @@ pub enum OxidbError {
     ParameterIndexOutOfBounds { index: usize, max: usize },
     AutoIncrementOverflow { table_column: String, max_value: i64 },
     InvalidAutoIncrementValue { value: i64, max_allowed: i64 },
+    TransactionAborted { sqlstate: &'static str, message: String },
 }
 
 impl fmt::Display for OxidbError {
@@ -100,6 +101,9 @@ impl fmt::Display for OxidbError {
                     f,
                     "Invalid auto-increment value {value}: must be between 0 and {max_allowed}"
                 )
+            }
+            Self::TransactionAborted { sqlstate, message } => {
+                write!(f, "SQLSTATE {sqlstate}: {message}")
             }
         }
     }

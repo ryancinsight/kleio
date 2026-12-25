@@ -1,6 +1,10 @@
+mod checkpoint;
 mod decimal_snapshot;
 mod index_catalog;
+mod mvcc_reader;
+pub use checkpoint::CheckpointReceipt;
 pub use decimal_snapshot::DecimalIndexSnapshot;
+pub use mvcc_reader::SnapshotReader;
 mod migration;
 mod vendor_import;
 pub use vendor_import::VendorMigrationReceipt;
@@ -68,7 +72,13 @@ fn data_type_to_value(data_type: crate::core::types::DataType) -> Value {
         DataType::Map(map) => {
             Value::Text(serde_json::to_string(&map.0).unwrap_or_else(|_| "{}".to_string()))
         }
-        DataType::JsonBlob(json) => Value::Text(json.0.to_string()),
+        DataType::JsonBlob(json) => Value::Json(json.0),
+        DataType::Date(d) => Value::Date(d),
+        DataType::Time(t) => Value::Time(t),
+        DataType::Timestamp(ts) => Value::Timestamp(ts),
+        DataType::TimestampTz(ts) => Value::TimestampTz(ts),
+        DataType::Interval(iv) => Value::Interval(iv),
+        DataType::Uuid(u) => Value::Uuid(u),
     }
 }
 
@@ -108,26 +118,34 @@ impl Connection {
     /// This profile does not reinterpret a legacy database or checkpoint.
     /// It retains its physical WAL and reconstructs indexes on each open.
     pub fn open_transactional(path: impl AsRef<Path>) -> Result<Self, OxidbError> {
-        Self::open_leased_profile(path.as_ref(), false, false)
+        Self::open_leased_profile(path.as_ref(), false, false, false)
     }
     /// Open the explicit v2 leased DECIMAL payload profile. No v1 upgrade is implied.
     pub fn open_decimal_transactional(path: impl AsRef<Path>) -> Result<Self, OxidbError> {
-        Self::open_leased_profile(path.as_ref(), true, false)
+        Self::open_leased_profile(path.as_ref(), true, false, false)
     }
     /// Open a new or existing v3 profile with one optional named Decimal index.
     /// This marker is distinct; no automatic upgrade of v1/v2 is performed.
     pub fn open_indexed_decimal_transactional(path: impl AsRef<Path>) -> Result<Self, OxidbError> {
-        Self::open_leased_profile(path.as_ref(), true, true)
+        Self::open_leased_profile(path.as_ref(), true, true, false)
+    }
+    /// Open the v4 leased transactional SQL parity profile (`KLEIO_SQL_TX_V4_SQL`).
+    /// Keeps v1/v2/v3 qualification profiles completely isolated and unchanged.
+    pub fn open_sql_transactional(path: impl AsRef<Path>) -> Result<Self, OxidbError> {
+        Self::open_leased_profile(path.as_ref(), true, false, true)
     }
 
     fn open_leased_profile(
         path: &Path,
         decimal_profile: bool,
         decimal_catalog_mode: bool,
+        sql_parity_profile: bool,
     ) -> Result<Self, OxidbError> {
         use std::fs::{File, OpenOptions};
         use std::io::Write;
-        let manifest_bytes: &[u8] = if decimal_catalog_mode {
+        let manifest_bytes: &[u8] = if sql_parity_profile {
+            b"KLEIO_SQL_TX_V4_SQL\n"
+        } else if decimal_catalog_mode {
             b"KLEIO_SQL_TX_V3_DECIMAL_INDEX\n"
         } else if decimal_profile {
             b"KLEIO_SQL_TX_V2_DECIMAL\n"
@@ -179,24 +197,31 @@ impl Connection {
         } else {
             // Publish the marker last. An interrupted initialization with
             // a WAL but no manifest must require explicit recovery.
-            OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(path.join("rows.db.wal"))?
-                .sync_all()?;
+            let wal_path = path.join("rows.db.wal");
+            OpenOptions::new().create_new(true).write(true).open(&wal_path)?.sync_all()?;
+            crate::core::storage::engine::implementations::file_storage::fsync::sync_parent_dir(
+                &wal_path,
+            )?;
             let mut file = OpenOptions::new().create_new(true).write(true).open(&manifest)?;
             file.write_all(manifest_bytes)?;
             file.sync_all()?;
+            crate::core::storage::engine::implementations::file_storage::fsync::sync_parent_dir(
+                &manifest,
+            )?;
         }
         let store = SimpleFileKvStore::open_wal_only(&path.join("rows.db"), lease)?;
         let log_manager = Arc::new(LogManager::with_next_lsn(store.recovered_lsn()));
-        let executor = QueryExecutor::new_external(
-            store,
-            path.join("indexes"),
-            log_manager,
-            decimal_profile,
-            decimal_catalog_mode,
-        )?;
+        let executor = if sql_parity_profile {
+            QueryExecutor::new_external_parity(store, path.join("indexes"), log_manager)?
+        } else {
+            QueryExecutor::new_external(
+                store,
+                path.join("indexes"),
+                log_manager,
+                decimal_profile,
+                decimal_catalog_mode,
+            )?
+        };
         // Every row has been read and checked: only now may the log change.
         executor
             .store
@@ -331,12 +356,92 @@ impl Connection {
         let _ = (sql, start, result);
     }
 
+    fn dispatch_parity_sql(
+        &mut self,
+        sql: &str,
+        params: &[Value],
+    ) -> Result<Option<QueryResult>, OxidbError> {
+        use crate::core::query::executor::{constraints, dml, relational, savepoints};
+        if let Some(ctrl) = savepoints::try_execute_tx_control(&mut self.executor, sql)? {
+            return Ok(Some(Self::execution_result_to_query_result(ctrl)));
+        }
+        if let Some(ext) = relational::try_execute_extended_select(&self.executor, sql, params)? {
+            return Ok(Some(Self::execution_result_to_query_result(ext)));
+        }
+        if let Some(ext_dml) = dml::try_execute_extended_dml(&mut self.executor, sql, params)? {
+            return Ok(Some(Self::execution_result_to_query_result(ext_dml)));
+        }
+        if let Some(ddl) =
+            constraints::try_execute_ddl_or_constrained(&mut self.executor, sql, params)?
+        {
+            return Ok(Some(Self::execution_result_to_query_result(ddl)));
+        }
+        Ok(None)
+    }
+
     pub fn query(&mut self, sql: &str) -> Result<QueryResult, OxidbError> {
         let start = self.start_query_timer();
-        let command = self.parse_command(sql)?;
-        let result = self.query_command(command);
+        let result = match self.dispatch_parity_sql(sql, &[]) {
+            Ok(Some(qr)) => Ok(qr),
+            Ok(None) => self.parse_command(sql).and_then(|cmd| self.query_command(cmd)),
+            Err(err) => Err(err),
+        };
+        crate::core::query::executor::savepoints::mark_aborted_on_error(
+            &mut self.executor,
+            &result,
+        );
         self.record_query_metrics(sql, start, &result);
         result
+    }
+
+    fn execution_result_to_query_result(
+        result: crate::core::query::executor::ExecutionResult,
+    ) -> QueryResult {
+        use crate::core::query::executor::ExecutionResult;
+        match result {
+            ExecutionResult::Query { columns, rows } => {
+                let converted_rows = rows
+                    .into_iter()
+                    .map(|row_values| Row {
+                        values: row_values.into_vec().into_iter().map(data_type_to_value).collect(),
+                    })
+                    .collect();
+                QueryResult::Data(DataSet::new(columns, converted_rows))
+            }
+            ExecutionResult::Updated { count } => QueryResult::RowsAffected(count as u64),
+            ExecutionResult::Value(Some(dt)) => QueryResult::Data(DataSet::new(
+                vec!["value".to_string()],
+                vec![Row { values: vec![data_type_to_value(dt)] }],
+            )),
+            ExecutionResult::Value(None) => {
+                QueryResult::Data(DataSet::new(vec!["value".to_string()], vec![]))
+            }
+            ExecutionResult::Values(dts) => QueryResult::Data(DataSet::new(
+                vec!["value".to_string()],
+                dts.into_iter().map(|dt| Row { values: vec![data_type_to_value(dt)] }).collect(),
+            )),
+            ExecutionResult::Deleted(success) => QueryResult::Data(DataSet::new(
+                vec!["deleted".to_string()],
+                vec![Row { values: vec![Value::Boolean(success)] }],
+            )),
+            ExecutionResult::Success => QueryResult::Success,
+            ExecutionResult::RankedResults(results) => {
+                let columns = vec!["distance".to_string(), "data".to_string()];
+                let converted_rows = results
+                    .into_iter()
+                    .map(|(distance, data_values)| Row {
+                        values: vec![
+                            Value::Float(f64::from(distance)),
+                            Value::Text(
+                                serde_json::to_string(&data_values)
+                                    .unwrap_or_else(|_| "[]".to_string()),
+                            ),
+                        ],
+                    })
+                    .collect();
+                QueryResult::Data(DataSet::new(columns, converted_rows))
+            }
+        }
     }
 
     fn query_command(
@@ -420,57 +525,19 @@ impl Connection {
     /// ```
     pub fn execute(&mut self, sql: &str) -> Result<QueryResult, OxidbError> {
         let start = self.start_query_timer();
-        // Parse SQL to Command
-        let command = self.parse_command(sql)?;
-        let result = self.executor.execute_command(command)?;
-
-        // Convert ExecutionResult to rows affected count
-        use crate::core::query::executor::ExecutionResult;
-
-        let mapped = match result {
-            ExecutionResult::Updated { count } => QueryResult::RowsAffected(count as u64),
-            ExecutionResult::Deleted(success) => {
-                QueryResult::RowsAffected(if success { 1 } else { 0 })
+        let result = match self.dispatch_parity_sql(sql, &[]) {
+            Ok(Some(qr)) => Ok(qr),
+            Ok(None) => {
+                let command = self.parse_command(sql)?;
+                let exec = self.executor.execute_command(command)?;
+                Ok(Self::execution_result_to_query_result(exec))
             }
-            ExecutionResult::Success => QueryResult::Success,
-            ExecutionResult::Query { columns, rows } => {
-                let converted_rows = rows
-                    .into_iter()
-                    .map(|row_values| Row {
-                        values: row_values.into_vec().into_iter().map(data_type_to_value).collect(),
-                    })
-                    .collect();
-                QueryResult::Data(DataSet::new(columns, converted_rows))
-            }
-            ExecutionResult::Value(Some(dt)) => QueryResult::Data(DataSet::new(
-                vec!["value".to_string()],
-                vec![Row { values: vec![data_type_to_value(dt)] }],
-            )),
-            ExecutionResult::Value(None) => {
-                QueryResult::Data(DataSet::new(vec!["value".to_string()], vec![]))
-            }
-            ExecutionResult::Values(dts) => QueryResult::Data(DataSet::new(
-                vec!["value".to_string()],
-                dts.into_iter().map(|dt| Row { values: vec![data_type_to_value(dt)] }).collect(),
-            )),
-            ExecutionResult::RankedResults(results) => {
-                let columns = vec!["distance".to_string(), "data".to_string()];
-                let converted_rows = results
-                    .into_iter()
-                    .map(|(distance, data_values)| Row {
-                        values: vec![
-                            Value::Float(f64::from(distance)),
-                            Value::Text(
-                                serde_json::to_string(&data_values)
-                                    .unwrap_or_else(|_| "[]".to_string()),
-                            ),
-                        ],
-                    })
-                    .collect();
-                QueryResult::Data(DataSet::new(columns, converted_rows))
-            }
+            Err(err) => Err(err),
         };
-        let result = Ok(mapped);
+        crate::core::query::executor::savepoints::mark_aborted_on_error(
+            &mut self.executor,
+            &result,
+        );
         self.record_query_metrics(sql, start, &result);
         result
     }
@@ -654,14 +721,24 @@ impl Connection {
         params: &[Value],
     ) -> Result<QueryResult, OxidbError> {
         let start = self.start_query_timer();
-        let command = if self.executor.decimal_profile {
-            crate::core::query::parser::parse_query_decimal_deferred(sql, params)?
-        } else if self.executor.physical_authority {
-            parse_query_with_params_transactional(sql, params)?
-        } else {
-            parse_query_with_params(sql, params)?
+        let result = match self.dispatch_parity_sql(sql, params) {
+            Ok(Some(qr)) => Ok(qr),
+            Ok(None) => {
+                let command = if self.executor.decimal_profile {
+                    crate::core::query::parser::parse_query_decimal_deferred(sql, params)?
+                } else if self.executor.physical_authority {
+                    parse_query_with_params_transactional(sql, params)?
+                } else {
+                    parse_query_with_params(sql, params)?
+                };
+                self.query_command(command)
+            }
+            Err(err) => Err(err),
         };
-        let result = self.query_command(command);
+        crate::core::query::executor::savepoints::mark_aborted_on_error(
+            &mut self.executor,
+            &result,
+        );
         self.record_query_metrics(sql, start, &result);
         result
     }
@@ -1003,13 +1080,13 @@ mod tests {
             "SELECT id FROM bound_limits WHERE id = ? LIMIT 0",
             &[Value::Integer(1)],
         );
-        assert!(matches!(result, Err(OxidbError::NotImplemented { .. })));
+        assert_eq!(result?.row_count(), 0);
         let result = conn
             .execute_with_params("SELECT id FROM bound_limits WHERE id = ?", &[Value::Float(1.0)]);
         assert!(matches!(result, Err(OxidbError::NotImplemented { .. })));
         let result = conn
             .execute_with_params("SELECT id FROM bound_limits WHERE id != ?", &[Value::Integer(1)]);
-        assert!(matches!(result, Err(OxidbError::NotImplemented { .. })));
+        assert_eq!(result?.row_count(), 0);
         assert_eq!(
             conn.execute_with_params(
                 "SELECT id FROM bound_limits WHERE id = ?",
@@ -1109,11 +1186,8 @@ mod tests {
             ("UPDATE bound_not SET note = ? WHERE NOT (note = 'old')", Value::Text("new".into())),
             ("DELETE FROM bound_not WHERE id = ? OR NOT (note = 'old')", Value::Integer(2)),
         ] {
-            let result = conn.execute_with_params(sql, &[value]);
-            assert!(
-                matches!(result, Err(OxidbError::NotImplemented { ref feature }) if feature == "Complex condition trees (AND, OR, NOT) in optimizer"),
-                "{result:?}"
-            );
+            let result = conn.execute_with_params(sql, &[value])?;
+            assert_eq!(result.row_count(), 0);
         }
         let row = conn.query_first("SELECT * FROM bound_not")?;
         assert_eq!(row.map(|row| row.values), Some(vec![Value::Integer(1), Value::Null]));
@@ -1125,12 +1199,22 @@ mod tests {
         let mut conn = Connection::open_in_memory()?;
         conn.execute("CREATE TABLE bound_star (id INTEGER, name TEXT)")?;
         conn.execute("INSERT INTO bound_star VALUES (1, 'one')")?;
-        let mixed = conn
-            .execute_with_params("SELECT id, * FROM bound_star WHERE id = ?", &[Value::Integer(1)]);
-        assert!(matches!(mixed, Err(OxidbError::NotImplemented { .. })), "{mixed:?}");
-        assert!(conn
-            .execute_with_params("SELECT *, * FROM bound_star WHERE id = ?", &[Value::Integer(1)],)
-            .is_err());
+        let QueryResult::Data(mixed) = conn.execute_with_params(
+            "SELECT id, * FROM bound_star WHERE id = ?",
+            &[Value::Integer(1)],
+        )?
+        else {
+            panic!("expected query data");
+        };
+        assert_eq!(mixed.rows.len(), 1);
+        assert_eq!(
+            mixed.rows[0].values,
+            vec![Value::Integer(1), Value::Integer(1), Value::Text("one".into())]
+        );
+        assert!(matches!(
+            conn.execute_with_params("SELECT wrong.* FROM bound_star", &[]),
+            Err(OxidbError::InvalidInput { .. })
+        ));
         assert_eq!(
             conn.execute_with_params(
                 "SELECT * FROM bound_star WHERE id = ?",

@@ -84,6 +84,29 @@ impl WasmDatabase {
                                                     // Preserve scale and digits beyond JS integer precision.
                                                     serde_json::Value::String(d.to_string())
                                                 }
+                                                crate::core::common::types::Value::Date(d) => {
+                                                    serde_json::Value::String(d.to_string())
+                                                }
+                                                crate::core::common::types::Value::Time(t) => {
+                                                    serde_json::Value::String(t.to_string())
+                                                }
+                                                crate::core::common::types::Value::Timestamp(
+                                                    ts,
+                                                ) => serde_json::Value::String(ts.to_string()),
+                                                crate::core::common::types::Value::TimestampTz(
+                                                    ts,
+                                                ) => serde_json::Value::String(ts.to_string()),
+                                                crate::core::common::types::Value::Interval(iv) => {
+                                                    serde_json::Value::String(iv.to_string())
+                                                }
+                                                crate::core::common::types::Value::Uuid(bytes) => {
+                                                    serde_json::Value::String(
+                                                        crate::core::common::hex::encode(bytes),
+                                                    )
+                                                }
+                                                crate::core::common::types::Value::Json(json) => {
+                                                    json.clone()
+                                                }
                                                 crate::core::common::types::Value::Text(s) => {
                                                     serde_json::Value::String(s.clone())
                                                 }

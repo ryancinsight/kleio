@@ -235,7 +235,15 @@ impl CowUtils {
                     .join(", ")
             )),
             DataType::Map(_) => Cow::Borrowed("{Map}"),
-            DataType::JsonBlob(_) => Cow::Borrowed("{JsonBlob}"),
+            DataType::JsonBlob(json) => Cow::Owned(json.0.to_string()),
+            DataType::Date(d) => Cow::Owned(d.to_string()),
+            DataType::Time(t) => Cow::Owned(t.to_string()),
+            DataType::Timestamp(ts) => Cow::Owned(ts.to_string()),
+            DataType::TimestampTz(ts) => Cow::Owned(ts.to_string()),
+            DataType::Interval(iv) => Cow::Owned(iv.to_string()),
+            DataType::Uuid(bytes) => {
+                Cow::Owned(uuid::Uuid::from_bytes(*bytes).hyphenated().to_string())
+            }
         }
     }
 

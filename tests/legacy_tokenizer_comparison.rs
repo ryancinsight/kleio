@@ -9,6 +9,7 @@ fn supported_inclusive_comparisons_tokenize_and_preserve_boundaries() {
         ("SELECT id FROM records WHERE age >= 25", vec![2, 3]),
         ("SELECT id FROM records WHERE age<=25", vec![1, 2]),
         ("SELECT id FROM records WHERE age != 25", vec![1, 3]),
+        ("SELECT id FROM records WHERE age <> 25", vec![1, 3]),
         ("SELECT id FROM records WHERE age > 25", vec![3]),
         ("SELECT id FROM records WHERE age < 25", vec![1]),
         ("SELECT id FROM records WHERE age = 25", vec![2]),
@@ -34,7 +35,6 @@ fn supported_inclusive_comparisons_tokenize_and_preserve_boundaries() {
     for sql in [
         "SELECT id FROM records WHERE age > = 25",
         "SELECT id FROM records WHERE age < = 25",
-        "SELECT id FROM records WHERE age <> 25",
         "SELECT id FROM records WHERE age == 25",
         "SELECT id FROM records WHERE age >= = 25",
         "SELECT id FROM records WHERE age ! = 25",
@@ -48,7 +48,7 @@ fn supported_inclusive_comparisons_tokenize_and_preserve_boundaries() {
 fn tokenizer_never_combines_nonadjacent_or_unsupported_operator_spelling() {
     use kleio::core::query::sql::tokenizer::{Token, Tokenizer};
     let tokens = Tokenizer::new(">= <= != > = < = == <> >= = ! =").tokenize().unwrap();
-    let expected = [">=", "<=", "!=", ">", "=", "<", "=", "=", "=", "<", ">", ">=", "=", "!", "="];
+    let expected = [">=", "<=", "!=", ">", "=", "<", "=", "=", "=", "<>", ">=", "=", "!", "="];
     let actual = tokens
         .into_iter()
         .filter_map(|token| match token {

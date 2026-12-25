@@ -26,6 +26,13 @@ pub enum ValueView<'a> {
     Vector(&'a [f32]),
     Null,
     Decimal(crate::core::common::types::Decimal),
+    Date(crate::core::common::types::SqlDate),
+    Time(crate::core::common::types::SqlTime),
+    Timestamp(crate::core::common::types::SqlTimestamp),
+    TimestampTz(crate::core::common::types::SqlTimestampTz),
+    Interval(crate::core::common::types::SqlInterval),
+    Uuid([u8; 16]),
+    Json(&'a serde_json::Value),
 }
 
 impl<'a> ValueView<'a> {
@@ -56,6 +63,13 @@ impl<'a> ValueView<'a> {
             Value::Vector(v) => ValueView::Vector(v),
             Value::Null => ValueView::Null,
             Value::Decimal(value) => ValueView::Decimal(*value),
+            Value::Date(d) => ValueView::Date(*d),
+            Value::Time(t) => ValueView::Time(*t),
+            Value::Timestamp(ts) => ValueView::Timestamp(*ts),
+            Value::TimestampTz(ts) => ValueView::TimestampTz(*ts),
+            Value::Interval(iv) => ValueView::Interval(*iv),
+            Value::Uuid(u) => ValueView::Uuid(*u),
+            Value::Json(j) => ValueView::Json(j),
         }
     }
 
@@ -160,6 +174,13 @@ impl<'a> ValueView<'a> {
             ValueView::Vector(_) => "Vector",
             ValueView::Null => "Null",
             ValueView::Decimal(_) => "Decimal",
+            ValueView::Date(_) => "Date",
+            ValueView::Time(_) => "Time",
+            ValueView::Timestamp(_) => "Timestamp",
+            ValueView::TimestampTz(_) => "TimestampTz",
+            ValueView::Interval(_) => "Interval",
+            ValueView::Uuid(_) => "Uuid",
+            ValueView::Json(_) => "Json",
         }
     }
 

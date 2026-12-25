@@ -42,6 +42,10 @@ pub struct QueryExecutor<S: KeyValueStore<Vec<u8>, Vec<u8>>> {
     pub(crate) physical_authority: bool,
     pub(crate) decimal_profile: bool,
     pub(crate) decimal_catalog_mode: bool,
+    pub(crate) sql_parity_profile: bool,
+    pub(crate) aborted_tx_mode: bool,
+    pub(crate) tx_aborted: bool,
+    pub(crate) savepoints: Vec<super::savepoints::SavepointState>,
     pub(crate) decimal_catalog: Option<super::decimal_catalog::DecimalCatalog>,
     // Identity of this one leased executor, not a persisted index field.
     decimal_catalog_owner: Option<Arc<()>>,
@@ -59,7 +63,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         let (committed, next) = store.recovered_transactions();
         manager.initialize_physical_epoch(committed, next);
         manager.add_committed_tx_id(TransactionId(0));
-        Self::construct(store, index_base_path, manager, log_manager, false, false, false)
+        Self::construct(store, index_base_path, manager, log_manager, false, false, false, false)
     }
 
     pub(crate) fn new_external(
@@ -80,9 +84,22 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
             true,
             decimal_profile,
             decimal_catalog_mode,
+            false,
         )
     }
 
+    pub(crate) fn new_external_parity(
+        store: S,
+        index_base_path: PathBuf,
+        log_manager: Arc<LogManager>,
+    ) -> Result<Self, OxidbError> {
+        let mut manager = TransactionManager::new_external(log_manager.clone());
+        let (committed, next) = store.recovered_transactions();
+        manager.initialize_physical_epoch(committed, next);
+        Self::construct(store, index_base_path, manager, log_manager, true, true, false, true)
+    }
+
+    #[expect(clippy::too_many_arguments)]
     fn construct(
         mut store: S,
         index_base_path: PathBuf,
@@ -91,6 +108,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         physical_authority: bool,
         decimal_profile: bool,
         decimal_catalog_mode: bool,
+        sql_parity_profile: bool,
     ) -> Result<Self, OxidbError> {
         let recovered = if !physical_authority && store.supports_physical_decisions() {
             let committed = transaction_manager
@@ -131,6 +149,10 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
             physical_authority,
             decimal_profile,
             decimal_catalog_mode,
+            sql_parity_profile,
+            aborted_tx_mode: sql_parity_profile,
+            tx_aborted: false,
+            savepoints: Vec::new(),
             decimal_catalog: None,
             decimal_catalog_owner: decimal_catalog_mode.then(|| Arc::new(())),
         };
@@ -151,8 +173,50 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
 
     /// Load auto-increment state from storage
     fn load_auto_increment_state(&mut self) -> Result<(), OxidbError> {
-        // This is a placeholder - in a real implementation, this would
-        // read from storage to restore auto-increment counters
+        let committed: std::collections::HashSet<u64> = self
+            .transaction_manager
+            .get_committed_tx_ids_snapshot()
+            .into_iter()
+            .map(|id| id.0)
+            .collect();
+        let rows = self
+            .store
+            .read()
+            .map_err(|e| OxidbError::LockTimeout(format!("store read: {e}")))?
+            .scan_visible(0, &committed)?;
+        let mut schemas = std::collections::BTreeMap::new();
+        for (key, bytes) in &rows {
+            if let Some(rest) = key.strip_prefix(b"schema:") {
+                if let (Ok(name), Ok(schema)) =
+                    (std::str::from_utf8(rest), serde_json::from_slice::<Schema>(bytes))
+                {
+                    schemas.insert(name.to_owned(), schema);
+                }
+            }
+        }
+        for (key, bytes) in &rows {
+            if key.starts_with(b"schema:")
+                || key.starts_with(b"sys:seq:")
+                || key.starts_with(b"sys:index:")
+            {
+                continue;
+            }
+            if let Ok(Some((table, values))) =
+                super::constraints::decode_parity_row(key, bytes, &schemas)
+            {
+                for (col, val) in schemas[table].columns.iter().zip(&values) {
+                    if col.is_auto_increment || col.sequence.is_some() {
+                        if let crate::core::types::DataType::Integer(id) = val {
+                            let k = format!("{table}.{}", col.name);
+                            let cur = self.auto_increment_state.get(&k).copied().unwrap_or(0);
+                            if *id > cur {
+                                self.auto_increment_state.insert(k, *id);
+                            }
+                        }
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -301,7 +365,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
     /// Reconstruct indexes from canonical profile schema/PK rows
     /// are admitted, and no stale on-disk index contents are trusted.
     pub(crate) fn rebuild_primary_indexes(&mut self) -> Result<(), OxidbError> {
-        use super::profile_rows::{collect_profile_schemas_mode, decode_profile_row};
+        use super::profile_rows::{collect_profile_schemas_flags, decode_profile_row};
         use crate::core::common::serialization::serialize_data_type;
         use crate::core::types::DataType;
         let committed = self
@@ -318,8 +382,18 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         let path = self.index_base_path()?;
         let mut indexes = IndexManager::new_with_auto_discovery(path, false)?;
         indexes.create_empty_hash_index(DEFAULT_VALUE_INDEX_NAME.into())?;
-        let schemas = collect_profile_schemas_mode(&rows, self.decimal_profile)?;
+        let schemas = collect_profile_schemas_flags(
+            rows.iter().map(|(k, v)| (k.as_slice(), v.as_slice())),
+            self.decimal_profile,
+            self.sql_parity_profile,
+        )?;
         for (table, schema) in &schemas {
+            if self.sql_parity_profile {
+                for col in schema.columns.iter().filter(|c| c.is_primary_key || c.is_unique) {
+                    indexes.create_empty_hash_index(format!("idx_{table}_{}", col.name))?;
+                }
+                continue;
+            }
             let col = schema
                 .columns
                 .iter()
@@ -329,8 +403,37 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         }
         for (key, bytes) in &rows {
             if key.starts_with(b"schema:")
+                || key.starts_with(b"sys:seq:")
+                || key.starts_with(b"sys:index:")
                 || (self.decimal_catalog_mode && key == super::decimal_catalog::CATALOG_KEY)
             {
+                continue;
+            }
+            if self.sql_parity_profile {
+                if let Some((table, values)) =
+                    super::constraints::decode_parity_row(key, bytes, &schemas)?
+                {
+                    let schema = &schemas[table];
+                    for (col, val) in schema.columns.iter().zip(&values) {
+                        if (col.is_primary_key || col.is_unique) && *val != DataType::Null {
+                            indexes.insert_into_index(
+                                &format!("idx_{table}_{}", col.name),
+                                &serialize_data_type(val)?,
+                                key,
+                            )?;
+                        }
+                        if col.sequence.is_some() || col.is_auto_increment {
+                            if let DataType::Integer(id) = val {
+                                let k = format!("{table}.{}", col.name);
+                                let cur = self.auto_increment_state.get(&k).copied().unwrap_or(0);
+                                if *id > cur {
+                                    self.auto_increment_state.insert(k, *id);
+                                }
+                            }
+                        }
+                    }
+                    continue;
+                }
                 continue;
             }
             let (table, pk, _) = decode_profile_row(key, bytes, &schemas)?;
@@ -477,10 +580,6 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         }
         if primary.data_type != ColumnType::Integer
             || !super::profile_rows::profile_value_matches(&column.data_type, value)
-            || schema
-                .columns
-                .iter()
-                .any(|col| !matches!(col.data_type, ColumnType::Integer | ColumnType::Text))
         {
             return Err(OxidbError::NotImplemented {
                 feature: "Secondary UNIQUE requires a canonical integer primary key; migrate the legacy database".into(),
