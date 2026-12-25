@@ -3,9 +3,10 @@ use crate::api::types::{DataSet, Row};
 use crate::core::common::OxidbError;
 use crate::core::query::executor::{
     decimal_catalog::{validate_observed_catalog, CATALOG_KEY},
-    profile_rows::{collect_profile_schemas_iter, decode_profile_row},
+    profile_rows::{collect_profile_schemas_flags, decode_profile_row},
 };
 use crate::core::storage::engine::implementations::file_storage::{
+    checkpoint::{CHECKPOINT_FILE, MAX_CHECKPOINT_BYTES},
     ObservedWal, MAX_OBSERVER_WAL_BYTES,
 };
 
@@ -31,6 +32,7 @@ enum ProfileVersion {
     V1,
     V2,
     V3,
+    V4,
 }
 
 impl ProfileVersion {
@@ -39,6 +41,7 @@ impl ProfileVersion {
             Self::V1 => b"KLEIO_SQL_TX_V1\n",
             Self::V2 => b"KLEIO_SQL_TX_V2_DECIMAL\n",
             Self::V3 => b"KLEIO_SQL_TX_V3_DECIMAL_INDEX\n",
+            Self::V4 => b"KLEIO_SQL_TX_V4_SQL\n",
         }
     }
 }
@@ -95,9 +98,42 @@ struct SignedReceipt {
     mac: [u8; 32],
 }
 
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct CheckpointClaim {
+    identity: FileIdentity,
+    bytes: u64,
+    sha256: [u8; 32],
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ClaimV2 {
+    format: u8,
+    version: ProfileVersion,
+    profile: PathBuf,
+    checkpoint: CheckpointClaim,
+    identity: FileIdentity,
+    bytes: u64,
+    latest_commit: u64,
+    next_lsn: u64,
+    sha256: [u8; 32],
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SignedReceiptV2 {
+    claim: ClaimV2,
+    mac: [u8; 32],
+}
+
 fn mac(claim: &Claim, key: &[u8; 32]) -> Result<[u8; 32], OxidbError> {
     // Claim struct field order and the explicit version define the receipt
     // format. The caller supplies a separate trusted IPC session key.
+    Ok(hmac_sha256(key, &serde_json::to_vec(claim)?))
+}
+
+fn mac_v2(claim: &ClaimV2, key: &[u8; 32]) -> Result<[u8; 32], OxidbError> {
     Ok(hmac_sha256(key, &serde_json::to_vec(claim)?))
 }
 
@@ -195,6 +231,44 @@ pub struct CommittedSnapshot {
     tables: BTreeMap<String, DataSet>,
 }
 
+fn capture_checkpoint_file(profile: &Path) -> Result<Option<Prefix>, OxidbError> {
+    let path = profile.join(CHECKPOINT_FILE);
+    let entry = match fs::symlink_metadata(&path) {
+        Ok(entry) => entry,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(err.into()),
+    };
+    if !entry.is_file() || entry.file_type().is_symlink() {
+        return Err(rejected("checkpoint is not a regular file"));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if entry.file_attributes() & 0x400 != 0 {
+            return Err(rejected("checkpoint reparse point"));
+        }
+    }
+    let mut file = File::open(&path)?;
+    let meta = file.metadata()?;
+    let identity = FileIdentity::capture(&meta)?;
+    if !meta.is_file() || FileIdentity::capture(&entry)? != identity {
+        return Err(rejected("checkpoint changed during admission"));
+    }
+    if meta.len() > MAX_CHECKPOINT_BYTES as u64 {
+        return Err(rejected("checkpoint exceeds byte limit"));
+    }
+    let len = usize::try_from(meta.len()).map_err(|_| rejected("unsupported checkpoint length"))?;
+    let mut bytes = Vec::new();
+    bytes.try_reserve_exact(len).map_err(|_| rejected("checkpoint allocation refused"))?;
+    bytes.resize(len, 0);
+    file.read_exact(&mut bytes)?;
+    let after = file.metadata()?;
+    if FileIdentity::capture(&after)? != identity || after.len() != meta.len() {
+        return Err(rejected("checkpoint changed during capture"));
+    }
+    Ok(Some(Prefix { identity, bytes }))
+}
+
 impl CommittedSnapshot {
     /// Read the writer-issued authenticated receipt using the trusted shared
     /// session key. A later append is safe; an earlier receipt remains a
@@ -207,6 +281,45 @@ impl CommittedSnapshot {
     ) -> Result<Self, OxidbError> {
         if receipt.len() > RECEIPT_LIMIT {
             return Err(rejected("receipt exceeds format bound"));
+        }
+        let raw: serde_json::Value = serde_json::from_slice(receipt)?;
+        let format = raw
+            .get("claim")
+            .and_then(|claim| claim.get("format"))
+            .and_then(serde_json::Value::as_u64);
+        if format == Some(2) {
+            let receipt: SignedReceiptV2 = serde_json::from_slice(receipt)?;
+            let claim = &receipt.claim;
+            if claim.format != 2 || !constant_time_eq_32(&receipt.mac, &mac_v2(claim, session_key)?)
+            {
+                return Err(rejected("receipt authentication or format mismatch"));
+            }
+            let profile = canonical_profile(profile.as_ref(), claim.version)?;
+            if profile != claim.profile {
+                return Err(rejected("receipt belongs to another profile"));
+            }
+            let checkpoint = capture_checkpoint_file(&profile)?
+                .ok_or_else(|| rejected("checkpoint required by receipt is missing"))?;
+            if checkpoint.identity != claim.checkpoint.identity
+                || checkpoint.bytes.len() as u64 != claim.checkpoint.bytes
+                || sha256(&checkpoint.bytes) != claim.checkpoint.sha256
+            {
+                return Err(rejected("receipt checkpoint identity or digest mismatch"));
+            }
+            let prefix = capture_prefix(&profile, Some(claim.bytes), |_| Ok(()))?;
+            if prefix.identity != claim.identity || sha256(&prefix.bytes) != claim.sha256 {
+                return Err(rejected("receipt WAL identity or digest mismatch"));
+            }
+            let observed = ObservedWal::decode_with_checkpoint(&checkpoint.bytes, &prefix.bytes)?;
+            drop(checkpoint);
+            drop(prefix);
+            if observed.latest_committed() != claim.latest_commit
+                || observed.next_lsn() != claim.next_lsn
+            {
+                return Err(rejected("receipt disagrees with physical commit authority"));
+            }
+            let tables = typed_tables(&observed, claim.version)?;
+            return Ok(Self { transaction: claim.latest_commit, tables });
         }
         let receipt: SignedReceipt = serde_json::from_slice(receipt)?;
         let claim = &receipt.claim;
@@ -270,7 +383,11 @@ fn visit_profile_rows<T>(
     {
         return Err(rejected("visible row/schema limit exceeded"));
     }
-    let schemas = collect_profile_schemas_iter(rows.clone(), version != ProfileVersion::V1)?;
+    let schemas = collect_profile_schemas_flags(
+        rows.clone(),
+        version != ProfileVersion::V1,
+        version == ProfileVersion::V4,
+    )?;
     if schemas.values().any(|schema| schema.columns.len() > COLUMN_LIMIT) {
         return Err(rejected("column limit exceeded"));
     }
@@ -353,7 +470,9 @@ impl Connection {
         if !self.executor.physical_authority || self.executor.poisoned {
             return Err(rejected("requires a healthy leased writer"));
         }
-        let version = if self.executor.decimal_catalog_mode {
+        let version = if self.executor.sql_parity_profile {
+            ProfileVersion::V4
+        } else if self.executor.decimal_catalog_mode {
             ProfileVersion::V3
         } else if self.executor.decimal_profile {
             ProfileVersion::V2
@@ -363,8 +482,12 @@ impl Connection {
         let store =
             self.executor.store.read().map_err(|_| rejected("writer store guard unavailable"))?;
         let profile = canonical_profile(store.observer_profile_path()?, version)?;
+        let checkpoint = capture_checkpoint_file(&profile)?;
         let prefix = capture_prefix(&profile, None, |file| store.sync_receipt_wal(file))?;
-        let observed = ObservedWal::decode(&prefix.bytes)?;
+        let observed = match &checkpoint {
+            Some(ckpt) => ObservedWal::decode_with_checkpoint(&ckpt.bytes, &prefix.bytes)?,
+            None => ObservedWal::decode(&prefix.bytes)?,
+        };
         store.verify_observed_wal(&observed)?;
         let latest_commit = self.executor.transaction_manager.latest_committed_tx_id();
         if observed.latest_committed() != latest_commit {
@@ -373,18 +496,41 @@ impl Connection {
         // Validate every admitted committed table and v3 descriptor; issuance
         // never signs a profile that the observer cannot safely decode.
         visit_profile_rows(&observed, version, &mut (), |_, _, _| {}, |_, _, _, _| Ok(()))?;
-        let claim = Claim {
-            format: 1,
-            version,
-            profile,
-            identity: prefix.identity,
-            bytes: prefix.bytes.len() as u64,
-            latest_commit,
-            next_lsn: observed.next_lsn(),
-            sha256: sha256(&prefix.bytes),
+        let receipt = match checkpoint {
+            Some(ckpt) => {
+                let claim = ClaimV2 {
+                    format: 2,
+                    version,
+                    profile,
+                    checkpoint: CheckpointClaim {
+                        identity: ckpt.identity,
+                        bytes: ckpt.bytes.len() as u64,
+                        sha256: sha256(&ckpt.bytes),
+                    },
+                    identity: prefix.identity,
+                    bytes: prefix.bytes.len() as u64,
+                    latest_commit,
+                    next_lsn: observed.next_lsn(),
+                    sha256: sha256(&prefix.bytes),
+                };
+                let mac = mac_v2(&claim, session_key)?;
+                serde_json::to_vec(&SignedReceiptV2 { claim, mac })?
+            }
+            None => {
+                let claim = Claim {
+                    format: 1,
+                    version,
+                    profile,
+                    identity: prefix.identity,
+                    bytes: prefix.bytes.len() as u64,
+                    latest_commit,
+                    next_lsn: observed.next_lsn(),
+                    sha256: sha256(&prefix.bytes),
+                };
+                let mac = mac(&claim, session_key)?;
+                serde_json::to_vec(&SignedReceipt { claim, mac })?
+            }
         };
-        let mac = mac(&claim, session_key)?;
-        let receipt = serde_json::to_vec(&SignedReceipt { claim, mac })?;
         if receipt.len() > RECEIPT_LIMIT {
             return Err(rejected("receipt exceeds format bound"));
         }

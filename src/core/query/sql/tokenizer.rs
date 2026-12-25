@@ -331,11 +331,22 @@ impl<'a> Tokenizer<'a> {
                     '=' | '<' | '>' | '!' => {
                         self.chars.next();
                         let mut end = idx + 1;
-                        // Only adjacent supported two-character operators combine.
-                        // Keep malformed forms such as `> =`, `==`, and `<>` separate.
-                        if ch != '=' && self.chars.peek().is_some_and(|&(_, next)| next == '=') {
+                        // Combine adjacent supported comparison operators:
+                        // `<=`, `>=`, `!=`, `<>`, and `<=>`. Keep malformed forms
+                        // such as `> =`, `==`, and `! =` separate.
+                        if ch == '<' && self.chars.peek().is_some_and(|&(_, next)| next == '>') {
                             self.chars.next();
                             end += 1;
+                        } else if ch != '='
+                            && self.chars.peek().is_some_and(|&(_, next)| next == '=')
+                        {
+                            self.chars.next();
+                            end += 1;
+                            if ch == '<' && self.chars.peek().is_some_and(|&(_, next)| next == '>')
+                            {
+                                self.chars.next();
+                                end += 1;
+                            }
                         }
                         tokens.push(Token::Operator(self.input[idx..end].to_string()));
                         self.current_pos = end;
@@ -587,8 +598,7 @@ mod tests {
                 Token::RParen,
                 Token::Semicolon,
                 Token::Operator("!=".to_string()),
-                Token::Operator("<".to_string()), // This will be tokenized as < and then >
-                Token::Operator(">".to_string()),
+                Token::Operator("<>".to_string()),
                 Token::EOF,
             ]
         );

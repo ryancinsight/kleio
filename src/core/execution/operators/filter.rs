@@ -1,3 +1,5 @@
+mod three_valued;
+
 use crate::core::common::types::value::cmp_signed_float;
 use crate::core::common::OxidbError;
 use crate::core::execution::{ExecutionOperator, Tuple};
@@ -6,6 +8,8 @@ use crate::core::types::{schema::Schema, DataType};
 use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::sync::Arc;
+use three_valued::eval_three_valued;
+pub(crate) use three_valued::{like_match, Tribool};
 
 pub struct FilterOperator {
     /// The input operator that provides tuples.
@@ -17,12 +21,20 @@ pub struct FilterOperator {
 }
 
 /// Order two values that the comparison `op` can take.
-fn order(left: &DataType, right: &DataType, op: &str) -> Result<Ordering, OxidbError> {
+pub(crate) fn order(left: &DataType, right: &DataType, op: &str) -> Result<Ordering, OxidbError> {
     match (left, right) {
         (DataType::Integer(a), DataType::Integer(b)) => Ok(a.cmp(b)),
         (DataType::Decimal(a), DataType::Decimal(b)) => Ok(a.cmp(b)),
         (DataType::Float(a), DataType::Float(b)) => Ok(a.cmp(b)),
         (DataType::String(a), DataType::String(b)) => Ok(a.cmp(b)),
+        (DataType::Boolean(a), DataType::Boolean(b)) => Ok(a.cmp(b)),
+        (DataType::Date(a), DataType::Date(b)) => Ok(a.cmp(b)),
+        (DataType::Time(a), DataType::Time(b)) => Ok(a.cmp(b)),
+        (DataType::Timestamp(a), DataType::Timestamp(b)) => Ok(a.cmp(b)),
+        (DataType::TimestampTz(a), DataType::TimestampTz(b)) => Ok(a.cmp(b)),
+        (DataType::Interval(a), DataType::Interval(b)) => Ok(a.cmp(b)),
+        (DataType::Uuid(a), DataType::Uuid(b)) => Ok(a.cmp(b)),
+        (DataType::RawBytes(a), DataType::RawBytes(b)) => Ok(a.cmp(b)),
         // OrderedFloat puts NaN after all numbers.
         (DataType::Float(a), DataType::Integer(b)) => {
             Ok(cmp_signed_float(*b, a.0).map_or(Ordering::Greater, Ordering::reverse))
@@ -34,8 +46,8 @@ fn order(left: &DataType, right: &DataType, op: &str) -> Result<Ordering, OxidbE
     }
 }
 
-/// Compare two non-null values for `=` / `!=`, rejecting mismatched types.
-fn equal(left: &DataType, right: &DataType, op: &str) -> Result<bool, OxidbError> {
+/// Compare two non-null values for `=` / `!=` / `<>`, rejecting mismatched types.
+pub(crate) fn equal(left: &DataType, right: &DataType, op: &str) -> Result<bool, OxidbError> {
     match (left, right) {
         (DataType::Integer(a), DataType::Float(b)) => {
             Ok(cmp_signed_float(*a, b.0).is_some_and(Ordering::is_eq))
@@ -60,9 +72,27 @@ fn validate_predicate_columns(expr: &Expression, schema: &Schema) -> Result<(), 
             }
             Ok(())
         }
-        Expression::CompareOp { left, right, .. } | Expression::BinaryOp { left, right, .. } => {
+        Expression::CompareOp { left, right, .. }
+        | Expression::BinaryOp { left, right, .. }
+        | Expression::IsDistinctFrom { left, right, .. } => {
             validate_predicate_columns(left, schema)?;
             validate_predicate_columns(right, schema)
+        }
+        Expression::InList { expr, list, .. } => {
+            validate_predicate_columns(expr, schema)?;
+            for item in list {
+                validate_predicate_columns(item, schema)?;
+            }
+            Ok(())
+        }
+        Expression::Between { expr, low, high, .. } => {
+            validate_predicate_columns(expr, schema)?;
+            validate_predicate_columns(low, schema)?;
+            validate_predicate_columns(high, schema)
+        }
+        Expression::Like { expr, pattern, .. } => {
+            validate_predicate_columns(expr, schema)?;
+            validate_predicate_columns(pattern, schema)
         }
         Expression::UnaryOp { expr, .. } => validate_predicate_columns(expr, schema),
         Expression::Literal(_) => Ok(()),
@@ -103,74 +133,15 @@ impl FilterOperator {
         predicate: &Expression,
         schema: Option<&Arc<Schema>>,
     ) -> Result<bool, OxidbError> {
-        match predicate {
-            Expression::CompareOp { left, op, right } => {
-                let left_val_cow = Self::evaluate_expression_to_datatype(tuple, left, schema)?;
-                if matches!(op.as_str(), "IS NULL" | "IS NOT NULL") {
-                    if !matches!(right.as_ref(), Expression::Literal(DataType::Null)) {
-                        return Err(OxidbError::InvalidInput {
-                            message: format!("{op} predicate requires a literal NULL operand"),
-                        });
-                    }
-                    let is_null = matches!(&*left_val_cow, DataType::Null);
-                    return Ok(if op == "IS NULL" { is_null } else { !is_null });
-                }
-                let right_val_cow = Self::evaluate_expression_to_datatype(tuple, right, schema)?;
+        Ok(eval_three_valued(tuple, predicate, schema)? == Tribool::True)
+    }
 
-                // Dereference Cow to get &DataType for comparison
-                let left_val = &*left_val_cow;
-                let right_val = &*right_val_cow;
-
-                // A WHERE filter keeps only TRUE. Ordinary SQL comparisons with
-                // NULL are UNKNOWN, so discard the row without changing DataType
-                // equality/order or treating an unsupported operator as valid.
-                if matches!(op.as_str(), "=" | "!=" | "<" | ">" | "<=" | ">=")
-                    && (matches!(left_val, DataType::Null) || matches!(right_val, DataType::Null))
-                {
-                    return Ok(false);
-                }
-
-                match op.as_str() {
-                    "=" => equal(left_val, right_val, op),
-                    "!=" => equal(left_val, right_val, op).map(|eq| !eq),
-                    ">" => Ok(order(left_val, right_val, op)?.is_gt()),
-                    "<" => Ok(order(left_val, right_val, op)?.is_lt()),
-                    ">=" => Ok(order(left_val, right_val, op)?.is_ge()),
-                    "<=" => Ok(order(left_val, right_val, op)?.is_le()),
-                    _ => Err(OxidbError::NotImplemented {
-                        feature: format!("Operator '{op}' not implemented in CompareOp."),
-                    }),
-                }
-            }
-            // If other Expression variants (Literal, Column, BinaryOp) can be predicates:
-            Expression::Literal(DataType::Boolean(b)) => Ok(*b), // e.g. WHERE true
-            Expression::BinaryOp { left, op, right } => {
-                // Evaluate left and right sub-expressions recursively
-                let left_result = Self::static_evaluate_predicate(tuple, left, schema)?;
-
-                // Short-circuit for AND and OR
-                match op.as_str() {
-                    "AND" => {
-                        if !left_result {
-                            return Ok(false); // Short-circuit if left is false
-                        }
-                        Self::static_evaluate_predicate(tuple, right, schema)
-                    }
-                    "OR" => {
-                        if left_result {
-                            return Ok(true); // Short-circuit if left is true
-                        }
-                        Self::static_evaluate_predicate(tuple, right, schema)
-                    }
-                    _ => Err(OxidbError::NotImplemented {
-                        feature: format!("Logical operator '{op}' not implemented in BinaryOp."),
-                    }),
-                }
-            }
-            _ => Err(OxidbError::NotImplemented {
-                feature: "This type of expression is not supported as a predicate yet for direct evaluation in filter".to_string(),
-            }),
-        }
+    pub(super) fn eval_operand<'a>(
+        tuple: &'a Tuple,
+        expr: &Expression,
+        schema: Option<&Arc<Schema>>,
+    ) -> Result<Cow<'a, DataType>, OxidbError> {
+        Self::evaluate_expression_to_datatype(tuple, expr, schema)
     }
 
     /// Helper function to evaluate an expression to a concrete `DataType`.

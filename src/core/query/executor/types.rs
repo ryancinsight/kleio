@@ -72,6 +72,13 @@ impl ValueConverter {
             Value::Vector(v) => Self::convert_vector_to_datatype(v),
             Value::Null => DataType::Null,
             Value::Decimal(value) => DataType::Decimal(*value),
+            Value::Date(d) => DataType::Date(*d),
+            Value::Time(t) => DataType::Time(*t),
+            Value::Timestamp(ts) => DataType::Timestamp(*ts),
+            Value::TimestampTz(ts) => DataType::TimestampTz(*ts),
+            Value::Interval(iv) => DataType::Interval(*iv),
+            Value::Uuid(u) => DataType::Uuid(*u),
+            Value::Json(j) => DataType::JsonBlob(crate::core::types::JsonValue(j.clone())),
         }
     }
 

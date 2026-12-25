@@ -166,7 +166,9 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
                 column.data_type,
                 crate::core::common::types::ColumnType::Integer
                     | crate::core::common::types::ColumnType::Text
+                    | crate::core::common::types::ColumnType::Varchar(_)
                     | crate::core::common::types::ColumnType::Decimal(_)
+                    | crate::core::common::types::ColumnType::Numeric
             ) && !super::profile_rows::profile_value_matches(&column.data_type, value)
             {
                 return Err(OxidbError::ConstraintViolation(format!(
@@ -319,6 +321,15 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
 
                     // --- Start: Per-column index updates for UPDATE ---
                     let original_map_data_for_indexes = map_data.clone(); // Clone original map_data for fetching old values
+                    if self.sql_parity_profile {
+                        super::constraints::enforce_fk_on_update(
+                            self,
+                            &source_table_name,
+                            &original_map_data_for_indexes,
+                            &temp_updated_map_data,
+                            0,
+                        )?;
+                    }
 
                     for col_def in &schema.columns {
                         if col_def.is_primary_key || col_def.is_unique {
