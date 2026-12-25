@@ -15,6 +15,7 @@ enum ProjectionKind {
     All,
     Prefix(usize),
     Single(usize),
+    Small { indices: Vec<usize>, last_uses: u16, max_index: usize },
     Explicit { columns: Arc<[ProjectedColumn]>, max_index: usize },
 }
 
@@ -38,6 +39,17 @@ impl ProjectionPlan {
             ProjectionKind::Prefix(indices.len())
         } else if let [index] = indices.as_slice() {
             ProjectionKind::Single(*index)
+        } else if indices.len() <= u16::BITS as usize {
+            // Reuse the supplied index vector for small projections. This
+            // bounded suffix check is once per query, never once per row.
+            let max_index = *indices.iter().max().expect("nonempty projection");
+            let mut last_uses = 0u16;
+            for (position, index) in indices.iter().enumerate() {
+                if !indices[position + 1..].contains(index) {
+                    last_uses |= 1 << position;
+                }
+            }
+            ProjectionKind::Small { indices, last_uses, max_index }
         } else {
             let max_index = *indices.iter().max().expect("nonempty projection");
             let ascending_unique = indices.windows(2).all(|pair| pair[0] < pair[1]);
@@ -83,28 +95,45 @@ impl ProjectionPlan {
                 }
                 Ok(vec![tuple.swap_remove(*index)])
             }
+            ProjectionKind::Small { indices, last_uses, max_index } => project_explicit(
+                tuple,
+                indices.len(),
+                *max_index,
+                indices.iter().enumerate().map(|(position, &index)| ProjectedColumn {
+                    index,
+                    last_use: last_uses & (1 << position) != 0,
+                }),
+            ),
             ProjectionKind::Explicit { columns, max_index } => {
-                if *max_index >= tuple.len() {
-                    let index = columns
-                        .iter()
-                        .find(|column| column.index >= tuple.len())
-                        .expect("maximum index is out of bounds")
-                        .index;
-                    return Err(invalid_index(index, tuple.len()));
-                }
-                let mut result = Vec::with_capacity(columns.len());
-                for column in columns.iter() {
-                    let value = &mut tuple[column.index];
-                    result.push(if column.last_use {
-                        std::mem::replace(value, DataType::Null)
-                    } else {
-                        value.clone()
-                    });
-                }
-                Ok(result)
+                project_explicit(tuple, columns.len(), *max_index, columns.iter().copied())
             }
         }
     }
+}
+
+fn project_explicit(
+    mut tuple: Tuple,
+    width: usize,
+    max_index: usize,
+    mut columns: impl Iterator<Item = ProjectedColumn>,
+) -> Result<Tuple, OxidbError> {
+    if max_index >= tuple.len() {
+        let index = columns
+            .find(|column| column.index >= tuple.len())
+            .expect("maximum index is out of bounds")
+            .index;
+        return Err(invalid_index(index, tuple.len()));
+    }
+    let mut result = Vec::with_capacity(width);
+    for column in columns {
+        let value = &mut tuple[column.index];
+        result.push(if column.last_use {
+            std::mem::replace(value, DataType::Null)
+        } else {
+            value.clone()
+        });
+    }
+    Ok(result)
 }
 
 pub struct ProjectOperator {
@@ -223,6 +252,52 @@ mod tests {
             assert_eq!(result, expected);
             assert_eq!(result.iter().map(text_ptr).collect::<Vec<_>>(), pointers);
             assert_eq!(result.capacity(), 2);
+        }
+    }
+
+    #[test]
+    fn small_mask_boundary_reuses_indices_and_large_plan_shares_steps() {
+        for width in [16, 17] {
+            let pattern: Vec<_> = (0..width).map(|i| [2, 0, 1][i % 3]).collect();
+            let indices = pattern.clone();
+            let ptr = indices.as_ptr();
+            let plan = ProjectionPlan::new(indices);
+            let cloned = plan.clone();
+            match (&plan.kind, &cloned.kind) {
+                (
+                    ProjectionKind::Small { indices, .. },
+                    ProjectionKind::Small { indices: copy, .. },
+                ) => {
+                    assert_eq!(width, 16);
+                    assert_eq!(indices.as_ptr(), ptr);
+                    assert_ne!(copy.as_ptr(), ptr);
+                }
+                (
+                    ProjectionKind::Explicit { columns, .. },
+                    ProjectionKind::Explicit { columns: copy, .. },
+                ) => {
+                    assert_eq!(width, 17);
+                    assert!(Arc::ptr_eq(columns, copy));
+                }
+                _ => panic!("wrong projection representation"),
+            }
+            for current in [&plan, &cloned] {
+                let tuple: Tuple =
+                    (0..3).map(|i| DataType::String(i.to_string().repeat(256))).collect();
+                let pointers: Vec<_> = tuple.iter().map(text_ptr).collect();
+                let expected: Vec<_> = pattern.iter().map(|&i| tuple[i].clone()).collect();
+                let result = current.project(tuple).unwrap();
+                assert_eq!(result, expected);
+                for (i, pointer) in pointers.into_iter().enumerate() {
+                    assert_eq!(
+                        text_ptr(&result[pattern.iter().rposition(|&j| i == j).unwrap()]),
+                        pointer
+                    );
+                }
+                assert!(matches!(current.project(vec![DataType::Null]),
+                    Err(OxidbError::Internal(message)) if message ==
+                    "Projection index 2 out of bounds for tuple length 1"));
+            }
         }
     }
 
