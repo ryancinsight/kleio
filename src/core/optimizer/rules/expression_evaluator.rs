@@ -131,6 +131,11 @@ impl ExpressionEvaluator {
                 let simplified_comp = self.simplify_comparison(comp)?;
                 Ok(ConditionTree::Comparison(simplified_comp))
             }
+            ConditionTree::InList { .. }
+            | ConditionTree::Between { .. }
+            | ConditionTree::Like { .. }
+            | ConditionTree::IsDistinctFrom { .. }
+            | ConditionTree::BooleanLiteral(_) => Ok(condition.clone()),
         }
     }
 

@@ -285,8 +285,8 @@ fn test_parse_create_table_with_constraints() {
             // email VARCHAR(255) NOT NULL UNIQUE
             let email_col = &create_stmt.columns[1];
             assert_eq!(email_col.name, "email");
-            // Parser simplifies VARCHAR(255) to Text as it doesn't store length parameter in AstDataType::Text
-            assert_eq!(email_col.data_type, AstDataType::Text);
+            // Parser preserves explicit VARCHAR(255) length for strict write enforcement.
+            assert_eq!(email_col.data_type, AstDataType::Varchar(255));
             assert_eq!(email_col.constraints.len(), 2);
             assert!(email_col.constraints.contains(&AstColumnConstraint::NotNull));
             assert!(email_col.constraints.contains(&AstColumnConstraint::Unique));

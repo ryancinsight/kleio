@@ -93,6 +93,9 @@ fn test_schema_serialization_and_get_column_index() {
                 is_primary_key: true,
                 is_unique: true,
                 is_auto_increment: false,
+                default_expr: None,
+                check_expr: None,
+                sequence: None,
             },
             ColumnDef {
                 name: "name".to_string(),
@@ -101,8 +104,12 @@ fn test_schema_serialization_and_get_column_index() {
                 is_primary_key: false,
                 is_unique: false,
                 is_auto_increment: false,
+                default_expr: None,
+                check_expr: None,
+                sequence: None,
             },
         ],
+        constraints: Vec::new(),
     };
 
     assert_eq!(schema.get_column_index("id"), Some(0));

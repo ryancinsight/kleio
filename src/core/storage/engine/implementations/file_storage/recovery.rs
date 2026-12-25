@@ -1,3 +1,4 @@
+use super::checkpoint::{decode_checkpoint_bytes, CheckpointWatermark};
 use crate::core::common::OxidbError;
 use crate::core::storage::engine::{
     traits::{append_delete, append_put, RowEvent},
@@ -29,6 +30,7 @@ pub(super) fn replay_wal_into_cache(
     cache: &mut HashMap<Vec<u8>, Vec<RowEvent<Vec<u8>>>>,
     wal_file_path: &Path,
     strict: bool,
+    watermark: Option<CheckpointWatermark>,
 ) -> Result<RecoveredDecisions, OxidbError> {
     let wal_file = match File::open(wal_file_path) {
         Ok(file) => file,
@@ -39,7 +41,8 @@ pub(super) fn replay_wal_into_cache(
     };
     let mut wal_file = wal_file;
     let length = wal_file.metadata()?.len();
-    let mut recovered = replay_prefix_into_cache(cache, &mut wal_file, length, strict, None)?;
+    let mut recovered =
+        replay_prefix_into_cache(cache, &mut wal_file, length, strict, None, watermark)?;
     if wal_file.metadata()?.len() < length {
         return Err(OxidbError::Storage("Physical WAL was truncated during recovery".into()));
     }
@@ -104,6 +107,7 @@ fn replay_prefix_into_cache<R: Read + Seek>(
     length: u64,
     strict: bool,
     limits: Option<ObserverLimits>,
+    watermark: Option<CheckpointWatermark>,
 ) -> Result<RecoveredDecisions, OxidbError> {
     let mut reader = BufReader::new(source.take(length));
     let mut committed = HashSet::new();
@@ -112,9 +116,19 @@ fn replay_prefix_into_cache<R: Read + Seek>(
     let mut pending = HashSet::new();
     let mut invalid_tail = false;
     let mut unfinished_from = None;
-    let mut next_lsn = 0u64;
-    let mut last_tx = 0u64;
-    let mut last_terminal = false;
+    let base_lsn = watermark.map_or(0, |w| w.base_lsn);
+    let base_tx = watermark.map_or(0, |w| w.highest_tx_id);
+    if let Some(w) = watermark {
+        if w.latest_committed_tx > 0 {
+            committed.insert(w.latest_committed_tx);
+        }
+        if w.highest_tx_id > w.latest_committed_tx {
+            pending.insert(w.highest_tx_id);
+        }
+    }
+    let mut next_lsn = base_lsn;
+    let mut last_tx = base_tx;
+    let mut last_terminal = watermark.is_some();
 
     // Retain decisions, not row payloads. A truncated or malformed tail cannot supply a decision.
     loop {
@@ -146,6 +160,14 @@ fn replay_prefix_into_cache<R: Read + Seek>(
                             (*transaction_id, true)
                         }
                     };
+                    if watermark.is_some() && lsn < base_lsn {
+                        if id == 0 || id > base_tx {
+                            return Err(OxidbError::Storage(
+                                "Pre-checkpoint WAL record exceeds checkpoint tx watermark".into(),
+                            ));
+                        }
+                        continue;
+                    }
                     if id == 0
                         || id < last_tx
                         || (id == last_tx && last_terminal)
@@ -208,6 +230,11 @@ fn replay_prefix_into_cache<R: Read + Seek>(
             &mut reader,
             limits.map_or(MAX_FIELD_BYTES, |limits| limits.field_bytes),
         )? {
+            WalEntry::Put { lsn, .. }
+            | WalEntry::Delete { lsn, .. }
+            | WalEntry::TransactionCommit { lsn, .. }
+            | WalEntry::TransactionRollback { lsn, .. }
+                if watermark.is_some() && lsn < base_lsn => {}
             WalEntry::Put { key, value, transaction_id, .. } if eligible(transaction_id) => {
                 append_put(cache.entry(key).or_default(), transaction_id, value);
             }
@@ -264,12 +291,33 @@ impl ObservedWal {
             prefix.len() as u64,
             true,
             Some(OBSERVER_LIMITS),
+            None,
         )?;
         Ok(Self { cache, decisions })
     }
 
-    pub(super) fn committed(&self) -> &HashSet<u64> {
-        &self.decisions.committed
+    pub(crate) fn decode_with_checkpoint(
+        checkpoint_bytes: &[u8],
+        wal_prefix: &[u8],
+    ) -> Result<Self, OxidbError> {
+        if wal_prefix.len() > MAX_OBSERVER_WAL_BYTES {
+            return Err(OxidbError::Storage("Snapshot WAL byte limit exceeded".into()));
+        }
+        let ckpt =
+            decode_checkpoint_bytes(checkpoint_bytes, super::checkpoint::MAX_CHECKPOINT_BYTES)?;
+        let mut cache = HashMap::with_capacity(ckpt.entries.len());
+        for (key, value) in ckpt.entries {
+            cache.insert(key, vec![RowEvent::put(ckpt.watermark.latest_committed_tx, value)]);
+        }
+        let decisions = replay_prefix_into_cache(
+            &mut cache,
+            std::io::Cursor::new(wal_prefix),
+            wal_prefix.len() as u64,
+            true,
+            Some(OBSERVER_LIMITS),
+            Some(ckpt.watermark),
+        )?;
+        Ok(Self { cache, decisions })
     }
 
     pub(crate) fn latest_committed(&self) -> u64 {
@@ -332,7 +380,7 @@ mod tests {
         for strict in [false, true] {
             let mut cache = HashMap::new();
             let source = FailedRead(Cursor::new(bytes.clone()));
-            let result = replay_prefix_into_cache(&mut cache, source, length, strict, None);
+            let result = replay_prefix_into_cache(&mut cache, source, length, strict, None, None);
             assert!(matches!(
                 result,
                 Err(OxidbError::Io(e)) if e.kind() == ErrorKind::PermissionDenied
