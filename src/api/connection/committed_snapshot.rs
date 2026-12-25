@@ -3,7 +3,7 @@ use crate::api::types::{DataSet, Row};
 use crate::core::common::OxidbError;
 use crate::core::query::executor::{
     decimal_catalog::{validate_observed_catalog, CATALOG_KEY},
-    profile_rows::{collect_profile_schemas_iter, decode_profile_row},
+    profile_rows::{collect_profile_schemas_flags, decode_profile_row},
 };
 use crate::core::storage::engine::implementations::file_storage::{
     checkpoint::{CHECKPOINT_FILE, MAX_CHECKPOINT_BYTES},
@@ -32,6 +32,7 @@ enum ProfileVersion {
     V1,
     V2,
     V3,
+    V4,
 }
 
 impl ProfileVersion {
@@ -40,6 +41,7 @@ impl ProfileVersion {
             Self::V1 => b"KLEIO_SQL_TX_V1\n",
             Self::V2 => b"KLEIO_SQL_TX_V2_DECIMAL\n",
             Self::V3 => b"KLEIO_SQL_TX_V3_DECIMAL_INDEX\n",
+            Self::V4 => b"KLEIO_SQL_TX_V4_SQL\n",
         }
     }
 }
@@ -381,7 +383,11 @@ fn visit_profile_rows<T>(
     {
         return Err(rejected("visible row/schema limit exceeded"));
     }
-    let schemas = collect_profile_schemas_iter(rows.clone(), version != ProfileVersion::V1)?;
+    let schemas = collect_profile_schemas_flags(
+        rows.clone(),
+        version != ProfileVersion::V1,
+        version == ProfileVersion::V4,
+    )?;
     if schemas.values().any(|schema| schema.columns.len() > COLUMN_LIMIT) {
         return Err(rejected("column limit exceeded"));
     }
@@ -464,7 +470,9 @@ impl Connection {
         if !self.executor.physical_authority || self.executor.poisoned {
             return Err(rejected("requires a healthy leased writer"));
         }
-        let version = if self.executor.decimal_catalog_mode {
+        let version = if self.executor.sql_parity_profile {
+            ProfileVersion::V4
+        } else if self.executor.decimal_catalog_mode {
             ProfileVersion::V3
         } else if self.executor.decimal_profile {
             ProfileVersion::V2

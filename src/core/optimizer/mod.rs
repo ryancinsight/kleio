@@ -284,14 +284,84 @@ impl Optimizer {
                     }
                 }
             }
-            _ => {
-                // Complex conditions (AND, OR, NOT) are not yet fully supported in the optimizer
-                // Returning a placeholder that evaluates to true (1=1) would be dangerous
-                // as it could cause DELETE/UPDATE to affect all rows unintentionally
-                Err(OxidbError::NotImplemented {
-                    feature: "Complex condition trees (AND, OR, NOT) in optimizer".to_string(),
+            ConditionTree::And(left, right) => Ok(Expression::BinaryOp {
+                left: Box::new(self.convert_simple_condition_to_expression(left)?),
+                op: "AND".to_string(),
+                right: Box::new(self.convert_simple_condition_to_expression(right)?),
+            }),
+            ConditionTree::Or(left, right) => Ok(Expression::BinaryOp {
+                left: Box::new(self.convert_simple_condition_to_expression(left)?),
+                op: "OR".to_string(),
+                right: Box::new(self.convert_simple_condition_to_expression(right)?),
+            }),
+            ConditionTree::Not(inner) => Ok(Expression::UnaryOp {
+                op: "NOT".to_string(),
+                expr: Box::new(self.convert_simple_condition_to_expression(inner)?),
+            }),
+            ConditionTree::InList { column, values, negated } => {
+                let mut list = Vec::with_capacity(values.len());
+                for val in values {
+                    list.push(Self::convert_ast_operand(val)?);
+                }
+                Ok(Expression::InList {
+                    expr: Box::new(Expression::Column(column.clone())),
+                    list,
+                    negated: *negated,
                 })
             }
+            ConditionTree::Between { column, low, high, negated } => Ok(Expression::Between {
+                expr: Box::new(Expression::Column(column.clone())),
+                low: Box::new(Self::convert_ast_operand(low)?),
+                high: Box::new(Self::convert_ast_operand(high)?),
+                negated: *negated,
+            }),
+            ConditionTree::Like { column, pattern, case_insensitive, negated } => {
+                Ok(Expression::Like {
+                    expr: Box::new(Expression::Column(column.clone())),
+                    pattern: Box::new(Self::convert_ast_operand(pattern)?),
+                    case_insensitive: *case_insensitive,
+                    negated: *negated,
+                })
+            }
+            ConditionTree::IsDistinctFrom { left, right, negated } => {
+                Ok(Expression::IsDistinctFrom {
+                    left: Box::new(Self::convert_ast_operand(left)?),
+                    right: Box::new(Self::convert_ast_operand(right)?),
+                    negated: *negated,
+                })
+            }
+            ConditionTree::BooleanLiteral(value) => {
+                Ok(Expression::Literal(crate::core::types::DataType::Boolean(*value)))
+            }
+        }
+    }
+
+    fn convert_ast_operand(
+        value: &crate::core::query::sql::ast::AstExpressionValue,
+    ) -> Result<Expression, OxidbError> {
+        use crate::core::query::sql::ast::{AstExpressionValue, AstLiteralValue};
+        match value {
+            AstExpressionValue::Literal(literal_value) => {
+                let data_type = match literal_value {
+                    AstLiteralValue::Number(n) => {
+                        crate::core::query::sql::translator::parse_sql_number_literal(n)?
+                    }
+                    AstLiteralValue::String(s) => DataType::String(s.clone()),
+                    AstLiteralValue::Boolean(b) => DataType::Boolean(*b),
+                    AstLiteralValue::Null => DataType::Null,
+                    AstLiteralValue::Decimal(v) => DataType::Decimal(*v),
+                    AstLiteralValue::Vector(_) => {
+                        return Err(OxidbError::NotImplemented {
+                            feature: "Vector literals in WHERE clauses".to_string(),
+                        });
+                    }
+                };
+                Ok(Expression::Literal(data_type))
+            }
+            AstExpressionValue::ColumnIdentifier(col_name) => {
+                Ok(Expression::Column(col_name.clone()))
+            }
+            AstExpressionValue::Parameter(_) => Ok(Expression::Literal(DataType::Null)),
         }
     }
 
@@ -564,6 +634,28 @@ pub enum Expression {
         // Added for NOT
         op: String, // e.g., "NOT"
         expr: Box<Expression>,
+    },
+    InList {
+        expr: Box<Expression>,
+        list: Vec<Expression>,
+        negated: bool,
+    },
+    Between {
+        expr: Box<Expression>,
+        low: Box<Expression>,
+        high: Box<Expression>,
+        negated: bool,
+    },
+    Like {
+        expr: Box<Expression>,
+        pattern: Box<Expression>,
+        case_insensitive: bool,
+        negated: bool,
+    },
+    IsDistinctFrom {
+        left: Box<Expression>,
+        right: Box<Expression>,
+        negated: bool,
     },
 }
 

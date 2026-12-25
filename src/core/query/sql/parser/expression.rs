@@ -1,7 +1,6 @@
 use super::core::SqlParser;
 use crate::core::query::sql::ast::{
-    AggregateFunction, Assignment, AstExpressionValue, AstLiteralValue, Condition, ConditionTree,
-    SelectColumn,
+    AggregateFunction, Assignment, AstExpressionValue, AstLiteralValue, ConditionTree, SelectColumn,
 };
 use crate::core::query::sql::errors::SqlParseError;
 use crate::core::query::sql::tokenizer::Token; // For matching specific tokens
@@ -207,88 +206,8 @@ impl SqlParser {
         }
     }
 
-    // Parses a base condition, e.g., column = value or (condition_tree)
-    fn parse_condition_factor(&mut self) -> Result<ConditionTree, SqlParseError> {
-        if self.peek_is_identifier_str("NOT") {
-            self.consume_any().ok_or(SqlParseError::UnexpectedEOF)?; // Consume NOT
-            let condition = self.parse_condition_factor()?; // Recurse for the condition to negate
-            return Ok(ConditionTree::Not(Box::new(condition)));
-        }
-
-        if self.match_token(Token::LParen) {
-            self.consume(Token::LParen)?;
-            let condition = self.parse_condition_expr()?;
-            self.consume(Token::RParen)?;
-            Ok(condition)
-        } else {
-            let column = self
-                .parse_qualified_identifier("Expected column name, 'NOT', or '(' for condition")?;
-
-            if self.peek_is_identifier_str("IS") {
-                self.consume_any().ok_or(SqlParseError::UnexpectedEOF)?; // Consume IS
-                let mut is_not = false;
-                if self.peek_is_identifier_str("NOT") {
-                    self.consume_any().ok_or(SqlParseError::UnexpectedEOF)?;
-                    is_not = true;
-                }
-                self.expect_specific_identifier("NULL", "Expected NULL after IS [NOT]")?;
-                let final_operator =
-                    if is_not { "IS NOT NULL".to_string() } else { "IS NULL".to_string() };
-                return Ok(ConditionTree::Comparison(Condition {
-                    column,
-                    operator: final_operator,
-                    value: AstExpressionValue::Literal(AstLiteralValue::Null),
-                }));
-            }
-
-            let operator = self.expect_operator_any(
-                &["=", "!=", "<", ">", "<=", ">="],
-                "Expected comparison operator in condition",
-            )?;
-
-            // Attempt to parse RHS as literal, parameter, or qualified identifier
-            let rhs_value = if self.match_token(Token::Parameter) {
-                // Handle parameter placeholder
-                self.consume(Token::Parameter)?;
-                // For now, we'll use a simple counter for parameter indices
-                // This will need to be enhanced to track parameter positions properly
-                let param_index = self.parameter_count;
-                self.parameter_count += 1;
-                AstExpressionValue::Parameter(param_index)
-            } else if let Some(literal_val) = self.try_parse_literal_value()? {
-                AstExpressionValue::Literal(literal_val)
-            } else {
-                // Not a literal, try parsing as a qualified identifier
-                let col_ident = self.parse_qualified_identifier(
-                    "Expected literal, parameter (?), or column identifier for RHS of condition",
-                )?;
-                AstExpressionValue::ColumnIdentifier(col_ident)
-            };
-
-            Ok(ConditionTree::Comparison(Condition { column, operator, value: rhs_value }))
-        }
-    }
-
-    // Parses AND conditions (higher precedence than OR)
-    fn parse_condition_term(&mut self) -> Result<ConditionTree, SqlParseError> {
-        let mut left = self.parse_condition_factor()?;
-        while self.peek_is_identifier_str("AND") {
-            self.consume_any().ok_or(SqlParseError::UnexpectedEOF)?; // Consume AND
-            let right = self.parse_condition_factor()?;
-            left = ConditionTree::And(Box::new(left), Box::new(right));
-        }
-        Ok(left)
-    }
-
-    // Parses OR conditions (lower precedence than AND)
     pub(super) fn parse_condition_expr(&mut self) -> Result<ConditionTree, SqlParseError> {
-        let mut left = self.parse_condition_term()?;
-        while self.peek_is_identifier_str("OR") {
-            self.consume_any().ok_or(SqlParseError::UnexpectedEOF)?; // Consume OR
-            let right = self.parse_condition_term()?;
-            left = ConditionTree::Or(Box::new(left), Box::new(right));
-        }
-        Ok(left)
+        self.parse_predicate_or(0)
     }
 
     pub(super) fn parse_literal_value(

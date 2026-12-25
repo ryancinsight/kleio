@@ -41,6 +41,11 @@ impl Connection {
                 "Cannot checkpoint while a transaction is active".into(),
             ));
         }
+        if std::sync::Arc::strong_count(&self.executor.store) > 1 {
+            return Err(OxidbError::LockConflict {
+                message: "Cannot checkpoint while a SnapshotReader is active".into(),
+            });
+        }
         let written = {
             let mut store =
                 self.executor.store.write().map_err(|_| {

@@ -10,7 +10,7 @@ use std::cmp::Ordering; // Required for Ordering::Equal
 /// Equality preserves the variant (and IEEE equality for floats and vectors).
 /// Mixed integer/float ordering compares their exact numerical values, breaking
 /// ties with integer before float so ordering equality agrees with value equality.
-/// Unequal vectors and other incompatible types are unordered. SQL predicates
+/// Unequal vectors, unequal JSON values, and other incompatible types are unordered. SQL predicates
 /// implement their own numeric coercion rather than this representation order.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Value {
@@ -29,6 +29,13 @@ pub enum Value {
     /// Represents a null/missing value
     Null,
     Decimal(super::Decimal),
+    Date(super::SqlDate),
+    Time(super::SqlTime),
+    Timestamp(super::SqlTimestamp),
+    TimestampTz(super::SqlTimestampTz),
+    Interval(super::SqlInterval),
+    Uuid([u8; 16]),
+    Json(serde_json::Value),
 }
 
 impl Value {
@@ -54,6 +61,13 @@ impl Value {
             Self::Vector(_) => ColumnType::Vector(None), // Or determine dimension if stored
             Self::Null => ColumnType::Null,
             Self::Decimal(value) => ColumnType::Decimal(value.inferred_type()),
+            Self::Date(_) => ColumnType::Date,
+            Self::Time(_) => ColumnType::Time,
+            Self::Timestamp(_) => ColumnType::Timestamp,
+            Self::TimestampTz(_) => ColumnType::TimestampTz,
+            Self::Interval(_) => ColumnType::Interval,
+            Self::Uuid(_) => ColumnType::Uuid,
+            Self::Json(_) => ColumnType::Jsonb,
         }
     }
 }
@@ -124,6 +138,14 @@ impl PartialOrd for Value {
             // Equal vectors must compare equal; similarity is not a total order.
             (Self::Vector(a), Self::Vector(b)) => (a == b).then_some(Ordering::Equal),
             (Self::Null, Self::Null) => Some(Ordering::Equal),
+            (Self::Date(a), Self::Date(b)) => a.partial_cmp(b),
+            (Self::Time(a), Self::Time(b)) => a.partial_cmp(b),
+            (Self::Timestamp(a), Self::Timestamp(b)) => a.partial_cmp(b),
+            (Self::TimestampTz(a), Self::TimestampTz(b)) => a.partial_cmp(b),
+            (Self::Interval(a), Self::Interval(b)) => a.partial_cmp(b),
+            (Self::Uuid(a), Self::Uuid(b)) => a.partial_cmp(b),
+            // JSON has representation equality but no public total order.
+            (Self::Json(a), Self::Json(b)) => (a == b).then_some(Ordering::Equal),
             // All other combinations are non-compatible
             _ => None,
         }

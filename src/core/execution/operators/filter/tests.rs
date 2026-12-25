@@ -299,8 +299,8 @@ fn test_filter_unsupported_operator_in_binary() -> Result<(), OxidbError> {
 #[test]
 fn test_filter_unsupported_expression_type() -> Result<(), OxidbError> {
     let mock_input = MockInputOperator::new(vec![vec![DataType::Integer(1)]]);
-    // Using a Column as the top-level predicate is not directly evaluatable to bool without context
-    let predicate = Expression::Column("0".to_string());
+    // Using a non-boolean literal as the top-level predicate is not evaluatable to bool.
+    let predicate = Expression::Literal(DataType::Integer(1));
     let mut filter_op = FilterOperator::new(Box::new(mock_input), predicate);
     let result: Result<Vec<Tuple>, OxidbError> = filter_op.execute()?.collect();
     assert!(result.is_err());

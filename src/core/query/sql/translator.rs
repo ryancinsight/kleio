@@ -200,6 +200,16 @@ fn translate_statement(
                     ast::AstDataType::Boolean => ColumnType::Boolean,
                     ast::AstDataType::Float => ColumnType::Float,
                     ast::AstDataType::Blob => ColumnType::Blob,
+                    ast::AstDataType::Varchar(n) => ColumnType::Varchar(n),
+                    ast::AstDataType::Date => ColumnType::Date,
+                    ast::AstDataType::Time => ColumnType::Time,
+                    ast::AstDataType::Timestamp => ColumnType::Timestamp,
+                    ast::AstDataType::TimestampTz => ColumnType::TimestampTz,
+                    ast::AstDataType::Interval => ColumnType::Interval,
+                    ast::AstDataType::Uuid => ColumnType::Uuid,
+                    ast::AstDataType::Json => ColumnType::Json,
+                    ast::AstDataType::Jsonb => ColumnType::Jsonb,
+                    ast::AstDataType::Numeric => ColumnType::Numeric,
                     ast::AstDataType::Vector { dimension } => {
                         ColumnType::Vector(Some(dimension as usize))
                     }
@@ -243,6 +253,9 @@ fn translate_statement(
                     is_unique,
                     is_nullable,
                     is_auto_increment,
+                    default_expr: None,
+                    check_expr: None,
+                    sequence: None,
                 });
             }
             Ok(Command::CreateTable {
@@ -320,6 +333,14 @@ pub fn translate_datatype_to_ast_literal(
         DataType::Boolean(b) => Ok(ast::AstLiteralValue::Boolean(*b)),
         DataType::Null => Ok(ast::AstLiteralValue::Null),
                     DataType::RawBytes(bytes) => Ok(ast::AstLiteralValue::String(crate::core::common::hex::encode(bytes))),
+        DataType::Date(d) => Ok(ast::AstLiteralValue::String(d.to_string())),
+        DataType::Time(t) => Ok(ast::AstLiteralValue::String(t.to_string())),
+        DataType::Timestamp(ts) => Ok(ast::AstLiteralValue::String(ts.to_string())),
+        DataType::TimestampTz(ts) => Ok(ast::AstLiteralValue::String(ts.to_string())),
+        DataType::Interval(iv) => Ok(ast::AstLiteralValue::String(iv.to_string())),
+        DataType::Uuid(bytes) => Ok(ast::AstLiteralValue::String(
+            uuid::Uuid::from_bytes(*bytes).hyphenated().to_string(),
+        )),
         DataType::Map(_) | DataType::JsonBlob(_) => Err(OxidbError::SqlParsing(
             "Cannot translate complex DataType (Map/JsonBlob) to simple AST literal for conditions.".to_string(),
         )),
@@ -409,6 +430,24 @@ fn translate_literal(literal: &ast::AstLiteralValue) -> Result<DataType, OxidbEr
     }
 }
 
+fn translate_condition_operand(
+    expr: &ast::AstExpressionValue,
+    binder: &mut Binder<'_, impl BindValue>,
+) -> Result<commands::ConditionValue, OxidbError> {
+    match expr {
+        ast::AstExpressionValue::Literal(literal_val) => {
+            Ok(commands::ConditionValue::Literal(translate_literal(literal_val)?))
+        }
+        ast::AstExpressionValue::Parameter(index) => {
+            let value = binder.bind(*index)?;
+            Ok(commands::ConditionValue::Literal(value))
+        }
+        ast::AstExpressionValue::ColumnIdentifier(col_name) => {
+            Ok(commands::ConditionValue::Column(col_name.clone()))
+        }
+    }
+}
+
 // Renamed and updated to translate ConditionTree
 fn translate_condition_tree_to_sql_condition_tree(
     ast_tree: &ast::ConditionTree,
@@ -424,7 +463,11 @@ fn translate_condition_tree_to_sql_condition_tree(
                     let value = binder.bind(*index)?;
                     let exact_predicate = binder.allow_decimal_predicate
                         && matches!(value, DataType::Decimal(_) | DataType::Null);
-                    if ast_cond.operator != "=" && !exact_predicate {
+                    if !matches!(
+                        ast_cond.operator.as_str(),
+                        "=" | "!=" | "<>" | "<" | ">" | "<=" | ">=" | "<=>"
+                    ) && !exact_predicate
+                    {
                         return Err(OxidbError::NotImplemented {
                             feature: "bound non-equality predicate".to_string(),
                         });
@@ -468,6 +511,43 @@ fn translate_condition_tree_to_sql_condition_tree(
         ast::ConditionTree::Not(ast_cond) => {
             let sql_cond = translate_condition_tree_to_sql_condition_tree(ast_cond, binder)?;
             Ok(commands::SqlConditionTree::Not(Box::new(sql_cond)))
+        }
+        ast::ConditionTree::InList { column, values, negated } => {
+            let mut translated = Vec::with_capacity(values.len());
+            for value in values {
+                translated.push(translate_condition_operand(value, binder)?);
+            }
+            Ok(commands::SqlConditionTree::InList {
+                column: column.clone(),
+                values: translated,
+                negated: *negated,
+            })
+        }
+        ast::ConditionTree::Between { column, low, high, negated } => {
+            Ok(commands::SqlConditionTree::Between {
+                column: column.clone(),
+                low: translate_condition_operand(low, binder)?,
+                high: translate_condition_operand(high, binder)?,
+                negated: *negated,
+            })
+        }
+        ast::ConditionTree::Like { column, pattern, case_insensitive, negated } => {
+            Ok(commands::SqlConditionTree::Like {
+                column: column.clone(),
+                pattern: translate_condition_operand(pattern, binder)?,
+                case_insensitive: *case_insensitive,
+                negated: *negated,
+            })
+        }
+        ast::ConditionTree::IsDistinctFrom { left, right, negated } => {
+            Ok(commands::SqlConditionTree::IsDistinctFrom {
+                left: translate_condition_operand(left, binder)?,
+                right: translate_condition_operand(right, binder)?,
+                negated: *negated,
+            })
+        }
+        ast::ConditionTree::BooleanLiteral(value) => {
+            Ok(commands::SqlConditionTree::BooleanLiteral(*value))
         }
     }
 }
