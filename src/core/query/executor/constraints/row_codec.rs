@@ -92,7 +92,7 @@ pub(crate) fn decode_parity_row<'a>(
 }
 
 /// Decode a serialized row (`JsonSafeMap` JSON) into its raw field map.
-pub(super) fn decode_row_map(
+pub(crate) fn decode_row_map(
     bytes: &[u8],
 ) -> Result<std::collections::HashMap<Vec<u8>, DataType>, OxidbError> {
     let val = crate::core::common::serialization::deserialize_data_type(bytes)?;
@@ -103,7 +103,7 @@ pub(super) fn decode_row_map(
 }
 
 /// Serialize a row field map back into canonical bytes.
-pub(super) fn encode_row_map(
+pub(crate) fn encode_row_map(
     map: std::collections::HashMap<Vec<u8>, DataType>,
 ) -> Result<Vec<u8>, OxidbError> {
     crate::core::common::serialization::serialize_data_type(&DataType::Map(JsonSafeMap(map)))

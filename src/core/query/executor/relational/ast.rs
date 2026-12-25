@@ -4,7 +4,7 @@ use crate::core::common::types::Decimal;
 
 /// Wrapper for a single materialized row to satisfy container-shape conventions.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) struct EvalRow(pub(super) Box<[crate::core::types::DataType]>);
+pub(crate) struct EvalRow(pub(super) Box<[crate::core::types::DataType]>);
 
 impl EvalRow {
     pub(super) fn new(cells: Vec<crate::core::types::DataType>) -> Self {
@@ -15,14 +15,14 @@ impl EvalRow {
         self.0
     }
 
-    pub(super) fn cells(&self) -> &[crate::core::types::DataType] {
+    pub(crate) fn cells(&self) -> &[crate::core::types::DataType] {
         &self.0
     }
 }
 
 /// Top-level extended query (`WITH ... <set-op-tree> [ORDER BY ...] [LIMIT ...] [OFFSET ...]`).
 #[derive(Debug, Clone)]
-pub(super) struct ExtQuery {
+pub(crate) struct ExtQuery {
     pub(super) ctes: Vec<CteDef>,
     pub(super) recursive: bool,
     pub(super) body: QueryBody,

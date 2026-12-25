@@ -43,6 +43,9 @@ pub struct QueryExecutor<S: KeyValueStore<Vec<u8>, Vec<u8>>> {
     pub(crate) decimal_profile: bool,
     pub(crate) decimal_catalog_mode: bool,
     pub(crate) sql_parity_profile: bool,
+    pub(crate) aborted_tx_mode: bool,
+    pub(crate) tx_aborted: bool,
+    pub(crate) savepoints: Vec<super::savepoints::SavepointState>,
     pub(crate) decimal_catalog: Option<super::decimal_catalog::DecimalCatalog>,
     // Identity of this one leased executor, not a persisted index field.
     decimal_catalog_owner: Option<Arc<()>>,
@@ -147,6 +150,9 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
             decimal_profile,
             decimal_catalog_mode,
             sql_parity_profile,
+            aborted_tx_mode: sql_parity_profile,
+            tx_aborted: false,
+            savepoints: Vec::new(),
             decimal_catalog: None,
             decimal_catalog_owner: decimal_catalog_mode.then(|| Arc::new(())),
         };

@@ -14,7 +14,7 @@ use std::collections::HashMap;
 const MAX_FK_CASCADE_DEPTH: usize = 16;
 
 /// Collect all `(child_table, fk_spec)` referencing `parent_table`.
-pub(super) fn referencing_fks<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
+pub(crate) fn referencing_fks<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
     executor: &super::super::QueryExecutor<S>,
     parent_table: &str,
 ) -> Result<Vec<(String, ForeignKeySpec)>, OxidbError> {
@@ -200,7 +200,7 @@ pub(crate) fn enforce_fk_on_update<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + S
     Ok(())
 }
 
-pub(super) fn put_raw_key<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
+pub(crate) fn put_raw_key<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
     executor: &mut super::super::QueryExecutor<S>,
     key: Vec<u8>,
     value: Vec<u8>,
@@ -217,7 +217,7 @@ pub(super) fn put_raw_key<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'st
         .put(key, value, &tx, lsn)
 }
 
-pub(super) fn delete_raw_key<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
+pub(crate) fn delete_raw_key<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
     executor: &mut super::super::QueryExecutor<S>,
     key: &[u8],
 ) -> Result<(), OxidbError> {

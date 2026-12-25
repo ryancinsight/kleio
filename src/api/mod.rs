@@ -8,7 +8,7 @@ pub mod types;
 
 pub use connection::{
     CheckpointReceipt, CommittedSnapshot, Connection, DecimalIndexSnapshot, LegacyMigrationReceipt,
-    VendorMigrationReceipt,
+    SnapshotReader, VendorMigrationReceipt,
 };
 pub use types::{QueryResult, Row};
 

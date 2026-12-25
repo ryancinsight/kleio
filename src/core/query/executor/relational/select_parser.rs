@@ -37,7 +37,7 @@ const RESERVED_ALIAS_KWS: &[&str] = &[
 ];
 
 impl<'a> Cursor<'a> {
-    pub(super) fn parse_query(&mut self) -> Result<ExtQuery, OxidbError> {
+    pub(crate) fn parse_query(&mut self) -> Result<ExtQuery, OxidbError> {
         let mut ctes = Vec::new();
         let mut recursive = false;
         if self.eat_kw("WITH") {

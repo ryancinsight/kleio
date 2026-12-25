@@ -1,8 +1,10 @@
 mod checkpoint;
 mod decimal_snapshot;
 mod index_catalog;
+mod mvcc_reader;
 pub use checkpoint::CheckpointReceipt;
 pub use decimal_snapshot::DecimalIndexSnapshot;
+pub use mvcc_reader::SnapshotReader;
 mod migration;
 mod vendor_import;
 pub use vendor_import::VendorMigrationReceipt;
@@ -354,27 +356,40 @@ impl Connection {
         let _ = (sql, start, result);
     }
 
+    fn dispatch_parity_sql(
+        &mut self,
+        sql: &str,
+        params: &[Value],
+    ) -> Result<Option<QueryResult>, OxidbError> {
+        use crate::core::query::executor::{constraints, dml, relational, savepoints};
+        if let Some(ctrl) = savepoints::try_execute_tx_control(&mut self.executor, sql)? {
+            return Ok(Some(Self::execution_result_to_query_result(ctrl)));
+        }
+        if let Some(ext) = relational::try_execute_extended_select(&self.executor, sql, params)? {
+            return Ok(Some(Self::execution_result_to_query_result(ext)));
+        }
+        if let Some(ext_dml) = dml::try_execute_extended_dml(&mut self.executor, sql, params)? {
+            return Ok(Some(Self::execution_result_to_query_result(ext_dml)));
+        }
+        if let Some(ddl) =
+            constraints::try_execute_ddl_or_constrained(&mut self.executor, sql, params)?
+        {
+            return Ok(Some(Self::execution_result_to_query_result(ddl)));
+        }
+        Ok(None)
+    }
+
     pub fn query(&mut self, sql: &str) -> Result<QueryResult, OxidbError> {
         let start = self.start_query_timer();
-        let result = if let Some(ext) =
-            crate::core::query::executor::relational::try_execute_extended_select(
-                &self.executor,
-                sql,
-                &[],
-            )? {
-            Ok(Self::execution_result_to_query_result(ext))
-        } else if let Some(ddl) =
-            crate::core::query::executor::constraints::try_execute_ddl_or_constrained(
-                &mut self.executor,
-                sql,
-                &[],
-            )?
-        {
-            Ok(Self::execution_result_to_query_result(ddl))
-        } else {
-            let command = self.parse_command(sql)?;
-            self.query_command(command)
+        let result = match self.dispatch_parity_sql(sql, &[]) {
+            Ok(Some(qr)) => Ok(qr),
+            Ok(None) => self.parse_command(sql).and_then(|cmd| self.query_command(cmd)),
+            Err(err) => Err(err),
         };
+        crate::core::query::executor::savepoints::mark_aborted_on_error(
+            &mut self.executor,
+            &result,
+        );
         self.record_query_metrics(sql, start, &result);
         result
     }
@@ -510,77 +525,19 @@ impl Connection {
     /// ```
     pub fn execute(&mut self, sql: &str) -> Result<QueryResult, OxidbError> {
         let start = self.start_query_timer();
-        if let Some(ext) = crate::core::query::executor::relational::try_execute_extended_select(
-            &self.executor,
-            sql,
-            &[],
-        )? {
-            let result = Ok(Self::execution_result_to_query_result(ext));
-            self.record_query_metrics(sql, start, &result);
-            return result;
-        }
-        if let Some(ddl) =
-            crate::core::query::executor::constraints::try_execute_ddl_or_constrained(
-                &mut self.executor,
-                sql,
-                &[],
-            )?
-        {
-            let result = Ok(Self::execution_result_to_query_result(ddl));
-            self.record_query_metrics(sql, start, &result);
-            return result;
-        }
-        // Parse SQL to Command
-        let command = self.parse_command(sql)?;
-        let result = self.executor.execute_command(command)?;
-
-        // Convert ExecutionResult to rows affected count
-        use crate::core::query::executor::ExecutionResult;
-
-        let mapped = match result {
-            ExecutionResult::Updated { count } => QueryResult::RowsAffected(count as u64),
-            ExecutionResult::Deleted(success) => {
-                QueryResult::RowsAffected(if success { 1 } else { 0 })
+        let result = match self.dispatch_parity_sql(sql, &[]) {
+            Ok(Some(qr)) => Ok(qr),
+            Ok(None) => {
+                let command = self.parse_command(sql)?;
+                let exec = self.executor.execute_command(command)?;
+                Ok(Self::execution_result_to_query_result(exec))
             }
-            ExecutionResult::Success => QueryResult::Success,
-            ExecutionResult::Query { columns, rows } => {
-                let converted_rows = rows
-                    .into_iter()
-                    .map(|row_values| Row {
-                        values: row_values.into_vec().into_iter().map(data_type_to_value).collect(),
-                    })
-                    .collect();
-                QueryResult::Data(DataSet::new(columns, converted_rows))
-            }
-            ExecutionResult::Value(Some(dt)) => QueryResult::Data(DataSet::new(
-                vec!["value".to_string()],
-                vec![Row { values: vec![data_type_to_value(dt)] }],
-            )),
-            ExecutionResult::Value(None) => {
-                QueryResult::Data(DataSet::new(vec!["value".to_string()], vec![]))
-            }
-            ExecutionResult::Values(dts) => QueryResult::Data(DataSet::new(
-                vec!["value".to_string()],
-                dts.into_iter().map(|dt| Row { values: vec![data_type_to_value(dt)] }).collect(),
-            )),
-            ExecutionResult::RankedResults(results) => {
-                let columns = vec!["distance".to_string(), "data".to_string()];
-                let converted_rows = results
-                    .into_iter()
-                    .map(|(distance, data_values)| Row {
-                        values: vec![
-                            Value::Float(f64::from(distance)),
-                            Value::Text(
-                                serde_json::to_string(&data_values)
-                                    .unwrap_or_else(|_| "[]".to_string()),
-                            ),
-                        ],
-                    })
-                    .collect();
-                QueryResult::Data(DataSet::new(columns, converted_rows))
-            }
+            Err(err) => Err(err),
         };
-        let result = Ok(mapped);
+        crate::core::query::executor::savepoints::mark_aborted_on_error(
+            &mut self.executor,
+            &result,
+        );
         self.record_query_metrics(sql, start, &result);
         result
     }
@@ -764,34 +721,24 @@ impl Connection {
         params: &[Value],
     ) -> Result<QueryResult, OxidbError> {
         let start = self.start_query_timer();
-        if let Some(ext) = crate::core::query::executor::relational::try_execute_extended_select(
-            &self.executor,
-            sql,
-            params,
-        )? {
-            let result = Ok(Self::execution_result_to_query_result(ext));
-            self.record_query_metrics(sql, start, &result);
-            return result;
-        }
-        if let Some(ddl) =
-            crate::core::query::executor::constraints::try_execute_ddl_or_constrained(
-                &mut self.executor,
-                sql,
-                params,
-            )?
-        {
-            let result = Ok(Self::execution_result_to_query_result(ddl));
-            self.record_query_metrics(sql, start, &result);
-            return result;
-        }
-        let command = if self.executor.decimal_profile {
-            crate::core::query::parser::parse_query_decimal_deferred(sql, params)?
-        } else if self.executor.physical_authority {
-            parse_query_with_params_transactional(sql, params)?
-        } else {
-            parse_query_with_params(sql, params)?
+        let result = match self.dispatch_parity_sql(sql, params) {
+            Ok(Some(qr)) => Ok(qr),
+            Ok(None) => {
+                let command = if self.executor.decimal_profile {
+                    crate::core::query::parser::parse_query_decimal_deferred(sql, params)?
+                } else if self.executor.physical_authority {
+                    parse_query_with_params_transactional(sql, params)?
+                } else {
+                    parse_query_with_params(sql, params)?
+                };
+                self.query_command(command)
+            }
+            Err(err) => Err(err),
         };
-        let result = self.query_command(command);
+        crate::core::query::executor::savepoints::mark_aborted_on_error(
+            &mut self.executor,
+            &result,
+        );
         self.record_query_metrics(sql, start, &result);
         result
     }

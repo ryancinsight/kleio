@@ -16,6 +16,7 @@ pub mod ddl_handlers;
 pub(crate) mod decimal_catalog;
 pub(crate) mod decimal_read;
 pub mod delete_execution; // Added delete_execution
+pub(crate) mod dml;
 #[expect(
     clippy::module_inception,
     reason = "holds the QueryExecutor that this module is named for"
@@ -27,6 +28,7 @@ pub mod planner;
 pub mod processors;
 pub(crate) mod profile_rows;
 pub(crate) mod relational;
+pub(crate) mod savepoints;
 pub mod select_execution;
 #[cfg(test)]
 pub mod tests;

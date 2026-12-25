@@ -12,7 +12,7 @@ use crate::core::types::{DataType, Schema};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Evaluate a SQL `DEFAULT` expression string (no row context).
-pub(super) fn eval_default_expr(expr_sql: &str) -> Result<DataType, OxidbError> {
+pub(crate) fn eval_default_expr(expr_sql: &str) -> Result<DataType, OxidbError> {
     let tokens = tokenize(expr_sql)?;
     let mut cursor = Cursor::new(&tokens);
     let expr = cursor.parse_expr()?;
@@ -50,7 +50,7 @@ pub(super) fn eval_check_3vl(
 }
 
 /// Validate one row's types, `NOT NULL`, `CHECK` constraints, and `FOREIGN KEY`s.
-pub(super) fn validate_row_constraints<
+pub(crate) fn validate_row_constraints<
     S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static,
 >(
     executor: &super::super::QueryExecutor<S>,
@@ -184,7 +184,7 @@ fn check_fk_parent_exists<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'st
 pub(super) type StoredRow = (Vec<u8>, HashMap<Vec<u8>, DataType>);
 
 /// Scan all visible row keys + maps belonging to `table`.
-pub(super) fn scan_table_maps<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
+pub(crate) fn scan_table_maps<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
     executor: &super::super::QueryExecutor<S>,
     table: &str,
 ) -> Result<Vec<StoredRow>, OxidbError> {

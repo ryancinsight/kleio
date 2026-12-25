@@ -138,7 +138,7 @@ pub(super) fn drop_table_indexes<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Syn
     Ok(())
 }
 
-pub(super) fn check_unique_secondary_indexes<
+pub(crate) fn check_unique_secondary_indexes<
     S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static,
 >(
     executor: &super::super::QueryExecutor<S>,
@@ -173,7 +173,7 @@ pub(super) fn check_unique_secondary_indexes<
     Ok(())
 }
 
-pub(super) fn insert_row_into_table_indexes<
+pub(crate) fn insert_row_into_table_indexes<
     S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static,
 >(
     executor: &mut super::super::QueryExecutor<S>,
@@ -214,7 +214,7 @@ pub(super) fn insert_row_into_table_indexes<
     Ok(())
 }
 
-pub(super) fn remove_row_from_table_indexes<
+pub(crate) fn remove_row_from_table_indexes<
     S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static,
 >(
     executor: &mut super::super::QueryExecutor<S>,
@@ -249,7 +249,7 @@ pub(super) fn remove_row_from_table_indexes<
     Ok(())
 }
 
-pub(super) fn update_row_in_table_indexes<
+pub(crate) fn update_row_in_table_indexes<
     S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static,
 >(
     executor: &mut super::super::QueryExecutor<S>,
