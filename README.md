@@ -64,3 +64,7 @@ Licensed under either of
 - MIT license ([LICENSE-MIT](LICENSE-MIT))
 
 at your option.
+
+The texts in `shakespeare_texts/`, which an example reads, are not under these
+licenses. They come from Project Gutenberg, under
+[its own terms](https://www.gutenberg.org/policy/license.html).
