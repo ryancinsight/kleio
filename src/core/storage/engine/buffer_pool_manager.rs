@@ -1,4 +1,4 @@
-use super::disk_manager::DiskManager;
+use super::disk_manager::{BufferPoolOwnership, DiskManager};
 use super::page::PAGE_SIZE; // PageId removed from here
 use crate::core::common::types::PageId as CommonPageId; // Using alias to avoid conflict if super::page::PageId is different
 use crate::core::common::OxidbError;
@@ -44,6 +44,9 @@ pub struct BufferPoolManager {
     replacer_queue: VecDeque<usize>, // Frame indices considered for replacement (FIFO for unpinned frames)
     disk_manager: Arc<Mutex<DiskManager>>,
     disk_epoch: u64,
+    ownership: Option<Arc<Mutex<BufferPoolOwnership>>>,
+    owned_pins: usize,
+    dirty_count: usize,
     // pool_size: usize, // Removed unused field
 }
 
@@ -78,10 +81,6 @@ impl BufferPoolManager {
     }
 
     pub fn new(pool_size: usize, disk_manager: Arc<Mutex<DiskManager>>) -> Self {
-        let disk_epoch = disk_manager
-            .lock()
-            .expect("Disk manager is poisoned during buffer-pool construction")
-            .claim_buffer_pool();
         let mut frames = Vec::with_capacity(pool_size);
         let mut free_list = VecDeque::with_capacity(pool_size);
         for i in 0..pool_size {
@@ -95,9 +94,49 @@ impl BufferPoolManager {
             free_list,
             replacer_queue: VecDeque::with_capacity(pool_size),
             disk_manager,
-            disk_epoch,
+            disk_epoch: 0,
+            ownership: None,
+            owned_pins: 0,
+            dirty_count: 0,
             // pool_size, // Removed unused field
         }
+    }
+
+    fn ensure_claimed(&mut self) -> Result<(), OxidbError> {
+        if self.ownership.is_some() {
+            return self.ensure_active();
+        }
+        let (epoch, ownership) = self
+            .disk_manager
+            .try_lock()
+            .map_err(|error| admission_error("disk manager", error))?
+            .claim_buffer_pool()?;
+        self.disk_epoch = epoch;
+        self.ownership = Some(ownership);
+        Ok(())
+    }
+
+    fn ownership_handle(&self) -> Result<Arc<Mutex<BufferPoolOwnership>>, OxidbError> {
+        self.ownership.as_ref().map(Arc::clone).ok_or_else(|| OxidbError::LockConflict {
+            message: "Buffer pool has not claimed its disk".into(),
+        })
+    }
+
+    fn lock_ownership(
+        ownership: &Arc<Mutex<BufferPoolOwnership>>,
+    ) -> Result<MutexGuard<'_, BufferPoolOwnership>, OxidbError> {
+        ownership.try_lock().map_err(|error| admission_error("ownership", error))
+    }
+
+    fn ensure_active(&self) -> Result<(), OxidbError> {
+        let ownership = self.ownership_handle()?;
+        let current = Self::lock_ownership(&ownership)?;
+        if current.epoch != self.disk_epoch {
+            return Err(OxidbError::LockConflict {
+                message: "Buffer pool ownership changed".into(),
+            });
+        }
+        Ok(())
     }
 
     /// Apply a bounded, failure-atomic edit to an existing page. A hit
@@ -111,7 +150,15 @@ impl BufferPoolManager {
         map_error: impl Fn(OxidbError) -> E,
     ) -> Result<(), E> {
         let lock = || owner.try_lock().map_err(|e| map_error(admission_error("manager", e)));
-        let pool = lock()?;
+        let mut pool = lock()?;
+        pool.ensure_claimed().map_err(&map_error)?;
+        let ownership = pool.ownership_handle().map_err(&map_error)?;
+        let mut ownership_guard = Self::lock_ownership(&ownership).map_err(&map_error)?;
+        if ownership_guard.epoch != pool.disk_epoch {
+            return Err(map_error(OxidbError::LockConflict {
+                message: "Buffer pool ownership changed".into(),
+            }));
+        }
         if let Some(&slot) = pool.page_table.get(&id) {
             let mut frame = pool.frames[slot]
                 .try_lock()
@@ -124,9 +171,24 @@ impl BufferPoolManager {
             }
             let mut bytes =
                 data.try_write().map_err(|e| map_error(admission_error("page data", e)))?;
-            *is_dirty |= edit(&mut bytes)?;
+            let changed = edit(&mut bytes)?;
+            let became_dirty = changed && !*is_dirty;
+            if became_dirty {
+                ownership_guard.dirty = ownership_guard.dirty.checked_add(1).ok_or_else(|| {
+                    map_error(OxidbError::BufferPool("Dirty frame count exhausted".into()))
+                })?;
+                *is_dirty = true;
+            }
+            drop(bytes);
+            drop(frame);
+            if became_dirty {
+                pool.dirty_count = pool.dirty_count.checked_add(1).ok_or_else(|| {
+                    map_error(OxidbError::BufferPool("Dirty frame count exhausted".into()))
+                })?;
+            }
             return Ok(());
         }
+        drop(ownership_guard);
         let disk = Arc::clone(&pool.disk_manager);
         let disk_epoch = pool.disk_epoch;
         let (slot, source, frame) =
@@ -166,10 +228,22 @@ impl BufferPoolManager {
             page_table,
             disk_manager,
             disk_epoch: current_epoch,
+            ownership: current_ownership,
+            owned_pins: _,
+            dirty_count,
         } = &mut *pool;
-        if !Arc::ptr_eq(disk_manager, &disk) || *current_epoch != disk_epoch {
+        if !Arc::ptr_eq(disk_manager, &disk)
+            || *current_epoch != disk_epoch
+            || current_ownership.as_ref().is_none_or(|current| !Arc::ptr_eq(current, &ownership))
+        {
             return Err(map_error(OxidbError::LockConflict {
                 message: "Recovery owner changed during I/O".into(),
+            }));
+        }
+        let mut ownership_guard = Self::lock_ownership(&ownership).map_err(&map_error)?;
+        if ownership_guard.epoch != disk_epoch {
+            return Err(map_error(OxidbError::LockConflict {
+                message: "Buffer pool ownership changed".into(),
             }));
         }
         if wrote {
@@ -191,6 +265,12 @@ impl BufferPoolManager {
                 }));
             }
             written.is_dirty = false;
+            ownership_guard.dirty = ownership_guard.dirty.checked_sub(1).ok_or_else(|| {
+                map_error(OxidbError::BufferPool("Dirty ownership count underflow".into()))
+            })?;
+            *dirty_count = dirty_count.checked_sub(1).ok_or_else(|| {
+                map_error(OxidbError::BufferPool("Dirty frame count underflow".into()))
+            })?;
             dirty = false;
         }
         let (now, current, mut frame) =
@@ -234,6 +314,14 @@ impl BufferPoolManager {
         *bytes = staged;
         frame.page_id = Some(id);
         frame.is_dirty = changed;
+        if changed {
+            ownership_guard.dirty = ownership_guard.dirty.checked_add(1).ok_or_else(|| {
+                map_error(OxidbError::BufferPool("Dirty ownership count exhausted".into()))
+            })?;
+            *dirty_count = dirty_count.checked_add(1).ok_or_else(|| {
+                map_error(OxidbError::BufferPool("Dirty frame count exhausted".into()))
+            })?;
+        }
         page_table.insert(id, slot);
         replacer_queue.push_back(slot);
         Ok(())
@@ -265,6 +353,8 @@ impl BufferPoolManager {
     /// publishing any map/queue changes. The same guard persists across
     /// dirty writeback and replacement: no read-to-write gap.
     fn install_page(&mut self, request: PageRequest) -> Result<PinnedPage, OxidbError> {
+        self.ensure_claimed()?;
+        let ownership = self.ownership_handle()?;
         let (frame_idx, source, mut frame) =
             Self::find_victim_frame(&self.frames, &self.free_list, &self.replacer_queue)?;
         let Frame { page_id, data, pin_count, is_dirty } = &mut *frame;
@@ -286,16 +376,44 @@ impl BufferPoolManager {
         if let PageRequest::Existing(requested) = request {
             disk.read_page_for_pool(self.disk_epoch, requested, &mut incoming)?;
         }
-        if let (true, Some(old)) = (*is_dirty, *page_id) {
+        let wrote_dirty = if let (true, Some(old)) = (*is_dirty, *page_id) {
             disk.write_page_for_pool(self.disk_epoch, old, &*current)?;
-            *is_dirty = false;
-        }
+            true
+        } else {
+            false
+        };
         let new_page_id = match request {
             PageRequest::Existing(requested) => requested,
             // Allocation initializes the new disk page to zero. Admission
             // precedes allocation; no redundant read of its known zeros.
             PageRequest::New => disk.allocate_page_for_pool(self.disk_epoch)?,
         };
+        let mut ownership_guard = Self::lock_ownership(&ownership)?;
+        if ownership_guard.epoch != self.disk_epoch {
+            return Err(OxidbError::LockConflict {
+                message: "Buffer pool ownership changed".into(),
+            });
+        }
+        if wrote_dirty {
+            ownership_guard.dirty = ownership_guard
+                .dirty
+                .checked_sub(1)
+                .ok_or_else(|| OxidbError::BufferPool("Dirty ownership count underflow".into()))?;
+            self.dirty_count = self
+                .dirty_count
+                .checked_sub(1)
+                .ok_or_else(|| OxidbError::BufferPool("Dirty frame count underflow".into()))?;
+            *is_dirty = false;
+        }
+        ownership_guard.pins = ownership_guard
+            .pins
+            .checked_add(1)
+            .ok_or_else(|| OxidbError::BufferPool("Ownership pin count exhausted".into()))?;
+        self.owned_pins = self
+            .owned_pins
+            .checked_add(1)
+            .ok_or_else(|| OxidbError::BufferPool("Ownership pin count exhausted".into()))?;
+        drop(ownership_guard);
         drop(disk);
 
         // After successful I/O, publish once while retaining the data guard.
@@ -328,7 +446,15 @@ impl BufferPoolManager {
         &mut self,
         page_id: CommonPageId,
     ) -> Result<Arc<RwLock<[u8; PAGE_SIZE]>>, OxidbError> {
+        self.ensure_claimed()?;
         if let Some(&frame_idx) = self.page_table.get(&page_id) {
+            let ownership = self.ownership_handle()?;
+            let mut ownership_guard = Self::lock_ownership(&ownership)?;
+            if ownership_guard.epoch != self.disk_epoch {
+                return Err(OxidbError::LockConflict {
+                    message: "Buffer pool ownership changed".into(),
+                });
+            }
             let mut frame = self.frames[frame_idx]
                 .try_lock()
                 .map_err(|error| admission_error("frame metadata", error))?;
@@ -351,6 +477,14 @@ impl BufferPoolManager {
                 }
             }
             frame.pin_count = pins;
+            ownership_guard.pins = ownership_guard
+                .pins
+                .checked_add(1)
+                .ok_or_else(|| OxidbError::BufferPool("Ownership pin count exhausted".into()))?;
+            self.owned_pins = self
+                .owned_pins
+                .checked_add(1)
+                .ok_or_else(|| OxidbError::BufferPool("Ownership pin count exhausted".into()))?;
             return Ok(Arc::clone(&frame.data));
         }
         self.install_page(PageRequest::Existing(page_id)).map(|(_, data)| data)
@@ -366,6 +500,14 @@ impl BufferPoolManager {
     /// - Page is not found in the buffer pool
     /// - Page pin count is already zero
     pub fn unpin_page(&mut self, page_id: CommonPageId, is_dirty: bool) -> Result<(), OxidbError> {
+        self.ensure_claimed()?;
+        let ownership = self.ownership_handle()?;
+        let mut ownership_guard = Self::lock_ownership(&ownership)?;
+        if ownership_guard.epoch != self.disk_epoch {
+            return Err(OxidbError::LockConflict {
+                message: "Buffer pool ownership changed".into(),
+            });
+        }
         let frame_idx = self.page_table.get(&page_id).ok_or_else(|| {
             OxidbError::BufferPool(format!(
                 "Page {} not found in buffer pool page_table",
@@ -384,8 +526,26 @@ impl BufferPoolManager {
             )));
         }
 
+        let remaining_owner_pins = ownership_guard
+            .pins
+            .checked_sub(1)
+            .ok_or_else(|| OxidbError::BufferPool("Ownership pin count underflow".into()))?;
+        let remaining_pool_pins = self
+            .owned_pins
+            .checked_sub(1)
+            .ok_or_else(|| OxidbError::BufferPool("Ownership pin count underflow".into()))?;
         frame.pin_count -= 1;
-        if is_dirty {
+        ownership_guard.pins = remaining_owner_pins;
+        self.owned_pins = remaining_pool_pins;
+        if is_dirty && !frame.is_dirty {
+            ownership_guard.dirty = ownership_guard
+                .dirty
+                .checked_add(1)
+                .ok_or_else(|| OxidbError::BufferPool("Dirty ownership count exhausted".into()))?;
+            self.dirty_count = self
+                .dirty_count
+                .checked_add(1)
+                .ok_or_else(|| OxidbError::BufferPool("Dirty frame count exhausted".into()))?;
             frame.is_dirty = true;
         }
 
@@ -406,7 +566,15 @@ impl BufferPoolManager {
     /// never clear the dirty bit.
     pub fn flush_page_shared(owner: &Mutex<Self>, id: CommonPageId) -> Result<(), OxidbError> {
         let lock = || owner.try_lock().map_err(|e| admission_error("manager", e));
-        let pool = lock()?;
+        let mut pool = lock()?;
+        pool.ensure_claimed()?;
+        let ownership = pool.ownership_handle()?;
+        let ownership_guard = Self::lock_ownership(&ownership)?;
+        if ownership_guard.epoch != pool.disk_epoch {
+            return Err(OxidbError::LockConflict {
+                message: "Buffer pool ownership changed".into(),
+            });
+        }
         let Some(&slot) = pool.page_table.get(&id) else {
             return Ok(());
         };
@@ -422,6 +590,7 @@ impl BufferPoolManager {
         let disk_epoch = pool.disk_epoch;
         let data = Arc::clone(&frame.data);
         let bytes = data.try_read().map_err(|e| admission_error("page data", e))?;
+        drop(ownership_guard);
         drop(frame);
         drop(pool);
         disk.try_lock()
@@ -429,9 +598,10 @@ impl BufferPoolManager {
             .write_page_for_pool(disk_epoch, id, &*bytes)?;
 
         // A caller may even have replaced the whole pool while I/O was in flight.
-        let pool = lock()?;
+        let mut pool = lock()?;
         if !Arc::ptr_eq(&pool.disk_manager, &disk)
             || pool.disk_epoch != disk_epoch
+            || pool.ownership.as_ref().is_none_or(|current| !Arc::ptr_eq(current, &ownership))
             || pool.page_table.get(&id) != Some(&slot)
         {
             return Err(OxidbError::LockConflict { message: "Flush owner changed".into() });
@@ -441,7 +611,22 @@ impl BufferPoolManager {
         if frame.page_id != Some(id) || !Arc::ptr_eq(&frame.data, &data) {
             return Err(OxidbError::LockConflict { message: "Flush frame changed".into() });
         }
+        let mut ownership_guard = Self::lock_ownership(&ownership)?;
+        if ownership_guard.epoch != disk_epoch {
+            return Err(OxidbError::LockConflict {
+                message: "Buffer pool ownership changed".into(),
+            });
+        }
+        ownership_guard.dirty = ownership_guard
+            .dirty
+            .checked_sub(1)
+            .ok_or_else(|| OxidbError::BufferPool("Dirty ownership count underflow".into()))?;
         frame.is_dirty = false;
+        drop(frame);
+        pool.dirty_count = pool
+            .dirty_count
+            .checked_sub(1)
+            .ok_or_else(|| OxidbError::BufferPool("Dirty frame count underflow".into()))?;
         Ok(())
     }
 
@@ -458,10 +643,19 @@ impl BufferPoolManager {
     /// A dirty page held by a writer returns LockConflict without clearing
     /// its dirty bit; a poisoned page lock is a distinct Lock error.
     pub fn flush_page(&mut self, page_id: CommonPageId) -> Result<(), OxidbError> {
+        self.ensure_claimed()?;
         self.flush_resident(page_id)
     }
 
-    fn flush_resident(&self, page_id: CommonPageId) -> Result<(), OxidbError> {
+    fn flush_resident(&mut self, page_id: CommonPageId) -> Result<(), OxidbError> {
+        let ownership = self.ownership_handle()?;
+        let ownership_guard = Self::lock_ownership(&ownership)?;
+        if ownership_guard.epoch != self.disk_epoch {
+            return Err(OxidbError::LockConflict {
+                message: "Buffer pool ownership changed".into(),
+            });
+        }
+        drop(ownership_guard);
         if let Some(&frame_idx) = self.page_table.get(&page_id) {
             let mut frame = self.frames[frame_idx]
                 .try_lock()
@@ -482,6 +676,19 @@ impl BufferPoolManager {
                     .map_err(|error| admission_error("disk manager", error))?
                     .write_page_for_pool(self.disk_epoch, page_id, &*data_guard)?;
                 // Publish clean status while the bytes remain read-locked.
+                let mut ownership_guard = Self::lock_ownership(&ownership)?;
+                if ownership_guard.epoch != self.disk_epoch {
+                    return Err(OxidbError::LockConflict {
+                        message: "Buffer pool ownership changed".into(),
+                    });
+                }
+                ownership_guard.dirty = ownership_guard.dirty.checked_sub(1).ok_or_else(|| {
+                    OxidbError::BufferPool("Dirty ownership count underflow".into())
+                })?;
+                self.dirty_count = self
+                    .dirty_count
+                    .checked_sub(1)
+                    .ok_or_else(|| OxidbError::BufferPool("Dirty frame count underflow".into()))?;
                 *is_dirty = false;
             }
         }
@@ -507,11 +714,33 @@ impl BufferPoolManager {
     }
 
     pub fn flush_all_pages(&mut self) -> Result<(), OxidbError> {
-        // Only frame metadata changes. The mapping stays borrowed throughout.
-        for &page_id in self.page_table.keys() {
-            self.flush_resident(page_id)?;
+        self.ensure_claimed()?;
+        // Walk preallocated frame metadata without allocating a page-ID list.
+        for frame_idx in 0..self.frames.len() {
+            let page_id = self.frames[frame_idx]
+                .try_lock()
+                .map_err(|error| admission_error("frame metadata", error))?
+                .page_id;
+            if let Some(page_id) = page_id {
+                self.flush_resident(page_id)?;
+            }
         }
         Ok(())
+    }
+}
+
+impl Drop for BufferPoolManager {
+    fn drop(&mut self) {
+        let Some(ownership) = &self.ownership else {
+            return;
+        };
+        let Ok(mut current) = ownership.lock() else {
+            return;
+        };
+        if current.epoch == self.disk_epoch {
+            current.pins = current.pins.saturating_sub(self.owned_pins);
+            current.dirty = current.dirty.saturating_sub(self.dirty_count);
+        }
     }
 }
 

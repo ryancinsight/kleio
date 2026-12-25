@@ -459,11 +459,11 @@ fn shared_flush_cannot_clear_a_replacement_pools_dirty_bit() {
 }
 
 #[test]
-fn shared_flush_rejects_stale_same_disk_bytes_before_write() {
+fn superseded_pool_rejects_stale_resident_read_edit_and_clean_flush() {
     let (mut first, disk, file) = setup_bpm(1);
     let (id, page) = first.new_page().unwrap();
-    page.write().unwrap()[0] = 23;
-    first.unpin_page(id, true).unwrap();
+    first.unpin_page(id, false).unwrap();
+    drop(page);
 
     let mut second = BufferPoolManager::new(1, Arc::clone(&disk));
     let replacement = second.fetch_page(id).unwrap();
@@ -472,16 +472,22 @@ fn shared_flush_rejects_stale_same_disk_bytes_before_write() {
     second.flush_page(id).unwrap();
     assert_eq!(std::fs::read(file.path()).unwrap()[0], 41);
 
-    let pool = Arc::new(Mutex::new(first));
-    let owner = Arc::clone(&pool);
-    disk.lock().unwrap().before_write = Some(Box::new(move || {
-        *owner.try_lock().unwrap() = second;
-    }));
-    let result = BufferPoolManager::flush_page_shared(&pool, id);
-    assert!(matches!(result, Err(OxidbError::LockConflict { .. })));
-    assert_eq!(std::fs::read(file.path()).unwrap()[0], 41);
-
-    BufferPoolManager::flush_page_shared(&pool, id).unwrap();
+    assert!(matches!(first.fetch_page(id), Err(OxidbError::LockConflict { .. })));
+    let first = Mutex::new(first);
+    let edit = BufferPoolManager::edit_existing(
+        &first,
+        id,
+        |bytes| {
+            bytes[0] = 23;
+            Ok(true)
+        },
+        std::convert::identity,
+    );
+    assert!(matches!(edit, Err(OxidbError::LockConflict { .. })));
+    assert!(matches!(
+        BufferPoolManager::flush_page_shared(&first, id),
+        Err(OxidbError::LockConflict { .. })
+    ));
     assert_eq!(std::fs::read(file.path()).unwrap()[0], 41);
     let mut reopened = DiskManager::open(file.path().to_path_buf()).unwrap();
     let mut stored = [0; PAGE_SIZE];
@@ -490,30 +496,42 @@ fn shared_flush_rejects_stale_same_disk_bytes_before_write() {
 }
 
 #[test]
-fn shared_flush_rejects_equal_epoch_clean_same_disk_replacement() {
+fn dirty_or_pinned_pool_must_quiesce_before_same_disk_handoff() {
     let (mut first, disk, file) = setup_bpm(1);
     let (id, page) = first.new_page().unwrap();
+    let mut second = BufferPoolManager::new(1, Arc::clone(&disk));
+    assert!(matches!(second.fetch_page(id), Err(OxidbError::LockConflict { .. })));
     page.write().unwrap()[0] = 23;
     first.unpin_page(id, true).unwrap();
+    drop(page);
 
-    let mut second = BufferPoolManager::new(1, Arc::clone(&disk));
+    assert!(matches!(second.fetch_page(id), Err(OxidbError::LockConflict { .. })));
+    first.flush_page(id).unwrap();
+    assert_eq!(std::fs::read(file.path()).unwrap()[0], 23);
+
     let replacement = second.fetch_page(id).unwrap();
-    assert_eq!(replacement.read().unwrap()[0], 0);
-    second.unpin_page(id, false).unwrap();
+    assert_eq!(replacement.read().unwrap()[0], 23);
+    assert!(matches!(first.fetch_page(id), Err(OxidbError::LockConflict { .. })));
+}
 
-    let pool = Arc::new(Mutex::new(first));
-    let owner = Arc::clone(&pool);
-    disk.lock().unwrap().before_write = Some(Box::new(move || {
-        *owner.try_lock().unwrap() = second;
-    }));
-    let result = BufferPoolManager::flush_page_shared(&pool, id);
-    assert!(matches!(result, Err(OxidbError::LockConflict { .. })));
-    assert_eq!(std::fs::read(file.path()).unwrap()[0], 0);
+#[test]
+fn construction_is_nonblocking_and_claim_reports_busy_or_poisoned_disk() {
+    let (_first, disk, _file) = setup_bpm(1);
+    let held = disk.lock().unwrap();
+    let mut pending = BufferPoolManager::new(1, Arc::clone(&disk));
+    assert!(matches!(pending.new_page(), Err(OxidbError::LockConflict { .. })));
+    drop(held);
+    pending.new_page().unwrap();
 
-    BufferPoolManager::flush_page_shared(&pool, id).unwrap();
-    let resident = pool.lock().unwrap().fetch_page(id).unwrap();
-    assert_eq!(resident.read().unwrap()[0], 0);
-    assert_eq!(std::fs::read(file.path()).unwrap()[0], 0);
+    let poison_disk = Arc::clone(&disk);
+    assert!(std::thread::spawn(move || {
+        let _guard = poison_disk.lock().unwrap();
+        panic!("synthetic disk lock poison");
+    })
+    .join()
+    .is_err());
+    let mut poisoned = BufferPoolManager::new(1, Arc::clone(&disk));
+    assert!(matches!(poisoned.new_page(), Err(OxidbError::Lock(_))));
 }
 
 #[test]

@@ -4,6 +4,13 @@ use crate::core::storage::engine::page::PAGE_SIZE;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, TryLockError};
+
+pub(crate) struct BufferPoolOwnership {
+    pub(crate) epoch: u64,
+    pub(crate) pins: usize,
+    pub(crate) dirty: usize,
+}
 
 /// One coordinated allocator must own each file. Opening a partial final
 /// page fails without repairing or discarding any bytes.
@@ -12,8 +19,8 @@ pub struct DiskManager {
     db_file: File,
     /// The ID of the next page to be allocated.
     next_page_id: PageId,
-    /// Only the most recently constructed buffer pool may issue coordinated I/O.
-    buffer_pool_epoch: u64,
+    /// Shared, constant-size coordination for one active buffer pool.
+    buffer_pool_ownership: Arc<Mutex<BufferPoolOwnership>>,
     #[cfg(test)]
     pub(super) before_write: Option<Box<dyn FnOnce() + Send + Sync>>,
     #[cfg(test)]
@@ -57,7 +64,11 @@ impl DiskManager {
         Ok(Self {
             db_file,
             next_page_id: PageId(len / PAGE_SIZE as u64),
-            buffer_pool_epoch: 0,
+            buffer_pool_ownership: Arc::new(Mutex::new(BufferPoolOwnership {
+                epoch: 0,
+                pins: 0,
+                dirty: 0,
+            })),
             #[cfg(test)]
             before_write: None,
             #[cfg(test)]
@@ -86,17 +97,42 @@ impl DiskManager {
         Ok(())
     }
 
-    /// Claim this device for a newly constructed buffer pool. Construction is
-    /// serialized by the device mutex, so an in-flight old-owner I/O finishes
-    /// before a new epoch can become visible.
-    pub(crate) fn claim_buffer_pool(&mut self) -> u64 {
-        self.buffer_pool_epoch =
-            self.buffer_pool_epoch.checked_add(1).expect("Buffer pool ownership epoch exhausted");
-        self.buffer_pool_epoch
+    /// Claim this device for a quiescent buffer pool. The device and ownership
+    /// mutexes serialize handoff against in-flight I/O and resident operations.
+    pub(crate) fn claim_buffer_pool(
+        &mut self,
+    ) -> Result<(u64, Arc<Mutex<BufferPoolOwnership>>), OxidbError> {
+        let mut ownership = self.buffer_pool_ownership.try_lock().map_err(|error| match error {
+            TryLockError::WouldBlock => {
+                OxidbError::LockConflict { message: "Buffer pool ownership is busy".into() }
+            }
+            TryLockError::Poisoned(_) => {
+                OxidbError::Lock("Buffer pool ownership is poisoned".into())
+            }
+        })?;
+        if ownership.pins != 0 || ownership.dirty != 0 {
+            return Err(OxidbError::LockConflict {
+                message: "Active buffer pool is not quiescent".into(),
+            });
+        }
+        ownership.epoch = ownership.epoch.checked_add(1).ok_or_else(|| {
+            OxidbError::BufferPool("Buffer pool ownership epoch exhausted".into())
+        })?;
+        let epoch = ownership.epoch;
+        drop(ownership);
+        Ok((epoch, Arc::clone(&self.buffer_pool_ownership)))
     }
 
     fn ensure_buffer_pool(&self, expected: u64) -> Result<(), OxidbError> {
-        if self.buffer_pool_epoch != expected {
+        let ownership = self.buffer_pool_ownership.try_lock().map_err(|error| match error {
+            TryLockError::WouldBlock => {
+                OxidbError::LockConflict { message: "Buffer pool ownership is busy".into() }
+            }
+            TryLockError::Poisoned(_) => {
+                OxidbError::Lock("Buffer pool ownership is poisoned".into())
+            }
+        })?;
+        if ownership.epoch != expected {
             return Err(OxidbError::LockConflict {
                 message: "Buffer pool ownership changed".into(),
             });
