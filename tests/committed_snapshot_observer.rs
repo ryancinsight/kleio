@@ -224,6 +224,19 @@ impl Drop for OwnedChild {
     }
 }
 impl OwnedChild {
+    fn wait_for_exit(&mut self) -> std::process::Output {
+        let start = Instant::now();
+        loop {
+            if self.0.as_mut().unwrap().try_wait().unwrap().is_some() {
+                // Only consume the child once it has actually exited.
+                // On timeout Drop still owns it and kills/reaps it.
+                return self.0.take().unwrap().wait_with_output().unwrap();
+            }
+            assert!(start.elapsed() < Duration::from_secs(40), "timeout waiting for writer exit");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn wait_for_stage(&mut self, path: &Path) {
         let start = Instant::now();
         while !path.is_file() {
@@ -303,7 +316,7 @@ fn separate_process_observes_exact_acknowledged_prefix_across_all_profiles() {
             );
             std::fs::write(root.join("ipc").join(format!("{name}.ack")), b"ok").unwrap();
         }
-        let output = child.0.take().unwrap().wait_with_output().unwrap();
+        let output = child.wait_for_exit();
         assert!(output.status.success(), "{output:?}");
         assert!(String::from_utf8_lossy(&output.stderr)
             .contains(&format!("SYNTHETIC OBSERVER WRITER {mode}")));
@@ -364,7 +377,7 @@ fn old_bounded_receipts_and_writer_recovery_survive_abrupt_exit_after_wal_growth
     }
     assert_eq!(receipts[0].2, receipts[1].2);
     assert!(receipts[2].2 > receipts[0].2);
-    let output = child.0.take().unwrap().wait_with_output().unwrap();
+    let output = child.wait_for_exit();
     assert!(output.status.success(), "{output:?}");
     assert!(String::from_utf8_lossy(&output.stderr).contains("SYNTHETIC OBSERVER WRITER v3-growth"));
     assert!(std::fs::metadata(profile.join("rows.db.wal")).unwrap().len() > OBSERVER_PREFIX_BOUND);
