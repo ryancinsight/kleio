@@ -630,30 +630,75 @@ fn run_boundary_worker(root: &Path, mode: &str) {
     );
 }
 
-// Include relative directory paths (even empty ones) and all file bytes.
-fn boundary_profile_files(profile: &Path) -> BTreeMap<std::path::PathBuf, Option<Vec<u8>>> {
+// Include directories and every ordinary file byte. Windows' exclusive writer
+// lease bars reads of its locked root marker; verify that marker's empty-file
+// contract and modification time while live, and read its bytes when closed.
+#[derive(Debug, PartialEq, Eq)]
+enum BoundaryFile {
+    Directory,
+    Bytes(Vec<u8>),
+    LockedMarker { modified: std::time::SystemTime },
+}
+
+fn boundary_profile_files(
+    profile: &Path,
+    lease_live: bool,
+) -> BTreeMap<std::path::PathBuf, BoundaryFile> {
     fn visit(
         root: &Path,
         directory: &Path,
-        output: &mut BTreeMap<std::path::PathBuf, Option<Vec<u8>>>,
+        lease_live: bool,
+        output: &mut BTreeMap<std::path::PathBuf, BoundaryFile>,
     ) {
         for entry in std::fs::read_dir(directory).unwrap() {
             let entry = entry.unwrap();
             let path = entry.path();
             let relative = path.strip_prefix(root).unwrap().to_owned();
             let kind = entry.file_type().unwrap();
-            if kind.is_dir() {
-                output.insert(relative, None);
-                visit(root, &path, output);
+            if lease_live && relative == Path::new("writer.lock") {
+                assert!(kind.is_file(), "unexpected lease marker type");
+                let metadata = entry.metadata().unwrap();
+                assert_eq!(metadata.len(), 0, "live writer marker must remain empty");
+                output.insert(
+                    relative,
+                    BoundaryFile::LockedMarker { modified: metadata.modified().unwrap() },
+                );
+            } else if kind.is_dir() {
+                output.insert(relative, BoundaryFile::Directory);
+                visit(root, &path, lease_live, output);
             } else {
                 assert!(kind.is_file(), "unexpected profile entry");
-                output.insert(relative, Some(std::fs::read(path).unwrap()));
+                output.insert(relative, BoundaryFile::Bytes(std::fs::read(path).unwrap()));
             }
         }
     }
     let mut result = BTreeMap::new();
-    visit(profile, profile, &mut result);
+    visit(profile, profile, lease_live, &mut result);
     result
+}
+
+#[test]
+fn boundary_snapshot_only_uses_metadata_for_the_live_root_marker() {
+    let dir = tempfile::tempdir().unwrap();
+    let root = dir.path();
+    let live_marker = std::fs::File::create(root.join("writer.lock")).unwrap();
+    live_marker.try_lock().unwrap();
+    std::fs::create_dir(root.join("nested")).unwrap();
+    let nested = Path::new("nested/writer.lock");
+    std::fs::write(root.join(nested), b"ordinary file").unwrap();
+    let snapshot = boundary_profile_files(root, true);
+    assert!(matches!(
+        snapshot.get(Path::new("writer.lock")),
+        Some(BoundaryFile::LockedMarker { .. })
+    ));
+    assert_eq!(snapshot.get(nested), Some(&BoundaryFile::Bytes(b"ordinary file".to_vec())));
+    std::fs::write(root.join(nested), b"changed file!").unwrap();
+    assert_ne!(boundary_profile_files(root, true), snapshot);
+    drop(live_marker);
+    assert_eq!(
+        boundary_profile_files(root, false).get(Path::new("writer.lock")),
+        Some(&BoundaryFile::Bytes(Vec::new()))
+    );
 }
 
 #[test]
@@ -717,6 +762,11 @@ fn acknowledged_final_lsn_decisions_recover_after_abrupt_exit() {
                 .transaction(),
             earlier_tx
         );
+        let closed_profile = boundary_profile_files(&profile, false);
+        assert_eq!(
+            closed_profile.get(Path::new("writer.lock")),
+            Some(&BoundaryFile::Bytes(Vec::new()))
+        );
         let mut db = open_boundary(&profile, mode);
         assert_boundary_query(&mut db, "SELECT * FROM durable", &expected);
         for id in [1, 2, 3, 99] {
@@ -724,7 +774,7 @@ fn acknowledged_final_lsn_decisions_recover_after_abrupt_exit() {
                 expected.iter().filter(|row| row[0] == Value::Integer(id)).cloned().collect();
             assert_boundary_query(&mut db, &format!("SELECT * FROM durable WHERE id={id}"), &only);
         }
-        let unchanged_profile = boundary_profile_files(&profile);
+        let unchanged_profile = boundary_profile_files(&profile, true);
         if mode == "named-index" {
             assert_boundary_query(
                 &mut db,
@@ -733,7 +783,7 @@ fn acknowledged_final_lsn_decisions_recover_after_abrupt_exit() {
             );
             assert!(db.execute("DROP INDEX AmountIndex").is_err());
             assert_eq!(std::fs::read(&wal).unwrap(), final_log);
-            assert_eq!(boundary_profile_files(&profile), unchanged_profile);
+            assert_eq!(boundary_profile_files(&profile, true), unchanged_profile);
             assert_boundary_query(
                 &mut db,
                 "SELECT * FROM durable WHERE amount=123.45",
@@ -752,12 +802,13 @@ fn acknowledged_final_lsn_decisions_recover_after_abrupt_exit() {
             assert_boundary_query(&mut db, "SELECT * FROM durable", &expected);
             assert_eq!(db.committed_snapshot_receipt(&BOUNDARY_KEY).unwrap(), receipt);
             assert_eq!(
-                boundary_profile_files(&profile),
+                boundary_profile_files(&profile, true),
                 unchanged_profile,
                 "{mode}: {sql} changed profile"
             );
         }
         drop(db);
+        assert_eq!(boundary_profile_files(&profile, false), closed_profile);
         assert_eq!(std::fs::read(&wal).unwrap(), final_log);
         // A valid-CRC sentinel is malformed, not a torn record that can be discarded.
         let invalid = boundary_terminal(4, u64::MAX, 82);
