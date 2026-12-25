@@ -126,7 +126,12 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
                         let mut store = self.store.write().map_err(|e| {
                             OxidbError::LockTimeout(format!("store write during rollback: {e}"))
                         })?;
-                        store.put(key.clone(), old_value.clone(), &temp_transaction_for_undo, lsn)?;
+                        store.put(
+                            key.clone(),
+                            old_value.clone(),
+                            &temp_transaction_for_undo,
+                            lsn,
+                        )?;
                     }
                     UndoOperation::IndexRevertInsert { index_name, key, value_for_index } => {
                         let mut indexed_values_map = HashMap::new();
