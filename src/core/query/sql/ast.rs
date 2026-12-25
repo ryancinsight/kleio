@@ -31,7 +31,11 @@ pub enum ConditionTree {
     And(Box<ConditionTree>, Box<ConditionTree>),
     Or(Box<ConditionTree>, Box<ConditionTree>),
     Not(Box<ConditionTree>),
-    // Parenthesized(Box<ConditionTree>) // Can be implicitly handled by recursion and precedence
+    InList { column: String, values: Vec<AstExpressionValue>, negated: bool },
+    Between { column: String, low: AstExpressionValue, high: AstExpressionValue, negated: bool },
+    Like { column: String, pattern: AstExpressionValue, case_insensitive: bool, negated: bool },
+    IsDistinctFrom { left: AstExpressionValue, right: AstExpressionValue, negated: bool },
+    BooleanLiteral(bool),
 }
 
 #[derive(Debug, PartialEq, Clone)]

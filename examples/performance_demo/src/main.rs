@@ -122,7 +122,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("\nSQL features not implemented end to end:");
     for sql in [
         "SELECT COUNT(*) FROM users",
-        "SELECT * FROM users WHERE age BETWEEN 25 AND 35",
         "SELECT name, email FROM users ORDER BY name",
         "SELECT AVG(age) FROM users",
     ] {

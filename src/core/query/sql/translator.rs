@@ -409,6 +409,24 @@ fn translate_literal(literal: &ast::AstLiteralValue) -> Result<DataType, OxidbEr
     }
 }
 
+fn translate_condition_operand(
+    expr: &ast::AstExpressionValue,
+    binder: &mut Binder<'_, impl BindValue>,
+) -> Result<commands::ConditionValue, OxidbError> {
+    match expr {
+        ast::AstExpressionValue::Literal(literal_val) => {
+            Ok(commands::ConditionValue::Literal(translate_literal(literal_val)?))
+        }
+        ast::AstExpressionValue::Parameter(index) => {
+            let value = binder.bind(*index)?;
+            Ok(commands::ConditionValue::Literal(value))
+        }
+        ast::AstExpressionValue::ColumnIdentifier(col_name) => {
+            Ok(commands::ConditionValue::Column(col_name.clone()))
+        }
+    }
+}
+
 // Renamed and updated to translate ConditionTree
 fn translate_condition_tree_to_sql_condition_tree(
     ast_tree: &ast::ConditionTree,
@@ -424,7 +442,11 @@ fn translate_condition_tree_to_sql_condition_tree(
                     let value = binder.bind(*index)?;
                     let exact_predicate = binder.allow_decimal_predicate
                         && matches!(value, DataType::Decimal(_) | DataType::Null);
-                    if ast_cond.operator != "=" && !exact_predicate {
+                    if !matches!(
+                        ast_cond.operator.as_str(),
+                        "=" | "!=" | "<>" | "<" | ">" | "<=" | ">=" | "<=>"
+                    ) && !exact_predicate
+                    {
                         return Err(OxidbError::NotImplemented {
                             feature: "bound non-equality predicate".to_string(),
                         });
@@ -468,6 +490,43 @@ fn translate_condition_tree_to_sql_condition_tree(
         ast::ConditionTree::Not(ast_cond) => {
             let sql_cond = translate_condition_tree_to_sql_condition_tree(ast_cond, binder)?;
             Ok(commands::SqlConditionTree::Not(Box::new(sql_cond)))
+        }
+        ast::ConditionTree::InList { column, values, negated } => {
+            let mut translated = Vec::with_capacity(values.len());
+            for value in values {
+                translated.push(translate_condition_operand(value, binder)?);
+            }
+            Ok(commands::SqlConditionTree::InList {
+                column: column.clone(),
+                values: translated,
+                negated: *negated,
+            })
+        }
+        ast::ConditionTree::Between { column, low, high, negated } => {
+            Ok(commands::SqlConditionTree::Between {
+                column: column.clone(),
+                low: translate_condition_operand(low, binder)?,
+                high: translate_condition_operand(high, binder)?,
+                negated: *negated,
+            })
+        }
+        ast::ConditionTree::Like { column, pattern, case_insensitive, negated } => {
+            Ok(commands::SqlConditionTree::Like {
+                column: column.clone(),
+                pattern: translate_condition_operand(pattern, binder)?,
+                case_insensitive: *case_insensitive,
+                negated: *negated,
+            })
+        }
+        ast::ConditionTree::IsDistinctFrom { left, right, negated } => {
+            Ok(commands::SqlConditionTree::IsDistinctFrom {
+                left: translate_condition_operand(left, binder)?,
+                right: translate_condition_operand(right, binder)?,
+                negated: *negated,
+            })
+        }
+        ast::ConditionTree::BooleanLiteral(value) => {
+            Ok(commands::SqlConditionTree::BooleanLiteral(*value))
         }
     }
 }

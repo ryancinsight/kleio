@@ -209,15 +209,14 @@ fn issue_143_select_star_comma_aggregates_aliases_and_stoplist() {
     };
     assert_eq!(aliased.from_clause.alias.as_deref(), Some("u"));
 
-    // 4. Preserve #87 tokenizer behavior: <> stays separate tokens.
+    // 4. Reconciled per #147 (building on #87): adjacent <> tokenizes as a single inequality operator.
     let mut tok = Tokenizer::new("a <> b");
     let tokens = tok.tokenize().unwrap();
     assert_eq!(
         tokens,
         vec![
             Token::Identifier("a".into()),
-            Token::Operator("<".into()),
-            Token::Operator(">".into()),
+            Token::Operator("<>".into()),
             Token::Identifier("b".into()),
             Token::EOF,
         ]
