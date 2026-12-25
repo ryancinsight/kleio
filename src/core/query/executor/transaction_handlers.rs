@@ -115,39 +115,18 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
                                 &committed_ids_for_undo,
                             )?;
                     }
-                    UndoOperation::RevertUpdate { key, old_value: _ } => {
+                    UndoOperation::RevertUpdate { key, old_value }
+                    | UndoOperation::RevertDelete { key, old_value } => {
                         if explicit_physical {
                             continue;
                         }
-                        // old_value is used for index, not directly here for store
+                        // Tx0 changes are visible immediately. Restore each before-image
+                        // in reverse order, including repeated updates of the same row.
                         let lsn = self.log_manager.next_lsn();
-                        // Explicit nonzero rollback is handled by its physical
-                        // marker above. This is the existing legacy tx0 undo path,
-                        // not a general transactional recovery guarantee.
-                        self.store
-                            .write()
-                            .map_err(|e| OxidbError::LockTimeout(format!("Failed to acquire write lock on store for rollback (revert update): {e}")))?
-                            .delete(
-                                key,
-                                &temp_transaction_for_undo, // The transaction being rolled back
-                                lsn,
-                                &committed_ids_for_undo,
-                            )?;
-                    }
-                    UndoOperation::RevertDelete { key, old_value } => {
-                        if explicit_physical {
-                            continue;
-                        }
-                        let lsn = self.log_manager.next_lsn();
-                        self.store
-                            .write()
-                            .map_err(|e| OxidbError::LockTimeout(format!("Failed to acquire write lock on store for rollback (revert delete): {e}")))?
-                            .put(
-                                key.clone(),
-                                old_value.clone(),
-                                &temp_transaction_for_undo,
-                            lsn,
-                        )?;
+                        let mut store = self.store.write().map_err(|e| {
+                            OxidbError::LockTimeout(format!("store write during rollback: {e}"))
+                        })?;
+                        store.put(key.clone(), old_value.clone(), &temp_transaction_for_undo, lsn)?;
                     }
                     UndoOperation::IndexRevertInsert { index_name, key, value_for_index } => {
                         let mut indexed_values_map = HashMap::new();

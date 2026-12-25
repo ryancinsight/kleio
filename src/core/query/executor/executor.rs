@@ -670,6 +670,37 @@ mod tests {
         drop(_dir);
     }
     #[test]
+    fn tx0_update_rollback_restores_the_committed_row() {
+        use crate::core::query::parser::parse_query;
+        use crate::core::types::DataType;
+
+        let (mut exec, _dir) = create_test_executor();
+        for sql in [
+            "CREATE TABLE items (id INTEGER PRIMARY KEY, amount INTEGER)",
+            "INSERT INTO items VALUES (1,10)",
+            "INSERT INTO items VALUES (2,20)",
+        ] {
+            exec.execute_command(parse_query(sql).unwrap()).unwrap();
+        }
+        use super::super::utils::legacy_sql_primary_key;
+        let key = |id| legacy_sql_primary_key("items", "id", &DataType::Integer(id));
+        let original = exec.get(&key(1)).unwrap().unwrap();
+        let other = exec.get(&key(2)).unwrap().unwrap();
+
+        // Hold the implicit transaction open to exercise its error path deterministically.
+        exec.transaction_manager.begin_transaction_with_id(TransactionId(0)).unwrap();
+        let first = "UPDATE items SET amount=11 WHERE id=1";
+        let second = "UPDATE items SET amount=12 WHERE id=1";
+        for sql in [first, second] {
+            exec.execute_command(parse_query(sql).unwrap()).unwrap();
+            assert_ne!(exec.get(&key(1)).unwrap().unwrap(), original);
+        }
+        exec.handle_rollback_transaction().unwrap();
+        assert_eq!(exec.get(&key(1)).unwrap(), Some(original));
+        assert_eq!(exec.get(&key(2)).unwrap(), Some(other));
+    }
+
+    #[test]
     fn test_executor_creation() {
         let (_executor, _temp_dir) = create_test_executor();
         // If we get here without panicking, the test passes
