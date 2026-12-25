@@ -120,8 +120,8 @@ impl HnswIndex {
             }
         }
 
-        // Sort by distance (closest first)
-        results.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // Sort by distance (closest first, NaN last)
+        results.sort_by(|a, b| super::graph::cmp_distance_min_heap(b.0, a.0));
 
         Ok(results)
     }
@@ -231,8 +231,8 @@ impl HnswIndex {
             }
         }
 
-        // Sort by distance (closest first)
-        results.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // Sort by distance (closest first, NaN last)
+        results.sort_by(|a, b| super::graph::cmp_distance_min_heap(b.0, a.0));
 
         Ok(results)
     }

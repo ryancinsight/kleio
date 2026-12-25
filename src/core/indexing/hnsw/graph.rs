@@ -12,7 +12,7 @@ pub struct SearchCandidate {
     pub distance: f32,
 }
 
-fn cmp_distance_min_heap(a: f32, b: f32) -> Ordering {
+pub(super) fn cmp_distance_min_heap(a: f32, b: f32) -> Ordering {
     match (a.is_nan(), b.is_nan()) {
         (true, true) => Ordering::Equal,
         (true, false) => Ordering::Less, // NaN sinks in BinaryHeap

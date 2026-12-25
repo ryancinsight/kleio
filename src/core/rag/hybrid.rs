@@ -193,7 +193,7 @@ impl<E: EmbeddingModel + Send + Sync> HybridRAGEngine<E> {
         for doc in vector_results {
             let vector_score =
                 doc.embedding.as_ref().map(|e| self.calculate_similarity(&query_emb, e));
-            if vector_score.is_some_and(|s| s < self.config.min_similarity) {
+            if vector_score.is_some_and(|s| s.is_nan() || s < self.config.min_similarity) {
                 continue;
             }
             let hybrid_score = self.calculate_hybrid_score(vector_score, None);
