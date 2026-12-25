@@ -16,6 +16,7 @@ use crate::core::transaction::Transaction;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use super::checkpoint;
 use super::persistence; // For load_data_from_disk, save_data_to_disk (will be pub(super))
 use super::recovery; // For replay_wal_into_cache (will be pub(super))
 
@@ -83,6 +84,7 @@ pub struct SimpleFileKvStore {
     pending: PendingDecisions,
     wal_healthy: AtomicBool,
     next_recovered_lsn: u64,
+    checkpoint_highest_tx: u64,
     /// Where a leased WAL has to be cut before it accepts records again.
     unfinished_from: Option<u64>,
     removed_bytes: u64,
@@ -135,7 +137,21 @@ impl SimpleFileKvStore {
         let wal_writer = WalWriter::new(path);
         let wal_file_path = wal_writer.path();
         let mut cache = HashMap::new();
-        if sql_legacy {
+        let mut loaded_watermark = None;
+        if strict {
+            if let Some(parent) = path_buf.parent() {
+                if let Some(ckpt) = checkpoint::load_checkpoint_if_present(parent)? {
+                    loaded_watermark = Some(ckpt.watermark);
+                    cache.reserve(ckpt.entries.len());
+                    for (key, value) in ckpt.entries {
+                        cache.insert(
+                            key,
+                            vec![RowEvent::put(ckpt.watermark.latest_committed_tx, value)],
+                        );
+                    }
+                }
+            }
+        } else if sql_legacy {
             persistence::load_sql_data_from_disk(&path_buf, &mut cache)?;
             match std::fs::symlink_metadata(wal_file_path) {
                 Ok(meta) if meta.is_file() && !meta.file_type().is_symlink() => {}
@@ -150,7 +166,8 @@ impl SimpleFileKvStore {
         } else {
             persistence::load_data_from_disk(&path_buf, wal_file_path, &mut cache)?;
         }
-        let recovered = recovery::replay_wal_into_cache(&mut cache, wal_file_path, strict)?;
+        let recovered =
+            recovery::replay_wal_into_cache(&mut cache, wal_file_path, strict, loaded_watermark)?;
 
         Ok(Self {
             file_path: path_buf,
@@ -162,6 +179,7 @@ impl SimpleFileKvStore {
             pending: PendingDecisions::default(),
             wal_healthy: AtomicBool::new(!recovered.invalid_tail),
             next_recovered_lsn: recovered.next_lsn,
+            checkpoint_highest_tx: loaded_watermark.map_or(0, |w| w.highest_tx_id),
             unfinished_from: recovered.unfinished_from,
             removed_bytes: 0,
             lease: None,
@@ -187,6 +205,9 @@ impl SimpleFileKvStore {
         store.lease = Some(lease);
         if !store.wal_healthy.load(Ordering::Acquire) && store.unfinished_from.is_none() {
             return Err(OxidbError::Storage("Transactional profile requires a healthy WAL".into()));
+        }
+        if let Some(parent) = path.parent() {
+            checkpoint::cleanup_staging_files(parent)?;
         }
         Ok(store)
     }
@@ -239,13 +260,84 @@ impl SimpleFileKvStore {
         self.wal_writer.fail_next_sync_for_test();
     }
 
+    /// Write a crash-safe checkpoint and rotate the WAL for a leased profile.
+    pub(crate) fn checkpoint_leased(
+        &mut self,
+    ) -> Result<checkpoint::WrittenCheckpoint, OxidbError> {
+        if self.lease.is_none() {
+            return Err(OxidbError::NotImplemented {
+                feature: "Leased checkpoint requires an exclusive writer lease".into(),
+            });
+        }
+        if !self.wal_healthy.load(Ordering::Acquire) || self.unfinished_from.is_some() {
+            return Err(OxidbError::Storage(
+                "WAL is unhealthy; checkpointing requires successful recovery or repair".into(),
+            ));
+        }
+        if !self.pending.is_empty() {
+            return Err(OxidbError::Transaction(
+                "Cannot checkpoint while physical transaction decisions are pending".into(),
+            ));
+        }
+        let profile_dir = self
+            .file_path
+            .parent()
+            .ok_or_else(|| OxidbError::Storage("Missing writer profile path".into()))?;
+        let latest_committed_tx = self.committed.iter().copied().max().unwrap_or(0);
+        let highest_tx_id = self
+            .committed
+            .iter()
+            .chain(&self.retired_uncommitted)
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .max(self.checkpoint_highest_tx);
+        let watermark = checkpoint::CheckpointWatermark {
+            base_lsn: self.next_recovered_lsn,
+            latest_committed_tx,
+            highest_tx_id,
+        };
+        let written = match checkpoint::write_leased_checkpoint(
+            profile_dir,
+            self.wal_writer.path(),
+            &self.cache,
+            &self.committed,
+            watermark,
+        ) {
+            Ok(written) => written,
+            Err(err) => {
+                self.wal_healthy.store(false, Ordering::Release);
+                return Err(err);
+            }
+        };
+        // Compact in-memory history while preserving exact visibility and watermarks.
+        let mut compacted = HashMap::with_capacity(written.live_entries);
+        for (key, versions) in &self.cache {
+            if let Some(value) = visible_value(versions, 0, &self.committed) {
+                compacted
+                    .insert(key.clone(), vec![RowEvent::put(latest_committed_tx, value.clone())]);
+            }
+        }
+        self.cache = compacted;
+        self.committed.clear();
+        if latest_committed_tx > 0 {
+            self.committed.insert(latest_committed_tx);
+        }
+        self.retired_uncommitted.clear();
+        if highest_tx_id > latest_committed_tx {
+            self.retired_uncommitted.insert(highest_tx_id);
+        }
+        self.checkpoint_highest_tx = highest_tx_id;
+        Ok(written)
+    }
+
     pub(crate) fn verify_observed_wal(
         &self,
         observed: &recovery::ObservedWal,
     ) -> Result<(), OxidbError> {
         self.observer_profile_path()?;
         if observed.next_lsn() != self.next_recovered_lsn
-            || observed.committed() != &self.committed
+            || observed.latest_committed() != self.committed.iter().copied().max().unwrap_or(0)
             || observed.visible_rows().count() != self.visible_rows(0, &self.committed).count()
             || !observed.visible_rows().all(|(key, value)| {
                 self.cache
@@ -318,7 +410,8 @@ impl SimpleFileKvStore {
             | WalEntry::TransactionRollback { transaction_id, .. } => *transaction_id,
         };
         if transaction_id != 0
-            && (self.committed.contains(&transaction_id)
+            && (transaction_id <= self.checkpoint_highest_tx
+                || self.committed.contains(&transaction_id)
                 || self.retired_uncommitted.contains(&transaction_id))
         {
             return Err(OxidbError::Transaction(
@@ -498,8 +591,14 @@ impl KeyValueStore<Vec<u8>, Vec<u8>> for SimpleFileKvStore {
     }
 
     fn recovered_transactions(&self) -> (Vec<u64>, u64) {
-        let high =
-            self.committed.iter().chain(&self.retired_uncommitted).copied().max().unwrap_or(0);
+        let high = self
+            .committed
+            .iter()
+            .chain(&self.retired_uncommitted)
+            .copied()
+            .max()
+            .unwrap_or(0)
+            .max(self.checkpoint_highest_tx);
         (self.committed.iter().copied().collect(), high.saturating_add(1))
     }
     fn preserve_original_on_failed_open(&mut self) {
