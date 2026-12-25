@@ -105,8 +105,8 @@ impl BPlusTreeIndex {
             let current_node = self.read_node(current_page_id)?;
             match current_node {
                 BPlusTreeNode::Internal { ref keys, ref children, .. } => {
-                    let child_idx =
-                        keys.partition_point(|k_partition| k_partition.as_slice() < key.as_slice());
+                    let child_idx = keys
+                        .partition_point(|k_partition| k_partition.as_slice() <= key.as_slice());
                     current_page_id = children[child_idx];
                 }
                 BPlusTreeNode::Leaf { .. } => {

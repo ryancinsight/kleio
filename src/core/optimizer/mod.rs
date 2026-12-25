@@ -237,17 +237,7 @@ impl Optimizer {
                         // Convert the literal to a DataType
                         let data_type = match literal_value {
                             AstLiteralValue::Number(n) => {
-                                // Try to parse as integer first, then float
-                                if let Ok(i) = n.parse::<i64>() {
-                                    crate::core::types::DataType::Integer(i)
-                                } else if let Ok(f) = n.parse::<f64>() {
-                                    crate::core::types::DataType::Float(
-                                        crate::core::types::OrderedFloat(f),
-                                    )
-                                } else {
-                                    // Fallback to string if parsing fails
-                                    crate::core::types::DataType::String(n.clone())
-                                }
+                                crate::core::query::sql::translator::parse_sql_number_literal(n)?
                             }
                             AstLiteralValue::String(s) => {
                                 crate::core::types::DataType::String(s.clone())

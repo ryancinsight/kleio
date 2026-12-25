@@ -400,18 +400,10 @@ mod tests {
     use crate::core::wal::log_record::LogRecord;
     use crate::core::wal::writer::WalWriter;
     // Removed unused CommonTransactionId_Test alias
-    use std::fs::{self, File};
+    use std::fs::File;
     use std::io::{BufReader, Error as IoError, ErrorKind as IoErrorKind, Read};
     use std::path::{Path, PathBuf};
     use std::sync::Arc; // For Arc<LogManager>
-
-    // Helper function to clean up a directory
-    fn cleanup_dir(path: &Path) {
-        // Now specifically cleans the test's own directory
-        if path.exists() {
-            let _ = fs::remove_dir_all(path);
-        }
-    }
 
     fn read_records_from_file(path: &Path) -> Result<Vec<LogRecord>, IoError> {
         let file = File::open(path)?;
@@ -443,30 +435,19 @@ mod tests {
         Ok(records)
     }
 
-    const TEST_WAL_BASE_DIR: &str = "test_tm_wal_files_isolated/";
-
-    fn setup_test_tm(test_name: &str) -> (TransactionManager, PathBuf, PathBuf) {
-        let base_dir = PathBuf::from(TEST_WAL_BASE_DIR);
-        let test_specific_dir = base_dir.join(test_name);
-
-        if test_specific_dir.exists() {
-            cleanup_dir(&test_specific_dir); // Clean up from previous run if necessary
-        }
-        fs::create_dir_all(&test_specific_dir)
-            .expect("Failed to create test-specific WAL directory.");
-
-        let wal_path = test_specific_dir.join("test.wal");
-        // cleanup_file(&wal_path); // Not needed as whole dir is cleaned
+    fn setup_test_tm() -> (TransactionManager, PathBuf, tempfile::TempDir) {
+        let temp_dir = tempfile::tempdir().expect("Failed to create temp WAL directory.");
+        let wal_path = temp_dir.path().join("test.wal");
 
         let wal_config = crate::core::wal::writer::WalWriterConfig::default();
         let wal_writer = WalWriter::new(wal_path.clone(), wal_config);
         let log_manager = Arc::new(LogManager::new());
-        (TransactionManager::new(wal_writer, log_manager), wal_path, test_specific_dir)
+        (TransactionManager::new(wal_writer, log_manager), wal_path, temp_dir)
     }
 
     #[test]
     fn test_begin_transaction_logs_record() {
-        let (mut manager, wal_path, test_dir_path) = setup_test_tm("begin_tx_logs");
+        let (mut manager, wal_path, _temp_dir) = setup_test_tm();
 
         let transaction_result = manager.begin_transaction();
         assert!(transaction_result.is_ok());
@@ -485,12 +466,11 @@ mod tests {
             }
             other => panic!("Expected BeginTransaction, got {:?}", other),
         }
-        cleanup_dir(&test_dir_path);
     }
 
     #[test]
     fn test_commit_transaction_writes_correct_log_record() {
-        let (mut manager, wal_path, test_dir_path) = setup_test_tm("commit_tx_correct_log");
+        let (mut manager, wal_path, _temp_dir) = setup_test_tm();
 
         let begin_tx = manager.begin_transaction().unwrap();
         let tx_id_val = begin_tx.id; // This is TransactionId
@@ -520,12 +500,11 @@ mod tests {
         }
 
         assert!(manager.is_committed(tx_id_val)); // Pass TransactionId
-        cleanup_dir(&test_dir_path);
     }
 
     #[test]
     fn test_abort_transaction_logs_record() {
-        let (mut manager, wal_path, test_dir_path) = setup_test_tm("abort_tx_logs");
+        let (mut manager, wal_path, _temp_dir) = setup_test_tm();
 
         let begin_tx = manager.begin_transaction().unwrap();
         let tx_id_val = begin_tx.id; // This is TransactionId
@@ -547,20 +526,12 @@ mod tests {
         }
         assert!(!manager.is_committed(tx_id_val)); // Pass TransactionId
         assert!(!manager.active_transactions.contains_key(&tx_id_val)); // Use TransactionId for get
-        cleanup_dir(&test_dir_path);
     }
 
     #[test]
     fn test_commit_transaction_fails_if_wal_write_fails() {
-        let base_dir = PathBuf::from(TEST_WAL_BASE_DIR);
-        let test_specific_dir = base_dir.join("commit_fail_dir");
-        if test_specific_dir.exists() {
-            cleanup_dir(&test_specific_dir);
-        }
-        // Do not create the directory, make WalWriter::new use a path that will fail on open/create
-        // To make it fail, we make the *parent* a file, or make the path itself a directory.
-        // Let's make the path itself a directory for WalWriter to fail.
-        fs::create_dir_all(&test_specific_dir).expect("Should create dir to cause WAL write fail");
+        let temp_dir = tempfile::tempdir().expect("Should create temp dir to cause WAL write fail");
+        let test_specific_dir = temp_dir.path().to_path_buf();
 
         let wal_config = crate::core::wal::writer::WalWriterConfig {
             max_buffer_size: 1,      // Small buffer to force flush
@@ -578,7 +549,6 @@ mod tests {
             assert!(commit_result.is_err(), "Commit should fail due to WAL write error");
             assert!(!manager.is_committed(tx_id_val));
         }
-        cleanup_dir(&test_specific_dir); // Clean up the created directory
     }
 
     #[test]
@@ -595,7 +565,7 @@ mod tests {
 
     #[test]
     fn test_prev_lsn_after_begin_transaction() {
-        let (mut manager, _wal_path, test_dir_path) = setup_test_tm("prev_lsn_begin");
+        let (mut manager, _wal_path, _temp_dir) = setup_test_tm();
 
         // LSNs start from 0. First call to next_lsn() in begin_transaction will return 0.
         let expected_begin_lsn = 0;
@@ -632,7 +602,5 @@ mod tests {
             expected_next_begin_lsn + 1,
             "LogManager current_lsn should have advanced again."
         );
-
-        cleanup_dir(&test_dir_path);
     }
 }

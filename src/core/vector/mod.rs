@@ -215,4 +215,70 @@ mod tests {
         let result = v1.similarity(&v2, SimilarityMetric::Cosine);
         assert!(matches!(result, Err(OxidbError::VectorDimensionMismatch { .. })));
     }
+
+    #[test]
+    fn test_rollback_error_still_releases_key_locks() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        struct FailDeleteStore {
+            inner: storage::InMemoryVectorStore,
+            fail_delete: Arc<AtomicBool>,
+        }
+        impl storage::VectorStore for FailDeleteStore {
+            fn store(&mut self, entry: storage::VectorEntry) -> Result<(), OxidbError> {
+                self.inner.store(entry)
+            }
+            fn retrieve(&self, id: &str) -> Result<Option<storage::VectorEntry>, OxidbError> {
+                self.inner.retrieve(id)
+            }
+            fn delete(&mut self, id: &str) -> Result<bool, OxidbError> {
+                if self.fail_delete.load(Ordering::SeqCst) {
+                    return Err(OxidbError::Internal("injected delete failure".to_string()));
+                }
+                self.inner.delete(id)
+            }
+            fn list_ids(&self) -> Result<Vec<String>, OxidbError> {
+                self.inner.list_ids()
+            }
+            fn count(&self) -> Result<usize, OxidbError> {
+                self.inner.count()
+            }
+            fn exists(&self, id: &str) -> Result<bool, OxidbError> {
+                self.inner.exists(id)
+            }
+        }
+
+        let fail_delete = Arc::new(AtomicBool::new(false));
+        let store = FailDeleteStore {
+            inner: storage::InMemoryVectorStore::new(),
+            fail_delete: fail_delete.clone(),
+        };
+        let mgr = VectorTransactionManager::new(Box::new(store));
+        let mk = |v: [f32; 2]| {
+            storage::VectorEntry::new(
+                "k".to_string(),
+                VectorFactory::create_vector(2, v.to_vec()).unwrap(),
+            )
+        };
+
+        let tx1 = mgr.begin_transaction().unwrap();
+        mgr.transactional_store(tx1, mk([1.0, 0.0])).unwrap();
+        fail_delete.store(true, Ordering::SeqCst);
+        let err = mgr
+            .rollback_transaction(tx1)
+            .expect_err("rollback should surface injected delete failure");
+        assert!(
+            err.to_string().contains("injected delete failure"),
+            "unexpected rollback error: {err}"
+        );
+
+        // Lock for "k" must have been released even though undo failed.
+        fail_delete.store(false, Ordering::SeqCst);
+        let tx2 = mgr.begin_transaction().unwrap();
+        mgr.transactional_store(tx2, mk([0.0, 1.0])).unwrap();
+        mgr.commit_transaction(tx2).unwrap();
+        assert_eq!(mgr.retrieve("k").unwrap().unwrap().vector.data, vec![0.0, 1.0]);
+    }
 }

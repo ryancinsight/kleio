@@ -429,7 +429,7 @@ fn test_delete_internal_borrow_from_right_sibling() -> Result<(), OxidbError> {
         Internal {
             page_id: page_internal_left,
             parent_page_id: Some(p_root),
-            keys: vec![k("00")],
+            keys: vec![k("02")],
             children: vec![page_leaf_0, page_leaf_1],
         },
         Leaf {
@@ -450,7 +450,7 @@ fn test_delete_internal_borrow_from_right_sibling() -> Result<(), OxidbError> {
         Internal {
             page_id: page_internal_right,
             parent_page_id: Some(p_root),
-            keys: vec![k("10"), k("12")],
+            keys: vec![k("12"), k("14")],
             children: vec![page_leaf_2, page_leaf_3, page_leaf_4],
         },
         Leaf {
@@ -486,16 +486,16 @@ fn test_delete_internal_borrow_from_right_sibling() -> Result<(), OxidbError> {
     tree.delete(&k("00"), None)?; // Delete k("00") from L0
 
     // Expected state after IL0 borrows from IL1:
-    // Root: keys [k("10")] (k("05") moved down, k("10") from IL1 moved up)
+    // Root: keys [k("12")] (k("05") moved down, k("12") from IL1 moved up)
     // IL0: keys [k("05")] (got k("05") from Root)
     //      children: [merged_L0L1_page, p_l2 (moved from IL1)]
-    // IL1: keys [k("12")] (lost k("10") and child p_l2)
+    // IL1: keys [k("14")] (lost k("12") and child p_l2)
     //      children: [p_l3, p_l4]
 
     let root_node_after = tree.read_node(p_root)?;
     match &root_node_after {
         Internal { keys, children, .. } => {
-            assert_eq!(keys.as_slice(), &[k("10")], "Root key incorrect");
+            assert_eq!(keys.as_slice(), &[k("12")], "Root key incorrect");
             assert_eq!(
                 children.as_slice(),
                 &[page_internal_left, page_internal_right],
@@ -523,7 +523,7 @@ fn test_delete_internal_borrow_from_right_sibling() -> Result<(), OxidbError> {
     let il1_node_after = tree.read_node(page_internal_right)?;
     match &il1_node_after {
         Internal { keys, children, .. } => {
-            assert_eq!(keys.as_slice(), &[k("12")]);
+            assert_eq!(keys.as_slice(), &[k("14")]);
             assert_eq!(children.as_slice(), &[page_leaf_3, page_leaf_4]);
         }
         _ => panic!("IL1 not internal"),
@@ -567,13 +567,13 @@ fn test_delete_internal_merge_with_left_sibling() -> Result<(), OxidbError> {
         Internal {
             page_id: P_I0,
             parent_page_id: Some(P_ROOT),
-            keys: vec![k("00")],
+            keys: vec![k("01")],
             children: vec![P_L0, P_L1],
         },
         Internal {
             page_id: P_I1,
             parent_page_id: Some(P_ROOT),
-            keys: vec![k("04")],
+            keys: vec![k("05")],
             children: vec![P_L2, P_L3],
         },
         Leaf {
@@ -626,10 +626,10 @@ fn test_delete_internal_merge_with_left_sibling() -> Result<(), OxidbError> {
 
     match &new_root_node {
         Internal { keys, children, .. } => {
-            // Standard B+ tree deletion: When L0 and L1 merge, separator k("00") is removed.
-            // I0 and I1 merge with parent key k("02") pulled down, plus I1's key k("04").
-            // Final merged internal node contains: [k("02"), k("04")]
-            assert_eq!(keys.as_slice(), &[k("02"), k("04")]);
+            // Standard B+ tree deletion: When L0 and L1 merge, separator k("01") is removed.
+            // I0 and I1 merge with parent key k("02") pulled down, plus I1's key k("05").
+            // Final merged internal node contains: [k("02"), k("05")]
+            assert_eq!(keys.as_slice(), &[k("02"), k("05")]);
             // Children: mergedL0L1 (on P_L0), P_L2, P_L3
             assert_eq!(children.len(), 3);
             assert_eq!(children[0], P_L0); // L0 now contains merged L0+L1
@@ -780,6 +780,86 @@ fn test_delete_recursive_จน_root_is_leaf() -> Result<(), OxidbError> {
         Leaf { keys, .. } => assert_eq!(keys, vec![k("3")]),
         _ => {
             panic!("Root should be leaf at the end")
+        }
+    }
+    Ok(())
+}
+
+#[test]
+fn test_internal_split_reparents_moved_children_and_finds_separators() -> Result<(), OxidbError> {
+    fn verify_parents(tree: &BPlusTreeIndex, page_id: PageId, expected_parent: Option<PageId>) {
+        let node = tree.read_node(page_id).unwrap();
+        assert_eq!(node.get_parent_page_id(), expected_parent, "bad parent on page {page_id}");
+        if let BPlusTreeNode::Internal { children, .. } = node {
+            for child in children {
+                verify_parents(tree, child, Some(page_id));
+            }
+        }
+    }
+
+    let (mut tree, _p, _d) = setup_tree("internal_split_reparent");
+    for i in 0..80_u32 {
+        tree.insert(i.to_be_bytes().to_vec(), format!("pk_{i}").into_bytes())?;
+    }
+    verify_parents(&tree, tree.root_page_id, None);
+    for i in 0..80_u32 {
+        assert_eq!(
+            tree.find_primary_keys(&i.to_be_bytes().to_vec())?,
+            Some(vec![format!("pk_{i}").into_bytes()]),
+            "separator or leaf lookup failed for {i}"
+        );
+    }
+    for i in (0..80_u32).rev() {
+        tree.insert((1000 + i).to_be_bytes().to_vec(), format!("pk_{}", 1000 + i).into_bytes())?;
+    }
+    verify_parents(&tree, tree.root_page_id, None);
+    Ok(())
+}
+
+#[test]
+fn test_order3_interleaved_inserts_deletes_and_duplicates() -> Result<(), OxidbError> {
+    fn verify_parents(tree: &BPlusTreeIndex, page_id: PageId, expected_parent: Option<PageId>) {
+        let node = tree.read_node(page_id).unwrap();
+        assert_eq!(node.get_parent_page_id(), expected_parent, "bad parent on page {page_id}");
+        if let BPlusTreeNode::Internal { children, .. } = node {
+            for child in children {
+                verify_parents(tree, child, Some(page_id));
+            }
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut tree = BPlusTreeIndex::new("o3".into(), dir.path().join("o3.bt"), 3)?;
+    for i in 0..40_u32 {
+        tree.insert(i.to_be_bytes().to_vec(), format!("a_{i}").into_bytes())?;
+        if i % 5 == 0 {
+            tree.insert(i.to_be_bytes().to_vec(), format!("b_{i}").into_bytes())?;
+        }
+    }
+    verify_parents(&tree, tree.root_page_id, None);
+    for i in 0..40_u32 {
+        let expected = if i % 5 == 0 {
+            vec![format!("a_{i}").into_bytes(), format!("b_{i}").into_bytes()]
+        } else {
+            vec![format!("a_{i}").into_bytes()]
+        };
+        assert_eq!(tree.find_primary_keys(&i.to_be_bytes().to_vec())?, Some(expected));
+    }
+    for i in (0..40_u32).step_by(3) {
+        assert!(tree.delete(&i.to_be_bytes().to_vec(), None)?);
+    }
+    verify_parents(&tree, tree.root_page_id, None);
+    for i in 0..40_u32 {
+        let got = tree.find_primary_keys(&i.to_be_bytes().to_vec())?;
+        if i % 3 == 0 {
+            assert_eq!(got, None, "deleted key {i} still present");
+        } else {
+            let expected = if i % 5 == 0 {
+                vec![format!("a_{i}").into_bytes(), format!("b_{i}").into_bytes()]
+            } else {
+                vec![format!("a_{i}").into_bytes()]
+            };
+            assert_eq!(got, Some(expected), "live key {i} mismatch");
         }
     }
     Ok(())

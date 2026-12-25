@@ -65,16 +65,33 @@ impl BPlusTreeIndex {
 
         new_sibling_node.set_parent_page_id(node_to_split.get_parent_page_id());
 
+        // When splitting an internal node, children moved into `new_sibling_node`
+        // must have their parent pointer updated to `new_sibling_page_id`.
+        if let BPlusTreeNode::Internal { ref children, .. } = new_sibling_node {
+            for &child_page_id in children {
+                let mut child_node = self.get_mutable_node(child_page_id)?;
+                child_node.set_parent_page_id(Some(new_sibling_page_id));
+                self.write_node(&child_node)?;
+            }
+        }
+
         self.write_node(&node_to_split)?;
         self.write_node(&new_sibling_node)?;
 
         let parent_page_id_opt = node_to_split.get_parent_page_id();
         if let Some(parent_page_id) = parent_page_id_opt {
             let mut parent_node = self.get_mutable_node(parent_page_id)?;
+            let split_page_id = node_to_split.get_page_id();
             match &mut parent_node {
                 BPlusTreeNode::Internal { keys, children, .. } => {
-                    let insertion_point =
-                        keys.partition_point(|k| k.as_slice() < promoted_or_copied_key.as_slice());
+                    let insertion_point = children
+                        .iter()
+                        .position(|&child_pid| child_pid == split_page_id)
+                        .ok_or_else(|| {
+                            OxidbError::TreeLogicError(format!(
+                                "Split child {split_page_id} not found in parent {parent_page_id}"
+                            ))
+                        })?;
                     keys.insert(insertion_point, promoted_or_copied_key);
                     children.insert(insertion_point.saturating_add(1), new_sibling_page_id);
 

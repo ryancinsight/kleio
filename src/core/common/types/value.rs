@@ -52,6 +52,51 @@ impl Value {
     }
 }
 
+/// Exact ordering between an `i64` and an `f64`. Returns `None` if `b` is NaN.
+#[must_use]
+pub(crate) fn cmp_signed_float(a: i64, b: f64) -> Option<Ordering> {
+    if b.is_nan() {
+        return None;
+    }
+    // Both -2^63 and 2^63 are represented exactly in IEEE-754 f64.
+    // Note that i64::MAX as f64 rounds UP to 2^63, so comparing against 2^63 directly
+    // avoids falsely equating i64::MAX (2^63 - 1) with 2^63.
+    const TWO_POW_63: f64 = 9_223_372_036_854_775_808.0;
+    if b < i64::MIN as f64 {
+        return Some(Ordering::Greater);
+    }
+    if b >= TWO_POW_63 {
+        return Some(Ordering::Less);
+    }
+    // `b` is strictly in [i64::MIN, 2^63), so `b.trunc()` is an exact integer in i64 range.
+    let b_trunc = b.trunc() as i64;
+    match a.cmp(&b_trunc) {
+        Ordering::Equal => 0.0_f64.partial_cmp(&b.fract()),
+        other => Some(other),
+    }
+}
+
+/// Exact ordering between a `u64` and a finite `f64`.
+#[must_use]
+pub(crate) fn cmp_unsigned_float(a: u64, b: f64) -> Option<Ordering> {
+    if b.is_nan() {
+        return None;
+    }
+    // 2^64 is represented exactly in IEEE-754 f64.
+    const TWO_POW_64: f64 = 18_446_744_073_709_551_616.0;
+    if b < 0.0 {
+        return Some(Ordering::Greater);
+    }
+    if b >= TWO_POW_64 {
+        return Some(Ordering::Less);
+    }
+    let b_trunc = b.trunc() as u64;
+    match a.cmp(&b_trunc) {
+        Ordering::Equal => 0.0_f64.partial_cmp(&b.fract()),
+        other => Some(other),
+    }
+}
+
 impl PartialOrd for Value {
     /// Implements partial comparison for Value types.
     ///
@@ -63,54 +108,10 @@ impl PartialOrd for Value {
         match (self, other) {
             (Self::Integer(a), Self::Integer(b)) => a.partial_cmp(b),
             (Self::Float(a), Self::Float(b)) => a.partial_cmp(b),
-            // Robust comparison for Integer vs Float
-            (Self::Integer(a), Self::Float(b)) => {
-                if b.is_nan() {
-                    return None;
-                }
-                // If `a` can be precisely represented as an `f64`, perform a direct float comparison.
-                if *a == (*a as f64) as i64 {
-                    return (*a as f64).partial_cmp(b);
-                }
-
-                // `a` is a large integer that loses precision. Compare against `b`'s parts.
-                let b_trunc = b.trunc();
-                if b_trunc > i64::MAX as f64 {
-                    return Some(Ordering::Less);
-                }
-                if b_trunc < i64::MIN as f64 {
-                    return Some(Ordering::Greater);
-                }
-
-                match a.cmp(&(b_trunc as i64)) {
-                    Ordering::Equal => b.fract().partial_cmp(&0.0).map(std::cmp::Ordering::reverse),
-                    other => Some(other),
-                }
-            }
-            // Robust comparison for Float vs Integer
-            (Self::Float(a), Self::Integer(b)) => {
-                if a.is_nan() {
-                    return None;
-                }
-                // If `b` can be precisely represented as an `f64`, perform a direct float comparison.
-                if *b == (*b as f64) as i64 {
-                    return a.partial_cmp(&(*b as f64));
-                }
-
-                // `b` is a large integer that loses precision. Compare `a` against it.
-                let a_trunc = a.trunc();
-                if a_trunc > i64::MAX as f64 {
-                    return Some(Ordering::Greater);
-                }
-                if a_trunc < i64::MIN as f64 {
-                    return Some(Ordering::Less);
-                }
-
-                match (a_trunc as i64).cmp(b) {
-                    Ordering::Equal => a.fract().partial_cmp(&0.0),
-                    other => Some(other),
-                }
-            }
+            // Exact comparison for Integer vs Float
+            (Self::Integer(a), Self::Float(b)) => cmp_signed_float(*a, *b),
+            // Exact comparison for Float vs Integer
+            (Self::Float(a), Self::Integer(b)) => cmp_signed_float(*b, *a).map(Ordering::reverse),
             (Self::Decimal(a), Self::Decimal(b)) => a.partial_cmp(b),
             (Self::Text(a), Self::Text(b)) => a.partial_cmp(b),
             (Self::Boolean(a), Self::Boolean(b)) => a.partial_cmp(b),

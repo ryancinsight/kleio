@@ -348,20 +348,30 @@ fn translate_expression_value(
     }
 }
 
+pub(crate) fn parse_sql_number_literal(n_str: &str) -> Result<DataType, OxidbError> {
+    let digits = n_str.strip_prefix(['+', '-']).unwrap_or(n_str);
+    let is_integer_syntax = !digits.is_empty() && digits.bytes().all(|b| b.is_ascii_digit());
+    if is_integer_syntax {
+        return n_str.parse::<i64>().map(DataType::Integer).map_err(|_| {
+            OxidbError::SqlParsing(format!("Integer literal '{n_str}' is out of i64 range"))
+        });
+    }
+    let f_val = n_str
+        .parse::<f64>()
+        .map_err(|_| OxidbError::SqlParsing(format!("Cannot parse numeric literal '{n_str}'")))?;
+    if !f_val.is_finite() {
+        return Err(OxidbError::SqlParsing(format!(
+            "Numeric literal '{n_str}' is out of finite f64 range"
+        )));
+    }
+    Ok(DataType::Float(crate::core::types::OrderedFloat(f_val)))
+}
+
 fn translate_literal(literal: &ast::AstLiteralValue) -> Result<DataType, OxidbError> {
     // Changed
     match literal {
         ast::AstLiteralValue::String(s) => Ok(DataType::String(s.clone())),
-        ast::AstLiteralValue::Number(n_str) => {
-            if let Ok(i_val) = n_str.parse::<i64>() {
-                Ok(DataType::Integer(i_val))
-            } else if let Ok(f_val) = n_str.parse::<f64>() {
-                Ok(DataType::Float(crate::core::types::OrderedFloat(f_val)))
-            } else {
-                Err(OxidbError::SqlParsing(format!("Cannot parse numeric literal '{n_str}'")))
-                // Changed
-            }
-        }
+        ast::AstLiteralValue::Number(n_str) => parse_sql_number_literal(n_str),
         ast::AstLiteralValue::Boolean(b) => Ok(DataType::Boolean(*b)),
         ast::AstLiteralValue::Decimal(value) => Ok(DataType::Decimal(*value)),
         ast::AstLiteralValue::Null => Ok(DataType::Null),

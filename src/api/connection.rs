@@ -304,8 +304,39 @@ impl Connection {
     /// # Ok(())
     /// # }
     /// ```
+    fn start_query_timer(&self) -> Option<std::time::Instant> {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        if self.performance.config.enable_monitoring {
+            return Some(std::time::Instant::now());
+        }
+        None
+    }
+
+    fn record_query_metrics(
+        &self,
+        sql: &str,
+        start: Option<std::time::Instant>,
+        result: &Result<QueryResult, OxidbError>,
+    ) {
+        #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
+        if let (Some(start), Ok(qr)) = (start, result) {
+            let rows = match qr {
+                QueryResult::Data(ds) => ds.rows.len() as u64,
+                QueryResult::RowsAffected(count) => *count,
+                QueryResult::Success => 0,
+            };
+            let _ = self.performance.record_query(sql, start.elapsed(), rows);
+        }
+        #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+        let _ = (sql, start, result);
+    }
+
     pub fn query(&mut self, sql: &str) -> Result<QueryResult, OxidbError> {
-        self.query_command(self.parse_command(sql)?)
+        let start = self.start_query_timer();
+        let command = self.parse_command(sql)?;
+        let result = self.query_command(command);
+        self.record_query_metrics(sql, start, &result);
+        result
     }
 
     fn query_command(
@@ -388,6 +419,7 @@ impl Connection {
     /// # }
     /// ```
     pub fn execute(&mut self, sql: &str) -> Result<QueryResult, OxidbError> {
+        let start = self.start_query_timer();
         // Parse SQL to Command
         let command = self.parse_command(sql)?;
         let result = self.executor.execute_command(command)?;
@@ -438,7 +470,9 @@ impl Connection {
                 QueryResult::Data(DataSet::new(columns, converted_rows))
             }
         };
-        Ok(mapped)
+        let result = Ok(mapped);
+        self.record_query_metrics(sql, start, &result);
+        result
     }
 
     /// Begin a new transaction.
@@ -546,7 +580,8 @@ impl Connection {
     /// }
     /// ```
     pub fn get_performance_report(&self) -> Result<String, OxidbError> {
-        let analyzer = PerformanceAnalyzer::new();
+        let analyzer =
+            PerformanceAnalyzer::with_threshold(self.performance.config.slow_query_threshold);
 
         // Get a read lock on the metrics
         let metrics = self
@@ -618,6 +653,7 @@ impl Connection {
         sql: &str,
         params: &[Value],
     ) -> Result<QueryResult, OxidbError> {
+        let start = self.start_query_timer();
         let command = if self.executor.decimal_profile {
             crate::core::query::parser::parse_query_decimal_deferred(sql, params)?
         } else if self.executor.physical_authority {
@@ -625,7 +661,9 @@ impl Connection {
         } else {
             parse_query_with_params(sql, params)?
         };
-        self.query_command(command)
+        let result = self.query_command(command);
+        self.record_query_metrics(sql, start, &result);
+        result
     }
 
     /// Execute a query and return only the first row, if any.
@@ -692,7 +730,11 @@ impl Connection {
         let res = self.execute(sql)?;
         match res {
             QueryResult::RowsAffected(count) => Ok(count),
-            _ => Ok(0), // Should not happen for UPDATE/INSERT/DELETE
+            QueryResult::Success => Ok(0),
+            QueryResult::Data(_) => Err(OxidbError::InvalidInput {
+                message: "execute_update cannot execute statements that return result sets"
+                    .to_string(),
+            }),
         }
     }
 }

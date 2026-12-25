@@ -139,48 +139,11 @@ impl ExpressionEvaluator {
         &self,
         comp: &crate::core::query::sql::ast::Condition,
     ) -> Result<Option<bool>, OxidbError> {
-        // Handle tautologies and contradictions
-        match (&comp.operator[..], &comp.value) {
-            // Always true conditions
-            ("=", AstExpressionValue::Literal(AstLiteralValue::Boolean(true)))
-                if comp.column == "true" =>
-            {
-                Ok(Some(true))
-            }
-            ("!=", AstExpressionValue::Literal(AstLiteralValue::Boolean(false)))
-                if comp.column == "true" =>
-            {
-                Ok(Some(true))
-            }
-
-            // Always false conditions
-            ("=", AstExpressionValue::Literal(AstLiteralValue::Boolean(false)))
-                if comp.column == "true" =>
-            {
-                Ok(Some(false))
-            }
-            ("!=", AstExpressionValue::Literal(AstLiteralValue::Boolean(true)))
-                if comp.column == "true" =>
-            {
-                Ok(Some(false))
-            }
-
-            // NULL comparisons
-            ("IS NULL", _) if comp.column == "null_column" => Ok(Some(true)),
-            ("IS NOT NULL", _) if comp.column == "null_column" => Ok(Some(false)),
-            ("IS NULL", _) if comp.column == "non_null_column" => Ok(Some(false)),
-            ("IS NOT NULL", _) if comp.column == "non_null_column" => Ok(Some(true)),
-
-            // Self-comparisons (column = column always true, column != column always false)
-            ("=", AstExpressionValue::ColumnIdentifier(col)) if comp.column == *col => {
-                Ok(Some(true))
-            }
-            ("!=", AstExpressionValue::ColumnIdentifier(col)) if comp.column == *col => {
-                Ok(Some(false))
-            }
-
-            _ => Ok(None),
-        }
+        // Without schema nullability or literal-to-literal AST nodes, column comparisons
+        // cannot be soundly folded (e.g., `col = col` is UNKNOWN when `col` is NULL, and
+        // names like "true"/"null_column"/"non_null_column" are ordinary identifiers).
+        let _ = comp;
+        Ok(None)
     }
 
     /// Simplify a comparison by normalizing literals and operators
@@ -217,14 +180,18 @@ impl ExpressionEvaluator {
             }
         }
 
-        // Normalize number literals (remove unnecessary decimals)
+        // Normalize exact whole-number decimal literals (e.g. "42.0" -> "42") without lossy f64
+        // casts, leaving pure integer literals, values >= 2^53, and nonzero fractions intact.
         if let AstExpressionValue::Literal(AstLiteralValue::Number(num_str)) = &comp.value {
-            if let Ok(parsed) = num_str.parse::<f64>() {
-                // If it's a whole number, represent as integer
-                if parsed.fract() == 0.0 && parsed.abs() <= i64::MAX as f64 {
-                    simplified.value = AstExpressionValue::Literal(AstLiteralValue::Number(
-                        (parsed as i64).to_string(),
-                    ));
+            if let Some((int_part, frac_part)) = num_str.split_once('.') {
+                if !frac_part.is_empty() && frac_part.bytes().all(|b| b == b'0') {
+                    if let Ok(int_val) = int_part.parse::<i64>() {
+                        if int_val.unsigned_abs() < (1_u64 << 53) {
+                            simplified.value = AstExpressionValue::Literal(
+                                AstLiteralValue::Number(int_val.to_string()),
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -405,7 +372,7 @@ mod tests {
     fn test_self_comparison_folding() {
         let rule = ExpressionEvaluator;
 
-        // column = column -> true
+        // column = column must NOT fold to true because NULL = NULL is UNKNOWN in SQL
         let condition = ConditionTree::Comparison(Condition {
             column: "test_column".to_string(),
             operator: "=".to_string(),
@@ -413,20 +380,14 @@ mod tests {
         });
 
         let result = rule.apply(&condition).unwrap();
-
-        // Should fold to true
-        if let Some(val) = rule.try_evaluate_to_boolean(&result).unwrap() {
-            assert!(val);
-        } else {
-            panic!("Expected boolean result");
-        }
+        assert_eq!(result, condition);
     }
 
     #[test]
     fn test_self_comparison_inequality() {
         let rule = ExpressionEvaluator;
 
-        // column != column -> false
+        // column != column must NOT fold to false because NULL != NULL is UNKNOWN in SQL
         let condition = ConditionTree::Comparison(Condition {
             column: "test_column".to_string(),
             operator: "!=".to_string(),
@@ -434,13 +395,7 @@ mod tests {
         });
 
         let result = rule.apply(&condition).unwrap();
-
-        // Should fold to false
-        if let Some(val) = rule.try_evaluate_to_boolean(&result).unwrap() {
-            assert!(!val);
-        } else {
-            panic!("Expected boolean result");
-        }
+        assert_eq!(result, condition);
     }
 
     #[test]
@@ -482,6 +437,21 @@ mod tests {
             if let AstExpressionValue::Literal(AstLiteralValue::Number(num)) = comp.value {
                 assert_eq!(num, "42");
             }
+        }
+
+        // Must preserve integer literals and floats outside exact f64 integer range
+        for raw in [
+            "9007199254740993",
+            "9223372036854775808",
+            "9007199254740993.0",
+            "42.00000000000000001",
+        ] {
+            let cond = ConditionTree::Comparison(Condition {
+                column: "test_column".to_string(),
+                operator: "=".to_string(),
+                value: AstExpressionValue::Literal(AstLiteralValue::Number(raw.to_string())),
+            });
+            assert_eq!(rule.apply(&cond).unwrap(), cond, "must not rewrite {raw}");
         }
     }
 }
