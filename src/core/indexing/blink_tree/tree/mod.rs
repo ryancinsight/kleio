@@ -241,4 +241,68 @@ mod tests {
         let root_node = tree.read_node(tree.root_page_id).unwrap();
         assert!(root_node.is_safe_for_key(&k("any_key"))); // Should be safe since no high key
     }
+
+    #[test]
+    fn issue_141_insert_into_leaf_follows_right_link_and_dedups_insert_key_value() {
+        let (_tree, _path, temp_dir) = setup_tree("test_insert_right_link");
+        // Populate enough keys in an order-3 tree to create multiple leaves with high keys.
+        let mut small_path = temp_dir.path().join("small.blink");
+        small_path.set_extension("blink");
+        let mut small = BlinkTreeIndex::new("s".to_string(), small_path, 3).unwrap();
+        for key in ["a", "b", "c", "d", "e", "f", "g", "h", "i"] {
+            small.insert(k(key), format!("pk_{key}").into_bytes()).unwrap();
+        }
+        // Start from the leftmost leaf and hand insert_into_leaf a key belonging in a far-right leaf.
+        let left_leaf = small.find_leftmost_leaf_for_key(&k("a")).unwrap();
+        let stale_path = vec![small.root_page_id, left_leaf];
+        small.insert_into_leaf(left_leaf, k("z"), b"pk_z".to_vec(), stale_path).unwrap();
+        assert_eq!(small.find_primary_keys(&k("z")).unwrap(), Some(vec![b"pk_z".to_vec()]));
+        assert!(small.verify_structure().is_ok());
+        // Trigger a split via the stale left leaf too.
+        for key in ["z1", "z2", "z3"] {
+            let stale_path = vec![small.root_page_id, left_leaf];
+            small
+                .insert_into_leaf(left_leaf, k(key), format!("pk_{key}").into_bytes(), stale_path)
+                .unwrap();
+        }
+        assert!(small.verify_structure().is_ok());
+        for key in ["a", "b", "c", "d", "e", "f", "g", "h", "i", "z", "z1", "z2", "z3"] {
+            assert!(small.find_primary_keys(&k(key)).unwrap().is_some(), "missing {key}");
+        }
+        // Ensure BlinkTreeNode::insert_key_value deduplicates PKs.
+        let mut leaf = BlinkTreeNode::Leaf {
+            page_id: 1,
+            parent_page_id: None,
+            keys: vec![k("k")],
+            values: vec![vec![b"pk1".to_vec()].into()],
+            right_link: None,
+            high_key: None,
+        };
+        leaf.insert_key_value(
+            k("k"),
+            crate::core::indexing::blink_tree::node::InsertValue::PrimaryKeys(vec![
+                b"pk1".to_vec(),
+                b"pk2".to_vec(),
+                b"pk2".to_vec(),
+            ]),
+            4,
+        )
+        .unwrap();
+        leaf.insert_key_value(
+            k("fresh"),
+            crate::core::indexing::blink_tree::node::InsertValue::PrimaryKeys(vec![
+                b"pk9".to_vec(),
+                b"pk9".to_vec(),
+                b"pk8".to_vec(),
+            ]),
+            4,
+        )
+        .unwrap();
+        if let BlinkTreeNode::Leaf { values, .. } = leaf {
+            assert_eq!(values[0].to_primary_keys(), vec![b"pk9".to_vec(), b"pk8".to_vec()]);
+            assert_eq!(values[1].to_primary_keys(), vec![b"pk1".to_vec(), b"pk2".to_vec()]);
+        } else {
+            panic!("expected leaf");
+        }
+    }
 }

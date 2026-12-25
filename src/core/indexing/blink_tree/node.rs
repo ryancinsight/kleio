@@ -158,14 +158,15 @@ impl BlinkTreeNode {
         self.get_keys().len() <= min_keys
     }
 
-    /// Find the index of the child that should contain the given key
+    /// Find the index of the child that should contain the given key.
+    /// Matches inclusive `high_key` (`is_safe_for_key`: `key <= high_key`):
+    /// keys `<= separator` go left, keys `> separator` go right.
     pub fn find_child_index(&self, key: &KeyType) -> Result<usize, &'static str> {
         match self {
             Self::Internal { keys, .. } => {
-                // For internal nodes, find the rightmost child whose key is <= search key
                 let mut index = 0;
                 for (i, node_key) in keys.iter().enumerate() {
-                    if key >= node_key {
+                    if key > node_key {
                         index = i + 1;
                     } else {
                         break;
@@ -216,14 +217,24 @@ impl BlinkTreeNode {
                             insert_pos = i;
                             break;
                         } else if &key == existing_key {
-                            // Key already exists, append to existing PKs
-                            values[i].extend(pk_list);
+                            // Key already exists, append any new (non-duplicate) PKs
+                            for pk in pk_list {
+                                if !values[i].contains(&pk) {
+                                    values[i].push(&pk);
+                                }
+                            }
                             return Ok(());
                         }
                     }
 
                     keys.insert(insert_pos, key);
-                    values.insert(insert_pos, PrimaryKeyList::from(pk_list));
+                    let mut deduped = PrimaryKeyList::new();
+                    for pk in pk_list {
+                        if !deduped.contains(&pk) {
+                            deduped.push(&pk);
+                        }
+                    }
+                    values.insert(insert_pos, deduped);
                     Ok(())
                 } else {
                     Err("Leaf nodes require PrimaryKey values")
@@ -270,7 +281,10 @@ impl BlinkTreeNode {
                 // Split keys and values
                 let right_keys = keys.split_off(mid);
                 let right_values = values.split_off(mid);
-                let split_key = right_keys[0].clone(); // First key of right node goes up
+                // Inclusive high key / separator: last key remaining in left node
+                // matches `is_safe_for_key` (<=) and `find_child_index` (> goes right).
+                let split_key =
+                    keys.last().cloned().ok_or("Cannot split leaf node with empty left half")?;
 
                 // Create new right node
                 let new_right_node = Self::Leaf {

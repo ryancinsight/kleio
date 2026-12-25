@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
-use std::io::{BufReader, BufWriter};
+use std::io::{self, BufReader, BufWriter, Write};
 use std::path::{Path, PathBuf}; // For persistence
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::core::common::OxidbError; // Changed
 use crate::core::indexing::primary_keys::PrimaryKeyList;
@@ -98,18 +99,42 @@ impl Index for HashIndex {
     }
 
     fn save(&self) -> Result<(), OxidbError> {
-        // Changed
-        let file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true) // Overwrite existing file
-            .open(&self.file_path)
-            .map_err(OxidbError::Io)?; // Changed
-        let mut writer = BufWriter::new(file);
+        static NEXT_TEMP_ID: AtomicUsize = AtomicUsize::new(0);
+        struct TempFileGuard<'a>(Option<&'a Path>);
+        impl Drop for TempFileGuard<'_> {
+            fn drop(&mut self) {
+                if let Some(path) = self.0 {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+        }
+
+        let parent = self
+            .file_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let file_name = self.file_path.file_name().and_then(|n| n.to_str()).unwrap_or("hash_index");
+        let (temp_path, temp_file) = loop {
+            let seq = NEXT_TEMP_ID.fetch_add(1, Ordering::Relaxed);
+            let candidate = parent.join(format!(".{file_name}.{seq}.tmp"));
+            match OpenOptions::new().write(true).create_new(true).open(&candidate) {
+                Ok(file) => break (candidate, file),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(OxidbError::Io(err)),
+            }
+        };
+        let mut guard = TempFileGuard(Some(&temp_path));
+        let mut writer = BufWriter::new(temp_file);
         crate::core::common::bincode_compat::serialize(&self.store, &mut writer).map_err(|e| {
             OxidbError::Serialization(format!("Failed to serialize index data: {e}"))
-            // Changed
-        })
+        })?;
+        writer.flush().map_err(OxidbError::Io)?;
+        writer.get_ref().sync_all().map_err(OxidbError::Io)?;
+        drop(writer);
+        std::fs::rename(&temp_path, &self.file_path).map_err(OxidbError::Io)?;
+        guard.0 = None;
+        Ok(())
     }
 
     fn load(&mut self) -> Result<(), OxidbError> {

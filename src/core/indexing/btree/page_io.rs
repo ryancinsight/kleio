@@ -171,16 +171,28 @@ impl PageManager {
                 "Cannot deallocate sentinel page ID".to_string(),
             ));
         }
+        if page_id_to_free == self.free_list_head_page_id {
+            return Err(OxidbError::TreeLogicError(format!(
+                "Page ID {page_id_to_free} is already at the head of the free list"
+            )));
+        }
 
-        let mut file = self.file_handle.lock().map_err(|e| {
-            OxidbError::BorrowError(format!("Mutex lock error for deallocate: {e}"))
-        })?;
-        let offset = PAGE_SIZE.saturating_add(page_id_to_free.saturating_mul(PAGE_SIZE));
-        file.seek(SeekFrom::Start(offset))?;
-        file.write_all(&self.free_list_head_page_id.to_be_bytes())?;
+        {
+            let mut file = self.file_handle.lock().map_err(|e| {
+                OxidbError::BorrowError(format!("Mutex lock error for deallocate: {e}"))
+            })?;
+            let offset = PAGE_SIZE.saturating_add(page_id_to_free.saturating_mul(PAGE_SIZE));
+            file.seek(SeekFrom::Start(offset))?;
+            file.write_all(&self.free_list_head_page_id.to_be_bytes())?;
+            file.flush()?;
+        }
 
+        let old_head = self.free_list_head_page_id;
         self.free_list_head_page_id = page_id_to_free;
-        // self.write_metadata_internal()?; // Caller (BPlusTreeIndex) should decide when to write metadata
+        if let Err(err) = self.write_metadata_internal() {
+            self.free_list_head_page_id = old_head;
+            return Err(err);
+        }
         Ok(())
     }
 

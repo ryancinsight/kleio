@@ -2,7 +2,7 @@ use std::collections::HashMap;
 
 use super::error::{HnswError, HnswResult};
 use super::graph::HnswGraph;
-use super::node::{DistanceFunction, NodeId, Vector};
+use super::node::{euclidean_distance, DistanceFunction, NodeId, Vector};
 use crate::core::query::commands::{Key as PrimaryKey, Value as TraitValue};
 
 /// Constants for vector serialization
@@ -16,7 +16,7 @@ pub struct HnswIndex {
     pub name: String,
 
     /// The underlying HNSW graph
-    graph: HnswGraph,
+    pub(super) graph: HnswGraph,
 
     /// Map from primary keys to node IDs for efficient lookups
     pk_to_node: HashMap<PrimaryKey, NodeId>,
@@ -121,7 +121,7 @@ impl HnswIndex {
         }
 
         // Sort by distance (closest first)
-        results.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        results.sort_by(|a, b| a.0.total_cmp(&b.0));
 
         Ok(results)
     }
@@ -135,11 +135,9 @@ impl HnswIndex {
         if let Some(pk) = primary_key {
             // Delete by primary key
             if let Some(&node_id) = self.pk_to_node.get(pk) {
-                // Verify vector matches
+                // Verify exact vector match (Euclidean avoids Cosine scale/zero anomalies).
                 if let Some(node) = self.graph.get_node(node_id) {
-                    let distance = self.graph.distance(vector, &node.vector);
-                    if distance < 1e-6 {
-                        // Very small epsilon for float comparison
+                    if euclidean_distance(vector, &node.vector) < 1e-6 {
                         self.graph.remove_node(node_id)?;
                         self.pk_to_node.remove(pk);
                         Ok(true)
@@ -153,25 +151,35 @@ impl HnswIndex {
                 Ok(false) // Primary key not found
             }
         } else {
-            // Delete by finding the closest vector
-            let search_results = self.graph.search(vector, 1)?;
-            if let Some(&node_id) = search_results.first() {
-                if let Some(node) = self.graph.get_node(node_id) {
-                    let distance = self.graph.distance(vector, &node.vector);
-                    if distance < 1e-6 {
-                        // Very small epsilon for float comparison
-                        let pk = node.primary_key.clone();
-                        self.graph.remove_node(node_id)?;
-                        self.pk_to_node.remove(&pk);
-                        Ok(true)
-                    } else {
-                        Ok(false) // No exact match found
-                    }
-                } else {
-                    Err(HnswError::NodeNotFound(node_id))
-                }
+            // Delete by exact vector value; fall back to scanning on Cosine ties/zero vectors.
+            let matched_id = self
+                .graph
+                .search(vector, 1)?
+                .into_iter()
+                .find(|&id| {
+                    self.graph
+                        .get_node(id)
+                        .is_some_and(|n| euclidean_distance(vector, &n.vector) < 1e-6)
+                })
+                .or_else(|| {
+                    self.pk_to_node.values().copied().find(|&id| {
+                        self.graph
+                            .get_node(id)
+                            .is_some_and(|n| euclidean_distance(vector, &n.vector) < 1e-6)
+                    })
+                });
+            if let Some(node_id) = matched_id {
+                let pk = self
+                    .graph
+                    .get_node(node_id)
+                    .ok_or(HnswError::NodeNotFound(node_id))?
+                    .primary_key
+                    .clone();
+                self.graph.remove_node(node_id)?;
+                self.pk_to_node.remove(&pk);
+                Ok(true)
             } else {
-                Ok(false) // No nodes in graph
+                Ok(false)
             }
         }
     }
@@ -198,14 +206,9 @@ impl HnswIndex {
         self.graph.is_empty()
     }
 
-    /// Clear all vectors from the index
+    /// Clear all vectors from the index while preserving configuration
     pub fn clear(&mut self) {
-        self.graph = HnswGraph::new(
-            self.dimension,
-            16,                          // Default max_connections
-            200,                         // Default ef_construction
-            DistanceFunction::Euclidean, // Default distance function
-        );
+        self.graph.clear();
         self.pk_to_node.clear();
     }
 
@@ -229,7 +232,7 @@ impl HnswIndex {
         }
 
         // Sort by distance (closest first)
-        results.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
+        results.sort_by(|a, b| a.0.total_cmp(&b.0));
 
         Ok(results)
     }
