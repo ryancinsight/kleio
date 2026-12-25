@@ -197,6 +197,12 @@ impl Connection {
             decimal_profile,
             decimal_catalog_mode,
         )?;
+        // Every row has been read and checked: only now may the log change.
+        executor
+            .store
+            .write()
+            .map_err(|_| OxidbError::Storage("Store lock poisoned while opening".into()))?
+            .remove_unfinished_record()?;
         Ok(Self {
             executor,
             performance: PerformanceContext::new(),
@@ -478,6 +484,17 @@ impl Connection {
         let command = parse_query("ROLLBACK")?;
         self.executor.execute_command(command)?;
         Ok(())
+    }
+
+    /// How many bytes of an unfinished last record opening this connection removed
+    /// from the write-ahead log.
+    ///
+    /// A process that dies while it appends leaves such a record. It was never
+    /// acknowledged. After a clean shutdown, and for legacy databases, this is zero.
+    #[must_use]
+    pub fn removed_log_bytes(&self) -> u64 {
+        let store = self.executor.store.read();
+        store.unwrap_or_else(std::sync::PoisonError::into_inner).removed_bytes()
     }
 
     /// Persists any pending changes to disk.
