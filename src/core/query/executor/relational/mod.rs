@@ -1,0 +1,24 @@
+//! Extended relational SQL execution engine for legacy and v4 parity profiles.
+//!
+//! Covers CTEs (`WITH [RECURSIVE]`), multi-table JOINs, aggregates, `GROUP BY` /
+//! `HAVING`, general `ORDER BY`, `LIMIT` / `OFFSET`, `DISTINCT`, set operations,
+//! and scalar expressions with exact `DECIMAL` arithmetic and SQL 3VL.
+
+mod agg;
+pub(crate) mod ast;
+mod dispatch;
+mod engine;
+pub(crate) mod eval;
+mod eval_arith;
+mod eval_funcs;
+pub(crate) mod expr_parser;
+mod expr_types;
+pub(crate) mod lexer;
+mod post_ops;
+mod project;
+mod select_parser;
+mod snapshot;
+
+pub(crate) use dispatch::try_execute_extended_select;
+pub(crate) use engine::execute_query_on_rows;
+pub(crate) use snapshot::execute_select_on_snapshot;

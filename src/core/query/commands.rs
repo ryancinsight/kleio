@@ -30,6 +30,11 @@ pub enum SqlConditionTree {
     And(Box<SqlConditionTree>, Box<SqlConditionTree>),
     Or(Box<SqlConditionTree>, Box<SqlConditionTree>),
     Not(Box<SqlConditionTree>),
+    InList { column: String, values: Vec<ConditionValue>, negated: bool },
+    Between { column: String, low: ConditionValue, high: ConditionValue, negated: bool },
+    Like { column: String, pattern: ConditionValue, case_insensitive: bool, negated: bool },
+    IsDistinctFrom { left: ConditionValue, right: ConditionValue, negated: bool },
+    BooleanLiteral(bool),
 }
 
 #[derive(Debug, PartialEq, Eq, Clone)]

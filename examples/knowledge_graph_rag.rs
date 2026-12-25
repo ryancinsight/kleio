@@ -372,6 +372,13 @@ impl KnowledgeGraphDB {
             }
             kleio::Value::Null => DataType::Null,
             kleio::Value::Decimal(value) => DataType::Decimal(*value),
+            kleio::Value::Date(d) => DataType::Date(*d),
+            kleio::Value::Time(t) => DataType::Time(*t),
+            kleio::Value::Timestamp(ts) => DataType::Timestamp(*ts),
+            kleio::Value::TimestampTz(ts) => DataType::TimestampTz(*ts),
+            kleio::Value::Interval(iv) => DataType::Interval(*iv),
+            kleio::Value::Uuid(u) => DataType::Uuid(*u),
+            kleio::Value::Json(j) => DataType::JsonBlob(kleio::core::types::JsonValue(j.clone())),
         }
     }
 

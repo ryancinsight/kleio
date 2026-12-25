@@ -159,19 +159,62 @@ fn compute_aggregates_no_group(
             }
             AggregateFunction::Avg => {
                 if let Some(col_idx) = agg.column_index {
-                    let (sum, count) = rows.iter().filter_map(|row| row.get(col_idx)).try_fold(
-                        (0.0f64, 0usize),
-                        |(sum, count), val| match val {
-                            DataType::Integer(i) => Ok((sum + *i as f64, count + 1)),
-                            DataType::Float(f) => Ok((sum + f.0, count + 1)),
-                            DataType::Null => Ok((sum, count)),
-                            _ => Err(OxidbError::Type("AVG requires numeric values".to_string())),
-                        },
-                    )?;
-                    if count > 0 {
-                        DataType::Float(crate::core::types::OrderedFloat(sum / count as f64))
-                    } else {
+                    let mut float_sum = 0.0f64;
+                    let mut dec_state: Option<(i128, u8)> = None;
+                    let mut count = 0usize;
+                    for val in rows.iter().filter_map(|row| row.get(col_idx)) {
+                        match (dec_state, val) {
+                            (_, DataType::Null) => {}
+                            (None, DataType::Integer(i)) => {
+                                float_sum += *i as f64;
+                                count += 1;
+                            }
+                            (None, DataType::Float(f)) => {
+                                float_sum += f.0;
+                                count += 1;
+                            }
+                            (None, DataType::Decimal(d)) if count == 0 => {
+                                dec_state = Some((d.coefficient(), d.scale()));
+                                count = 1;
+                            }
+                            (Some((coeff, scale)), DataType::Decimal(d)) => {
+                                dec_state = Some(add_decimal_scaled(
+                                    coeff,
+                                    scale,
+                                    d.coefficient(),
+                                    d.scale(),
+                                )?);
+                                count += 1;
+                            }
+                            _ => {
+                                return Err(OxidbError::Type(
+                                    "AVG requires compatible numeric values".to_string(),
+                                ));
+                            }
+                        }
+                    }
+                    if count == 0 {
                         DataType::Null
+                    } else if let Some((coeff, scale)) = dec_state {
+                        let sum_dec =
+                            crate::core::common::types::Decimal::from_coefficient(coeff, scale)
+                                .map_err(|e| {
+                                    OxidbError::Execution(format!("AVG decimal overflow: {e}"))
+                                })?;
+                        let divisor =
+                            crate::core::common::types::Decimal::from_coefficient(count as i128, 0)
+                                .map_err(|e| {
+                                    OxidbError::Execution(format!("AVG count overflow: {e}"))
+                                })?;
+                        let target_scale = scale.max(6);
+                        sum_dec
+                            .checked_div_scaled(divisor, target_scale)
+                            .map(DataType::Decimal)
+                            .map_err(|e| {
+                                OxidbError::Execution(format!("AVG decimal division: {e}"))
+                            })?
+                    } else {
+                        DataType::Float(crate::core::types::OrderedFloat(float_sum / count as f64))
                     }
                 } else {
                     return Err(OxidbError::Execution("AVG requires a column".to_string()));

@@ -286,54 +286,71 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
 }
 
 // Helper function to convert commands::SqlConditionTree to ast::ConditionTree
+fn condition_value_to_ast(
+    value: &crate::core::query::commands::ConditionValue,
+) -> Result<crate::core::query::sql::ast::AstExpressionValue, OxidbError> {
+    match value {
+        crate::core::query::commands::ConditionValue::Literal(lit) => {
+            Ok(crate::core::query::sql::ast::AstExpressionValue::Literal(datatype_to_ast_literal(
+                lit,
+            )?))
+        }
+        crate::core::query::commands::ConditionValue::Column(col_name) => {
+            Ok(crate::core::query::sql::ast::AstExpressionValue::ColumnIdentifier(col_name.clone()))
+        }
+    }
+}
+
 pub(super) fn command_condition_tree_to_ast_condition_tree<
     S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static,
 >(
     sql_tree: &crate::core::query::commands::SqlConditionTree,
     _executor: &QueryExecutor<S>, // May be needed if type conversion requires context, e.g. schema
 ) -> Result<crate::core::query::sql::ast::ConditionTree, OxidbError> {
+    use crate::core::query::commands::SqlConditionTree as Src;
+    use crate::core::query::sql::ast::ConditionTree as Dst;
     match sql_tree {
-        crate::core::query::commands::SqlConditionTree::Comparison(sql_simple_cond) => {
-            let value = match &sql_simple_cond.value {
-                crate::core::query::commands::ConditionValue::Literal(lit) => {
-                    crate::core::query::sql::ast::AstExpressionValue::Literal(
-                        datatype_to_ast_literal(lit)?,
-                    )
-                }
-                crate::core::query::commands::ConditionValue::Column(col_name) => {
-                    crate::core::query::sql::ast::AstExpressionValue::ColumnIdentifier(
-                        col_name.clone(),
-                    )
-                }
-            };
-            Ok(crate::core::query::sql::ast::ConditionTree::Comparison(
-                crate::core::query::sql::ast::Condition {
-                    column: sql_simple_cond.column.clone(),
-                    operator: sql_simple_cond.operator.clone(),
-                    value,
-                },
-            ))
+        Src::Comparison(sql_simple_cond) => {
+            Ok(Dst::Comparison(crate::core::query::sql::ast::Condition {
+                column: sql_simple_cond.column.clone(),
+                operator: sql_simple_cond.operator.clone(),
+                value: condition_value_to_ast(&sql_simple_cond.value)?,
+            }))
         }
-        crate::core::query::commands::SqlConditionTree::And(left_sql, right_sql) => {
-            let left_ast = command_condition_tree_to_ast_condition_tree(left_sql, _executor)?;
-            let right_ast = command_condition_tree_to_ast_condition_tree(right_sql, _executor)?;
-            Ok(crate::core::query::sql::ast::ConditionTree::And(
-                Box::new(left_ast),
-                Box::new(right_ast),
-            ))
-        }
-        crate::core::query::commands::SqlConditionTree::Or(left_sql, right_sql) => {
-            let left_ast = command_condition_tree_to_ast_condition_tree(left_sql, _executor)?;
-            let right_ast = command_condition_tree_to_ast_condition_tree(right_sql, _executor)?;
-            Ok(crate::core::query::sql::ast::ConditionTree::Or(
-                Box::new(left_ast),
-                Box::new(right_ast),
-            ))
-        }
-        crate::core::query::commands::SqlConditionTree::Not(sql_cond) => {
-            let ast_cond = command_condition_tree_to_ast_condition_tree(sql_cond, _executor)?;
-            Ok(crate::core::query::sql::ast::ConditionTree::Not(Box::new(ast_cond)))
-        }
+        Src::And(left_sql, right_sql) => Ok(Dst::And(
+            Box::new(command_condition_tree_to_ast_condition_tree(left_sql, _executor)?),
+            Box::new(command_condition_tree_to_ast_condition_tree(right_sql, _executor)?),
+        )),
+        Src::Or(left_sql, right_sql) => Ok(Dst::Or(
+            Box::new(command_condition_tree_to_ast_condition_tree(left_sql, _executor)?),
+            Box::new(command_condition_tree_to_ast_condition_tree(right_sql, _executor)?),
+        )),
+        Src::Not(sql_cond) => Ok(Dst::Not(Box::new(command_condition_tree_to_ast_condition_tree(
+            sql_cond, _executor,
+        )?))),
+        Src::InList { column, values, negated } => Ok(Dst::InList {
+            column: column.clone(),
+            values: values.iter().map(condition_value_to_ast).collect::<Result<Vec<_>, _>>()?,
+            negated: *negated,
+        }),
+        Src::Between { column, low, high, negated } => Ok(Dst::Between {
+            column: column.clone(),
+            low: condition_value_to_ast(low)?,
+            high: condition_value_to_ast(high)?,
+            negated: *negated,
+        }),
+        Src::Like { column, pattern, case_insensitive, negated } => Ok(Dst::Like {
+            column: column.clone(),
+            pattern: condition_value_to_ast(pattern)?,
+            case_insensitive: *case_insensitive,
+            negated: *negated,
+        }),
+        Src::IsDistinctFrom { left, right, negated } => Ok(Dst::IsDistinctFrom {
+            left: condition_value_to_ast(left)?,
+            right: condition_value_to_ast(right)?,
+            negated: *negated,
+        }),
+        Src::BooleanLiteral(value) => Ok(Dst::BooleanLiteral(*value)),
     }
 }
 
