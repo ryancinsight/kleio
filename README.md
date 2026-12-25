@@ -5,7 +5,7 @@ continuation of OxiDB. The Cargo package is `kleio-db` and the Rust import is
 `kleio`. Public type names and data formats still carry the old name.
 
 - [Transition plan](docs/kleio-transition.md): scope of the relational engine
-  and the Atlas admission gates
+  and what Atlas has admitted
 - [Compatibility](docs/kleio-compatibility.md): what Kleio owns, and the
   versioned profiles
 - [Transactional profile v1](docs/transactional-profile-v1.md): the durable

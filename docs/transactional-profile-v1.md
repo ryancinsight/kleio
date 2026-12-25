@@ -2,9 +2,10 @@
 
 `Connection::open_transactional(directory)` is an opt-in, append-only physical
 WAL profile for synthetic/local qualification. It is not an automatic upgrade
-of `Connection::open`, an Atlas admission, a PostgreSQL/MariaDB compatibility
-claim, or approval for clinical or production data. Existing legacy database
+of `Connection::open`, a PostgreSQL/MariaDB compatibility claim, or approval for clinical or production data. Existing legacy database
 files remain outside this profile; the explicit reviewed-snapshot migration below creates a separate leased profile.
+Atlas admits this profile, and nothing else in Kleio, under
+[ADR 0078](https://github.com/ryancinsight/atlas/blob/main/docs/adr/0078-kleio-relational-storage-admission.md).
 
 - A version marker and an exclusive OS file lease identify one writer. Unknown
   directories, foreign files, symbolic links and unsupported versions are

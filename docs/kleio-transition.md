@@ -1,5 +1,6 @@
 # Kleio transition and Atlas admission
-Status: proposed; not an Atlas member or a production database.
+Status: Atlas member since 2026-12-24, for the transactional profile only
+([ADR 0078](https://github.com/ryancinsight/atlas/blob/main/docs/adr/0078-kleio-relational-storage-admission.md)). Not a production database.
 
 Kleio is the continuation of OxiDB. The repository was renamed in place with
 its Git history intact. The old package and on-disk names describe the legacy
@@ -43,8 +44,9 @@ production app for this experiment.
    invariants, and compare the supported subset with SQLite or PostgreSQL.
    Include duplicate keys, NULL, rollback, truncation/reopen, and resource
    bounds. Qualify native Linux/macOS/Windows with clean consumer evidence.
-5. Submit a separate reviewed Atlas admission PR after the scope and first
-   consumer are confirmed and the slice passes. Follow Atlas ADR 0056: update
+5. Done in Atlas #991 for the transactional profile. Each wider admission needs
+   its own reviewed Atlas PR after the scope and first consumer are confirmed
+   and the slice passes. Follow Atlas ADR 0056: update
    gitlink and .gitmodules, catalog/naming/roadmap, ownership ADR and committed
    dependency-direction and cross-package verification together.
 
