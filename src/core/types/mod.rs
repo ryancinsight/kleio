@@ -161,47 +161,8 @@ impl Ord for JsonValue {
     }
 }
 
-/// Exact total order over `serde_json::Number` consistent with `serde_json::Number`'s `Eq`.
-///
-/// Compares numeric value exactly without lossy `f64` casts, then breaks exact numeric ties
-/// between integer and floating-point representations (`int < float`) so `1` and `1.0` are not
-/// reported equal while `Eq` considers them distinct.
-fn cmp_json_numbers(a: &serde_json::Number, b: &serde_json::Number) -> std::cmp::Ordering {
-    use crate::core::common::types::value::{cmp_signed_float, cmp_unsigned_float};
-    use std::cmp::Ordering;
-
-    match (a.as_i64(), a.as_u64(), b.as_i64(), b.as_u64()) {
-        (Some(ai), _, Some(bi), _) => ai.cmp(&bi),
-        (_, Some(au), _, Some(bu)) => au.cmp(&bu),
-        (Some(_), _, _, Some(_)) => Ordering::Less,
-        (_, Some(_), Some(_), _) => Ordering::Greater,
-        (Some(ai), _, None, None) => {
-            let bf = b.as_f64().unwrap_or(0.0);
-            cmp_signed_float(ai, bf).unwrap_or(Ordering::Equal).then(Ordering::Less)
-        }
-        (None, Some(au), None, None) => {
-            let bf = b.as_f64().unwrap_or(0.0);
-            cmp_unsigned_float(au, bf).unwrap_or(Ordering::Equal).then(Ordering::Less)
-        }
-        (None, None, Some(bi), _) => {
-            let af = a.as_f64().unwrap_or(0.0);
-            cmp_signed_float(bi, af)
-                .map_or(Ordering::Equal, Ordering::reverse)
-                .then(Ordering::Greater)
-        }
-        (None, None, None, Some(bu)) => {
-            let af = a.as_f64().unwrap_or(0.0);
-            cmp_unsigned_float(bu, af)
-                .map_or(Ordering::Equal, Ordering::reverse)
-                .then(Ordering::Greater)
-        }
-        (None, None, None, None) => {
-            let af = a.as_f64().unwrap_or(0.0);
-            let bf = b.as_f64().unwrap_or(0.0);
-            OrderedFloat(af).cmp(&OrderedFloat(bf))
-        }
-    }
-}
+#[path = "json_order/number.rs"]
+mod json_number;
 
 impl JsonValue {
     /// Compare JsonValues with recursion depth tracking
@@ -227,7 +188,7 @@ impl JsonValue {
             (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
             (Value::Bool(_), _) => std::cmp::Ordering::Less,
             (_, Value::Bool(_)) => std::cmp::Ordering::Greater,
-            (Value::Number(a), Value::Number(b)) => cmp_json_numbers(a, b),
+            (Value::Number(a), Value::Number(b)) => json_number::cmp(a, b),
             (Value::Number(_), _) => std::cmp::Ordering::Less,
             (_, Value::Number(_)) => std::cmp::Ordering::Greater,
             (Value::String(a), Value::String(b)) => a.cmp(b),
