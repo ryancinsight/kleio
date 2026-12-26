@@ -15,3 +15,6 @@ pub use self::hash::HashIndex;
 pub use self::hnsw::HnswIndex;
 pub use self::manager::IndexManager;
 pub use self::primary_keys::PrimaryKeyList;
+
+/// Page identifier or offset used by disk-backed indexing trees.
+pub type PageId = u64;
