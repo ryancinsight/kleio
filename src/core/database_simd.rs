@@ -39,6 +39,15 @@ impl std::fmt::Display for SerializationError {
 
 impl std::error::Error for SerializationError {}
 
+fn cmp_similarity_desc(a: f32, b: f32) -> std::cmp::Ordering {
+    match (a.is_nan(), b.is_nan()) {
+        (true, true) => std::cmp::Ordering::Equal,
+        (true, false) => std::cmp::Ordering::Greater, // NaN sorts last
+        (false, true) => std::cmp::Ordering::Less,
+        (false, false) => b.total_cmp(&a),
+    }
+}
+
 /// High-performance vectorized similarity search for database operations
 /// Uses safe Rust with iterator optimizations for LLVM auto-vectorization
 pub fn similarity_search<T: DatabaseValue>(
@@ -61,10 +70,8 @@ pub fn similarity_search<T: DatabaseValue>(
         })
         .collect();
 
-    // Sort by similarity (descending) and take top k
-    results.sort_unstable_by(|a, b| {
-        b.similarity.partial_cmp(&a.similarity).unwrap_or(std::cmp::Ordering::Equal)
-    });
+    // Sort by similarity (descending, NaN last) and take top k
+    results.sort_unstable_by(|a, b| cmp_similarity_desc(a.similarity, b.similarity));
     results.truncate(k);
 
     Ok(results)
@@ -170,10 +177,8 @@ pub fn slice_based_search<T: DatabaseValue>(
         })
         .collect();
 
-    // Sort and truncate
-    results.sort_unstable_by(|a, b| {
-        b.similarity.partial_cmp(&a.similarity).unwrap_or(std::cmp::Ordering::Equal)
-    });
+    // Sort by similarity (descending, NaN last) and truncate
+    results.sort_unstable_by(|a, b| cmp_similarity_desc(a.similarity, b.similarity));
     results.truncate(k);
 
     Ok(results)
@@ -492,5 +497,33 @@ mod tests {
 
         let expected: f32 = (0..1000).map(|i| i as f32).sum();
         assert!((sum - expected).abs() < 0.001);
+    }
+
+    #[test]
+    fn test_similarity_search_nan_sorts_last_without_panic() {
+        let mut index = VectorIndex::new(2);
+        index.add(vec![f32::NAN, 0.0], TestValue("nan1".to_string())).unwrap();
+        index.add(vec![1.0, 0.0], TestValue("x".to_string())).unwrap();
+        index.add(vec![0.0, f32::NAN], TestValue("nan2".to_string())).unwrap();
+        index.add(vec![0.0, 1.0], TestValue("y".to_string())).unwrap();
+
+        let query = vec![1.0, 0.0];
+        let results = similarity_search(&query, &index, 4).unwrap();
+        assert_eq!(results.len(), 4);
+        assert_eq!(results[0].data, Some(TestValue("x".to_string())));
+        assert_eq!(results[1].data, Some(TestValue("y".to_string())));
+        assert!(results[2].similarity.is_nan());
+        assert!(results[3].similarity.is_nan());
+
+        let vecs = [[f32::NAN, 0.0].as_slice(), [1.0, 0.0].as_slice(), [0.0, 1.0].as_slice()];
+        let data = vec![
+            TestValue("nan".to_string()),
+            TestValue("x".to_string()),
+            TestValue("y".to_string()),
+        ];
+        let sliced = slice_based_search(&query, &vecs, &data, 3).unwrap();
+        assert_eq!(sliced[0].data, Some(TestValue("x".to_string())));
+        assert_eq!(sliced[1].data, Some(TestValue("y".to_string())));
+        assert!(sliced[2].similarity.is_nan());
     }
 }

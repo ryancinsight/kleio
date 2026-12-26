@@ -203,8 +203,12 @@ where
         if self.collected.is_empty() && self.index == 0 {
             if let Some(inner) = self.inner.take() {
                 self.collected = inner.collect();
-                self.collected
-                    .sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+                self.collected.sort_by(|a, b| match (a.1.is_nan(), b.1.is_nan()) {
+                    (true, true) => std::cmp::Ordering::Equal,
+                    (true, false) => std::cmp::Ordering::Greater,
+                    (false, true) => std::cmp::Ordering::Less,
+                    (false, false) => b.1.total_cmp(&a.1),
+                });
                 self.collected.truncate(self.k);
             }
         }
@@ -217,5 +221,20 @@ where
         } else {
             None
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::TopK;
+
+    #[test]
+    fn test_top_k_nan_sorts_last() {
+        let items = vec![(1, f64::NAN), (2, 0.5), (3, -f64::NAN), (4, 0.9), (5, 0.1)];
+        let top: Vec<(u64, f64)> = TopK::new(items.into_iter(), 3).collect();
+        assert_eq!(top.len(), 3);
+        assert_eq!(top[0].0, 4);
+        assert_eq!(top[1].0, 2);
+        assert_eq!(top[2].0, 5);
     }
 }

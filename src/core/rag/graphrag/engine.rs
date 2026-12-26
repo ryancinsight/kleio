@@ -12,6 +12,15 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
+fn cmp_score_desc(a: f64, b: f64) -> std::cmp::Ordering {
+    match (a.is_nan(), b.is_nan()) {
+        (true, true) => std::cmp::Ordering::Equal,
+        (true, false) => std::cmp::Ordering::Greater, // NaN sorts last
+        (false, true) => std::cmp::Ordering::Less,
+        (false, false) => b.total_cmp(&a),
+    }
+}
+
 /// Trait for GraphRAG engines following Interface Segregation Principle
 #[async_trait]
 pub trait GraphRAGEngine: Send + Sync {
@@ -113,15 +122,8 @@ impl GraphRAGEngine for GraphRAGEngineImpl {
             })
             .collect();
 
-        // Sort by score descending
-        matching_docs.sort_unstable_by(|a, b| {
-            match (b.1.is_nan(), a.1.is_nan()) {
-                (true, true) => std::cmp::Ordering::Equal,
-                (true, false) => std::cmp::Ordering::Greater, // NaN goes to the end
-                (false, true) => std::cmp::Ordering::Less,
-                (false, false) => b.1.partial_cmp(&a.1).unwrap(),
-            }
-        });
+        // Sort by score descending (NaN goes to the end)
+        matching_docs.sort_unstable_by(|a, b| cmp_score_desc(a.1, b.1));
 
         // Take only the top max_results
         matching_docs.truncate(context.max_results);
@@ -299,8 +301,8 @@ impl GraphRAGEngine for GraphRAGEngineImpl {
             }
         }
 
-        // Sort paths by score (highest first)
-        paths.sort_by(|a, b| b.score.partial_cmp(&a.score).unwrap_or(std::cmp::Ordering::Equal));
+        // Sort paths by score (highest first, NaN last)
+        paths.sort_by(|a, b| cmp_score_desc(a.score, b.score));
 
         Ok(paths)
     }
@@ -384,5 +386,21 @@ impl GraphRAGEngineImpl {
         }
 
         description
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cmp_score_desc;
+
+    #[test]
+    fn test_cmp_score_desc_nan_sorts_last() {
+        let mut scores = [f64::NAN, 0.25, -f64::NAN, 1.0, -0.5];
+        scores.sort_unstable_by(|a, b| cmp_score_desc(*a, *b));
+        assert_eq!(scores[0], 1.0);
+        assert_eq!(scores[1], 0.25);
+        assert_eq!(scores[2], -0.5);
+        assert!(scores[3].is_nan());
+        assert!(scores[4].is_nan());
     }
 }

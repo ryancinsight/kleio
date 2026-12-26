@@ -12,9 +12,23 @@ pub struct SearchCandidate {
     pub distance: f32,
 }
 
+fn cmp_distance_min_heap(a: f32, b: f32) -> Ordering {
+    match (a.is_nan(), b.is_nan()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Less, // NaN sinks in BinaryHeap
+        (false, true) => Ordering::Greater,
+        (false, false) => b.total_cmp(&a),
+    }
+}
+
 impl PartialEq for SearchCandidate {
     fn eq(&self, other: &Self) -> bool {
-        self.node_id == other.node_id && self.distance.total_cmp(&other.distance).is_eq()
+        let dist_eq = match (self.distance.is_nan(), other.distance.is_nan()) {
+            (true, true) => true,
+            (false, false) => self.distance.total_cmp(&other.distance).is_eq(),
+            _ => false,
+        };
+        self.node_id == other.node_id && dist_eq
     }
 }
 
@@ -22,7 +36,8 @@ impl Eq for SearchCandidate {}
 
 impl Ord for SearchCandidate {
     fn cmp(&self, other: &Self) -> Ordering {
-        other.distance.total_cmp(&self.distance).then_with(|| self.node_id.cmp(&other.node_id))
+        cmp_distance_min_heap(self.distance, other.distance)
+            .then_with(|| self.node_id.cmp(&other.node_id))
     }
 }
 
@@ -286,9 +301,9 @@ impl HnswGraph {
             }
         }
 
-        // Convert max-heap to sorted result (closest first)
+        // Convert max-heap to sorted result (closest first, NaN last)
         let mut result: Vec<_> = w.into_vec();
-        result.sort_by(|a, b| (-a.distance).total_cmp(&(-b.distance)));
+        result.sort_by(|a, b| cmp_distance_min_heap(-b.distance, -a.distance));
 
         Ok(result.into_iter().map(|c| c.node_id).collect())
     }
@@ -310,7 +325,7 @@ impl HnswGraph {
             })
             .collect();
 
-        scored_candidates.sort_by(|a, b| a.distance.total_cmp(&b.distance));
+        scored_candidates.sort_by(|a, b| cmp_distance_min_heap(b.distance, a.distance));
 
         Ok(scored_candidates.into_iter().take(max_neighbors).map(|c| c.node_id).collect())
     }
@@ -485,5 +500,52 @@ mod tests {
 
         let result = graph.insert_node(wrong_vector, pk);
         assert!(matches!(result, Err(HnswError::DimensionMismatch { .. })));
+    }
+
+    #[test]
+    fn test_search_candidate_nan_sinks_below_finite() {
+        let pos_nan = SearchCandidate { node_id: 1, distance: f32::NAN };
+        let neg_nan = SearchCandidate { node_id: 2, distance: -f32::NAN };
+        let far = SearchCandidate { node_id: 3, distance: 10.0 };
+        let near = SearchCandidate { node_id: 4, distance: 0.5 };
+        let neg_inf = SearchCandidate { node_id: 5, distance: f32::NEG_INFINITY };
+
+        // PartialEq and Ord agree when both distances are NaN (regardless of sign)
+        let pos_nan_same_id = SearchCandidate { node_id: 1, distance: f32::NAN };
+        let neg_nan_same_id = SearchCandidate { node_id: 1, distance: -f32::NAN };
+        assert_eq!(pos_nan_same_id, neg_nan_same_id);
+        assert_eq!(pos_nan_same_id.cmp(&neg_nan_same_id), Ordering::Equal);
+
+        let mut heap = BinaryHeap::from([pos_nan, neg_nan, far, near, neg_inf]);
+        let popped_ids: Vec<NodeId> =
+            std::iter::from_fn(|| heap.pop().map(|c| c.node_id)).collect();
+
+        // Min-heap order: finite values ascending, then both +NaN and -NaN at the end
+        assert_eq!(&popped_ids[..3], &[5, 4, 3]);
+        assert!(popped_ids[3..].contains(&1));
+        assert!(popped_ids[3..].contains(&2));
+    }
+
+    #[test]
+    fn test_hnsw_nan_distances_sort_last_in_search_and_select() {
+        let mut graph = HnswGraph::new(2, 4, 16, DistanceFunction::Euclidean);
+        let n_pos_nan = graph.insert_node(vec![f32::NAN, 0.0], b"pos_nan".to_vec()).unwrap();
+        let n_neg_nan = graph.insert_node(vec![-f32::NAN, 0.0], b"neg_nan".to_vec()).unwrap();
+        let n_near = graph.insert_node(vec![0.5, 0.0], b"near".to_vec()).unwrap();
+        let n_far = graph.insert_node(vec![10.0, 0.0], b"far".to_vec()).unwrap();
+
+        let query = vec![0.0, 0.0];
+        let selected = graph
+            .select_neighbors_simple(&query, &[n_pos_nan, n_neg_nan, n_far, n_near], 4)
+            .unwrap();
+        assert_eq!(&selected[..2], &[n_near, n_far]);
+        assert!(selected[2..].contains(&n_pos_nan));
+        assert!(selected[2..].contains(&n_neg_nan));
+
+        let searched =
+            graph.search_layer(&query, &[n_pos_nan, n_neg_nan, n_far, n_near], 4, 0).unwrap();
+        assert_eq!(&searched[..2], &[n_near, n_far]);
+        assert!(searched[2..].contains(&n_pos_nan));
+        assert!(searched[2..].contains(&n_neg_nan));
     }
 }

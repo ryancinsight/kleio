@@ -3,6 +3,35 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
+fn duration_from_u128_nanos(nanos: u128) -> Duration {
+    const NANOS_PER_SEC: u128 = 1_000_000_000;
+    let secs = u64::try_from(nanos / NANOS_PER_SEC).unwrap_or(u64::MAX);
+    let subsec_nanos = if secs == u64::MAX && nanos / NANOS_PER_SEC > u128::from(u64::MAX) {
+        999_999_999
+    } else {
+        (nanos % NANOS_PER_SEC) as u32
+    };
+    Duration::new(secs, subsec_nanos)
+}
+
+fn mean_duration(total: Duration, count: u64) -> Duration {
+    if count == 0 {
+        return Duration::ZERO;
+    }
+    duration_from_u128_nanos(total.as_nanos() / u128::from(count))
+}
+
+fn incremental_mean_duration(prev_avg: Duration, sample: Duration, count: u64) -> Duration {
+    if count == 0 {
+        return Duration::ZERO;
+    }
+    let prev = prev_avg.as_nanos();
+    let curr = sample.as_nanos();
+    let c = u128::from(count);
+    let next = if curr >= prev { prev + (curr - prev) / c } else { prev - (prev - curr) / c };
+    duration_from_u128_nanos(next)
+}
+
 /// Comprehensive performance metrics for database operations
 #[derive(Debug, Clone)]
 pub struct PerformanceMetrics {
@@ -95,8 +124,8 @@ impl QueryMetrics {
             self.min_execution_time = duration;
         }
 
-        // Update average
-        self.average_execution_time = self.total_execution_time / self.total_queries as u32;
+        // Update average without truncating u64 counts to u32.
+        self.average_execution_time = mean_duration(self.total_execution_time, self.total_queries);
 
         // Track by query type
         let query_type = self.extract_query_type(query);
@@ -158,12 +187,27 @@ impl TransactionMetrics {
         }
     }
 
-    /// Record a transaction
-    pub fn record_transaction(&mut self, duration: Duration, _operations: u32) {
+    /// Record a transaction (assumes committed for backward compatibility;
+    /// prefer [`Self::record_transaction_outcome`] when the outcome is known).
+    pub fn record_transaction(&mut self, duration: Duration, operations: u32) {
+        self.record_transaction_outcome(duration, operations, true);
+    }
+
+    /// Record a transaction with an explicit commit/abort outcome.
+    pub fn record_transaction_outcome(
+        &mut self,
+        duration: Duration,
+        _operations: u32,
+        committed: bool,
+    ) {
         self.total_transactions += 1;
         self.total_duration += duration;
-        self.average_duration = self.total_duration / self.total_transactions as u32;
-        self.committed_transactions += 1; // Assume committed for now
+        self.average_duration = mean_duration(self.total_duration, self.total_transactions);
+        if committed {
+            self.committed_transactions += 1;
+        } else {
+            self.aborted_transactions += 1;
+        }
     }
 }
 
@@ -208,10 +252,9 @@ impl StorageMetrics {
             self.total_bytes_written += bytes;
         }
 
-        // Update average duration
+        // Update average duration without u32 truncation or Duration multiplication overflow.
         self.average_io_duration =
-            (self.average_io_duration * (self.total_io_operations - 1) as u32 + duration)
-                / self.total_io_operations as u32;
+            incremental_mean_duration(self.average_io_duration, duration, self.total_io_operations);
     }
 }
 
@@ -250,5 +293,43 @@ mod tests {
 
         assert_eq!(metrics.query_metrics.total_queries, 1);
         assert_eq!(metrics.query_metrics.total_rows_affected, 10);
+    }
+
+    #[test]
+    fn test_metrics_counts_above_u32_max_do_not_panic_or_truncate() {
+        let boundary = u64::from(u32::MAX);
+
+        let mut qm = QueryMetrics::new();
+        qm.total_queries = boundary;
+        qm.total_execution_time = Duration::from_secs(boundary);
+        qm.record_execution("SELECT 1", Duration::from_secs(1), 0);
+        assert_eq!(qm.total_queries, boundary + 1);
+        assert_eq!(qm.average_execution_time, Duration::from_secs(1));
+
+        let mut tm = TransactionMetrics::new();
+        tm.total_transactions = boundary;
+        tm.total_duration = Duration::from_secs(boundary);
+        tm.record_transaction_outcome(Duration::from_secs(1), 1, false);
+        assert_eq!(tm.total_transactions, boundary + 1);
+        assert_eq!(tm.average_duration, Duration::from_secs(1));
+        assert_eq!(tm.committed_transactions, 0);
+        assert_eq!(tm.aborted_transactions, 1);
+
+        let mut sm = StorageMetrics::new();
+        sm.total_io_operations = boundary;
+        sm.average_io_duration = Duration::from_secs(2);
+        sm.record_operation("read", Duration::from_secs(2), 16);
+        assert_eq!(sm.total_io_operations, boundary + 1);
+        assert_eq!(sm.average_io_duration, Duration::from_secs(2));
+    }
+
+    #[test]
+    fn test_storage_metrics_large_duration_no_overflow() {
+        let mut sm = StorageMetrics::new();
+        sm.record_operation("read", Duration::from_secs(u64::MAX / 2), 8);
+        sm.record_operation("write", Duration::from_secs(u64::MAX / 2), 8);
+        assert_eq!(sm.total_io_operations, 2);
+        assert_eq!(sm.average_io_duration, Duration::from_secs(u64::MAX / 2));
+        assert_eq!(mean_duration(Duration::from_secs(5), 0), Duration::ZERO);
     }
 }

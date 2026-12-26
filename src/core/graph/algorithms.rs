@@ -59,19 +59,43 @@ pub trait PathFinding {
 }
 
 /// Priority queue item for Dijkstra's algorithm
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone)]
 struct DijkstraItem {
     node: NodeId,
     distance: f64,
     path: Vec<NodeId>,
 }
 
+fn cmp_distance_min_heap(a: f64, b: f64) -> Ordering {
+    match (a.is_nan(), b.is_nan()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Less, // NaN sinks in BinaryHeap
+        (false, true) => Ordering::Greater,
+        (false, false) => b.total_cmp(&a),
+    }
+}
+
+impl PartialEq for DijkstraItem {
+    fn eq(&self, other: &Self) -> bool {
+        let dist_eq = match (self.distance.is_nan(), other.distance.is_nan()) {
+            (true, true) => true,
+            (false, false) => self.distance.total_cmp(&other.distance).is_eq(),
+            _ => false,
+        };
+        self.node == other.node && dist_eq && self.path == other.path
+    }
+}
+
 impl Eq for DijkstraItem {}
 
 impl Ord for DijkstraItem {
     fn cmp(&self, other: &Self) -> Ordering {
-        // Reverse ordering for min-heap behavior (smallest distance first)
-        other.distance.partial_cmp(&self.distance).unwrap_or(Ordering::Equal)
+        // Reverse distance ordering for min-heap behavior (smallest distance first),
+        // with all NaNs (positive and negative) sinking below finite values and
+        // deterministic tie-breaking for a consistent total order.
+        cmp_distance_min_heap(self.distance, other.distance)
+            .then_with(|| self.node.cmp(&other.node))
+            .then_with(|| self.path.cmp(&other.path))
     }
 }
 
@@ -647,5 +671,28 @@ mod tests {
         assert_eq!(components.len(), 2);
         assert!(components.contains(&[1, 2]));
         assert!(components.contains(&[3, 4]));
+    }
+
+    #[test]
+    fn test_dijkstra_item_total_ord_with_nan() {
+        let pos_nan = DijkstraItem { node: 1, distance: f64::NAN, path: vec![1] };
+        let neg_nan = DijkstraItem { node: 1, distance: -f64::NAN, path: vec![1] };
+        let nan_other = DijkstraItem { node: 2, distance: f64::NAN, path: vec![2] };
+        let fin_hi = DijkstraItem { node: 3, distance: 2.5, path: vec![3] };
+        let fin_lo = DijkstraItem { node: 4, distance: 1.5, path: vec![4] };
+
+        assert_eq!(pos_nan, pos_nan);
+        assert_eq!(pos_nan, neg_nan);
+        assert_eq!(pos_nan.cmp(&neg_nan), Ordering::Equal);
+        assert_eq!(neg_nan.cmp(&fin_lo), Ordering::Less);
+        assert_eq!(pos_nan.cmp(&fin_lo), Ordering::Less);
+        assert_eq!(pos_nan.cmp(&fin_lo), fin_lo.cmp(&pos_nan).reverse());
+        assert_eq!(pos_nan.cmp(&nan_other), nan_other.cmp(&pos_nan).reverse());
+
+        let mut heap = BinaryHeap::from([pos_nan, fin_hi.clone(), neg_nan, fin_lo.clone()]);
+        assert_eq!(heap.pop(), Some(fin_lo));
+        assert_eq!(heap.pop(), Some(fin_hi));
+        assert!(heap.pop().unwrap().distance.is_nan());
+        assert!(heap.pop().unwrap().distance.is_nan());
     }
 }
