@@ -188,6 +188,7 @@ fn open_profile(version: u8, path: &Path) -> Result<Connection, kleio::OxidbErro
         1 => Connection::open_transactional(path),
         2 => Connection::open_decimal_transactional(path),
         3 => Connection::open_indexed_decimal_transactional(path),
+        4 => Connection::open_sql_transactional(path),
         _ => unreachable!(),
     }
 }
@@ -449,46 +450,178 @@ fn future_and_interrupted_enclosing_profiles_fail_before_child_creation() {
     }
 }
 
+// Compare the whole typed scan independently of storage iteration order, then
+// confirm every individual PK lookup returns exactly one matching row.
+fn assert_exact_records(db: &mut Connection, expected: &[(i64, &str)]) {
+    let mut scan: Vec<_> = db
+        .query_all("SELECT id,name FROM records")
+        .unwrap()
+        .into_iter()
+        .map(|row| row.values)
+        .collect();
+    scan.sort_by_key(|values| match values.as_slice() {
+        [Value::Integer(id), Value::Text(_)] => *id,
+        _ => panic!("unexpected typed scan row: {values:?}"),
+    });
+    let values = |(id, name): &(i64, &str)| vec![Value::Integer(*id), Value::Text((*name).into())];
+    assert_eq!(scan, expected.iter().map(values).collect::<Vec<_>>());
+    for row in expected {
+        let actual: Vec<_> = db
+            .query_all(&format!("SELECT id,name FROM records WHERE id={}", row.0))
+            .unwrap()
+            .into_iter()
+            .map(|row| row.values)
+            .collect();
+        assert_eq!(actual, vec![values(row)], "PK {} must return exactly one row", row.0);
+    }
+    assert!(db.query_all("SELECT id,name FROM records WHERE id=999").unwrap().is_empty());
+}
+
+fn assert_rejected_without_writes(path: &Path) {
+    let before = snapshot(path);
+    for version in 1..=4 {
+        assert!(open_profile(version, path).is_err(), "accepted damaged profile as v{version}");
+        assert_eq!(snapshot(path), before, "v{version} rewrote rejected profile");
+    }
+    for name in ["rows.db", "nested/other.db"] {
+        assert!(Connection::open(path.join(name)).is_err(), "legacy accepted {name}");
+        assert_eq!(snapshot(path), before, "legacy rewrote rejected profile");
+    }
+}
+
 #[test]
 fn damaged_profiles_cannot_turn_into_empty_or_legacy_databases() {
-    for version in 1..=3 {
+    let original = [(1, "original"), (3, "retained")];
+    let continued = [(1, "original"), (2, "continued"), (3, "retained")];
+    for version in 1..=4 {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("leased");
-        drop(seed_profile(version, &path));
+        let mut writer = seed_profile(version, &path);
+        writer.execute("INSERT INTO records VALUES (3,'retained')").unwrap();
+        assert_exact_records(&mut writer, &original);
+        drop(writer);
+        let established = snapshot(&path);
         for missing in ["rows.db.wal", "manifest"] {
             let target = path.join(missing);
             let saved = dir.path().join("saved");
             std::fs::rename(&target, &saved).unwrap();
-            let before = snapshot(&path);
-            assert!(open_profile(version, &path).is_err(), "accepted missing {missing} v{version}");
-            assert!(Connection::open(path.join("rows.db")).is_err());
-            assert!(Connection::open(path.join("nested/other.db")).is_err());
-            assert_eq!(snapshot(&path), before);
+            let saved_bytes = std::fs::read(&saved).unwrap();
+            assert_rejected_without_writes(&path);
             if missing == "manifest" {
                 std::fs::write(&target, b"foreign").unwrap();
-                let corrupt = snapshot(&path);
-                assert!(Connection::open(path.join("rows.db")).is_err());
-                assert_eq!(snapshot(&path), corrupt);
+                assert_rejected_without_writes(&path);
                 std::fs::remove_file(&target).unwrap();
             }
+            assert_eq!(std::fs::read(&saved).unwrap(), saved_bytes);
             std::fs::rename(saved, target).unwrap();
-            assert_row(&mut open_profile(version, &path).unwrap());
+            assert_eq!(snapshot(&path), established);
+            assert_exact_records(&mut open_profile(version, &path).unwrap(), &original);
+            assert_eq!(snapshot(&path), established);
+        }
+        // Neither a legacy-looking snapshot nor an unknown index file may
+        // authorize a profile rewrite/checkpoint. Use only synthetic bytes.
+        for sidecar in ["rows.db", "indexes/foreign.idx"] {
+            let foreign = path.join(sidecar);
+            std::fs::write(&foreign, b"synthetic foreign sidecar").unwrap();
+            assert_rejected_without_writes(&path);
+            assert_eq!(std::fs::read(&foreign).unwrap(), b"synthetic foreign sidecar");
+            std::fs::remove_file(foreign).unwrap();
+            assert_eq!(snapshot(&path), established);
+            assert_exact_records(&mut open_profile(version, &path).unwrap(), &original);
         }
         let mut db = open_profile(version, &path).unwrap();
         db.execute("INSERT INTO records VALUES (2,'continued')").unwrap();
         drop(db);
+        let committed = snapshot(&path);
+        assert_exact_records(&mut open_profile(version, &path).unwrap(), &continued);
+        assert_eq!(snapshot(&path), committed);
+    }
+}
+
+#[test]
+fn checkpointed_profiles_reject_displaced_authority_and_recover_after_restore() {
+    let expected = [(1, "original"), (2, "after checkpoint")];
+    for version in 1..=4 {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("checkpointed");
+        let mut db = seed_profile(version, &path);
+        let receipt = db.checkpoint().unwrap();
+        assert!(receipt.checkpoint_bytes > 0);
+        db.execute("INSERT INTO records VALUES (2,'after checkpoint')").unwrap();
+        drop(db);
+        let established = snapshot(&path);
+        // The checkpoint covers row 1, not the subsequently committed row 2.
+        // A valid checkpoint must not authorize recreating an absent WAL.
+        for name in ["rows.db.wal", "manifest"] {
+            let source = path.join(name);
+            let saved = dir.path().join("saved");
+            std::fs::rename(&source, &saved).unwrap();
+            let original = std::fs::read(&saved).unwrap();
+            assert_rejected_without_writes(&path);
+            assert_eq!(std::fs::read(&saved).unwrap(), original);
+            std::fs::rename(&saved, &source).unwrap();
+            assert_eq!(snapshot(&path), established);
+            assert_exact_records(&mut open_profile(version, &path).unwrap(), &expected);
+            assert_eq!(snapshot(&path), established);
+        }
         let mut db = open_profile(version, &path).unwrap();
-        assert_eq!(db.query_all("SELECT * FROM records").unwrap().len(), 2);
-        assert_eq!(
-            db.query_all("SELECT * FROM records WHERE id=2").unwrap()[0].values,
-            [Value::Integer(2), Value::Text("continued".into())]
+        db.execute("INSERT INTO records VALUES (3,'continued')").unwrap();
+        drop(db);
+        assert_exact_records(
+            &mut open_profile(version, &path).unwrap(),
+            &[(1, "original"), (2, "after checkpoint"), (3, "continued")],
         );
     }
 }
 
 #[test]
+fn incomplete_initialization_with_wal_remains_unadmitted() {
+    let dir = tempfile::tempdir().unwrap();
+    // Synthetic directory states, not a simulation of physical power failure.
+    // The empty WAL reflects eager creation; arbitrary nonempty bytes are
+    // retained alongside it as a distinct rejection/no-rewrite control.
+    for (i, marker) in [None, Some(b"KLEIO_SQL".as_slice()), Some(b"KLEIO_SQL_TX_V1".as_slice())]
+        .into_iter()
+        .enumerate()
+    {
+        for (j, wal) in
+            [b"".as_slice(), b"synthetic unfinished payload".as_slice()].into_iter().enumerate()
+        {
+            let path = dir.path().join(format!("interrupted-{i}-{j}"));
+            std::fs::create_dir(&path).unwrap();
+            std::fs::write(path.join("writer.lock"), b"").unwrap();
+            std::fs::write(path.join("rows.db.wal"), wal).unwrap();
+            if let Some(marker) = marker {
+                std::fs::write(path.join("manifest"), marker).unwrap();
+            }
+            assert_rejected_without_writes(&path);
+        }
+    }
+}
+
+#[test]
+fn lock_only_initialization_can_retry_without_ambiguous_wal() {
+    for version in 1..=4 {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("lock-only");
+        std::fs::create_dir(&path).unwrap();
+        std::fs::write(path.join("writer.lock"), b"").unwrap();
+        drop(open_profile(version, &path).unwrap());
+        assert_eq!(std::fs::read(path.join("rows.db.wal")).unwrap(), b"");
+        let initialized = snapshot(&path);
+        drop(open_profile(version, &path).unwrap());
+        assert_eq!(snapshot(&path), initialized);
+        let mut db = open_profile(version, &path).unwrap();
+        db.execute("CREATE TABLE records (id INTEGER PRIMARY KEY, name TEXT)").unwrap();
+        db.execute("INSERT INTO records VALUES (1,'original')").unwrap();
+        drop(db);
+        assert_exact_records(&mut open_profile(version, &path).unwrap(), &[(1, "original")]);
+    }
+}
+
+#[test]
 fn fresh_empty_profiles_establish_their_wal_before_reopen() {
-    for version in 1..=3 {
+    for version in 1..=4 {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("leased");
         drop(open_profile(version, &path).unwrap());
