@@ -78,78 +78,113 @@ impl BlinkTreeIndex {
             return Ok(None);
         }
 
-        // Start from root and traverse down
+        // Start from root and traverse down with cycle detection.
         let mut current_page_id = self.root_page_id;
+        let mut visited = std::collections::HashSet::new();
 
         loop {
+            Self::visit_page(&mut visited, current_page_id)?;
             let current_node = self.read_node(current_page_id)?;
 
             if current_node.is_leaf() {
                 // We've reached a leaf node - search for the key
-                return self.search_leaf_node(&current_node, key);
+                return self.search_leaf_node(current_node, key, &mut visited);
             }
             // Internal node - find next level to search
-            current_page_id = self.find_next_page_in_internal(&current_node, key)?;
+            current_page_id = self.find_next_page_in_internal(current_node, key, &mut visited)?;
         }
     }
 
     /// Search within a leaf node for a specific key
     fn search_leaf_node(
         &self,
-        leaf_node: &BlinkTreeNode,
+        mut leaf_node: BlinkTreeNode,
         search_key: &KeyType,
+        visited: &mut std::collections::HashSet<PageId>,
     ) -> Result<Option<Vec<PrimaryKey>>, BlinkTreeError> {
-        match leaf_node {
-            BlinkTreeNode::Leaf { keys, values, right_link, .. } => {
-                // First check if this node is safe for our search key
-                if !leaf_node.is_safe_for_key(search_key) {
-                    // Key might be in right sibling due to concurrent split
-                    if let Some(right_page_id) = right_link {
-                        let right_node = self.read_node(*right_page_id)?;
-                        return self.search_leaf_node(&right_node, search_key);
+        loop {
+            match leaf_node {
+                BlinkTreeNode::Leaf { ref keys, ref values, right_link, .. } => {
+                    // First check if this node is safe for our search key
+                    if !leaf_node.is_safe_for_key(search_key) {
+                        // Key might be in right sibling due to concurrent split
+                        if let Some(right_page_id) = right_link {
+                            Self::visit_page(visited, right_page_id)?;
+                            leaf_node = self.read_node(right_page_id)?;
+                            continue;
+                        }
+                        // No right sibling, key definitely not found
+                        return Ok(None);
                     }
-                    // No right sibling, key definitely not found
+
+                    // Search within this node
+                    for (i, key) in keys.iter().enumerate() {
+                        if key == search_key {
+                            let entry = values.get(i).ok_or_else(|| {
+                                BlinkTreeError::Generic(format!(
+                                    "Malformed leaf node: missing value at index {i}"
+                                ))
+                            })?;
+                            return Ok(Some(entry.to_primary_keys()));
+                        }
+                    }
+
                     return Ok(None);
                 }
-
-                // Search within this node
-                for (i, key) in keys.iter().enumerate() {
-                    if key == search_key {
-                        return Ok(Some(values[i].to_primary_keys()));
-                    }
-                }
-
-                Ok(None)
+                _ => return Err(BlinkTreeError::UnexpectedNodeType),
             }
-            _ => Err(BlinkTreeError::UnexpectedNodeType),
         }
     }
 
     /// Find the next page to search in an internal node (with right-link following)
     fn find_next_page_in_internal(
         &self,
-        internal_node: &BlinkTreeNode,
+        mut internal_node: BlinkTreeNode,
         search_key: &KeyType,
+        visited: &mut std::collections::HashSet<PageId>,
     ) -> Result<PageId, BlinkTreeError> {
-        match internal_node {
-            BlinkTreeNode::Internal { children, right_link, .. } => {
-                // Check if this node is safe for our search key
-                if !internal_node.is_safe_for_key(search_key) {
-                    // Key might be in right sibling due to concurrent split
-                    if let Some(right_page_id) = right_link {
-                        let right_node = self.read_node(*right_page_id)?;
-                        return self.find_next_page_in_internal(&right_node, search_key);
+        loop {
+            match internal_node {
+                BlinkTreeNode::Internal { ref children, right_link, .. } => {
+                    // Check if this node is safe for our search key
+                    if !internal_node.is_safe_for_key(search_key) {
+                        // Key might be in right sibling due to concurrent split
+                        if let Some(right_page_id) = right_link {
+                            Self::visit_page(visited, right_page_id)?;
+                            internal_node = self.read_node(right_page_id)?;
+                            continue;
+                        }
+                        // No right sibling, follow rightmost child
+                        return children.last().copied().ok_or_else(|| {
+                            BlinkTreeError::Generic(
+                                "Malformed internal node: children list is empty".to_string(),
+                            )
+                        });
                     }
-                    // No right sibling, follow rightmost child
-                    return Ok(children[children.len() - 1]);
-                }
 
-                // Find appropriate child to follow
-                let child_index = internal_node.find_child_index(search_key)?;
-                Ok(children[child_index])
+                    // Find appropriate child to follow
+                    let child_index = internal_node.find_child_index(search_key)?;
+                    return children.get(child_index).copied().ok_or_else(|| {
+                        BlinkTreeError::Generic(format!(
+                            "Malformed internal node: missing child at index {child_index}"
+                        ))
+                    });
+                }
+                _ => return Err(BlinkTreeError::UnexpectedNodeType),
             }
-            _ => Err(BlinkTreeError::UnexpectedNodeType),
         }
+    }
+
+    pub(super) fn visit_page(
+        visited: &mut std::collections::HashSet<PageId>,
+        page_id: PageId,
+    ) -> Result<(), BlinkTreeError> {
+        if !visited.insert(page_id) {
+            return Err(BlinkTreeError::TreeLogicError(format!(
+                "Cycle detected in B-link tree at page {page_id}"
+            )));
+        }
+        Ok(())
     }
 
     /// Helper methods for page management

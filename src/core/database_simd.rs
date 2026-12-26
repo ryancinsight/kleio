@@ -48,8 +48,50 @@ fn cmp_similarity_desc(a: f32, b: f32) -> std::cmp::Ordering {
     }
 }
 
-/// High-performance vectorized similarity search for database operations
-/// Uses safe Rust with iterator optimizations for LLVM auto-vectorization
+fn cosine_similarity(a: &[f32], b: &[f32]) -> Result<f32, VectorError> {
+    match crate::core::vector::similarity::cosine_similarity(a, b) {
+        Ok(score) => Ok(score),
+        Err(crate::core::common::OxidbError::VectorMagnitudeZero) => Ok(0.0),
+        Err(crate::core::common::OxidbError::VectorDimensionMismatch { .. }) => {
+            Err(VectorError::DimensionMismatch)
+        }
+        Err(_) => Err(VectorError::InvalidOperation),
+    }
+}
+
+fn top_k_similarity<'a, T, I, D>(
+    query: &[f32],
+    vectors: I,
+    k: usize,
+    mut data_at: D,
+) -> Result<Vec<SimilarityResult<T>>, VectorError>
+where
+    I: Iterator<Item = &'a [f32]>,
+    D: FnMut(usize) -> Option<T>,
+{
+    // Score into (index, similarity) first so we only clone data for the top-k winners.
+    let mut scored: Vec<(usize, f32)> = vectors
+        .enumerate()
+        .map(|(idx, vector)| Ok((idx, cosine_similarity(query, vector)?)))
+        .collect::<Result<Vec<_>, VectorError>>()?;
+
+    let take_k = k.min(scored.len());
+    if take_k < scored.len() && take_k > 0 {
+        scored.select_nth_unstable_by(take_k, |a, b| cmp_similarity_desc(a.1, b.1));
+        scored.truncate(take_k);
+    } else if take_k == 0 {
+        scored.clear();
+    }
+    scored.sort_unstable_by(|a, b| cmp_similarity_desc(a.1, b.1));
+
+    Ok(scored
+        .into_iter()
+        .map(|(idx, similarity)| SimilarityResult { index: idx, similarity, data: data_at(idx) })
+        .collect())
+}
+
+/// High-performance similarity search for database operations
+/// Delegates cosine similarity to [`crate::core::vector::similarity::cosine_similarity`].
 pub fn similarity_search<T: DatabaseValue>(
     query: &[f32],
     database: &VectorIndex<T>,
@@ -59,46 +101,7 @@ pub fn similarity_search<T: DatabaseValue>(
         return Err(VectorError::DimensionMismatch);
     }
 
-    // Use iterator pipeline for LLVM auto-vectorization
-    let mut results: Vec<SimilarityResult<T>> = database
-        .vectors()
-        .iter()
-        .enumerate()
-        .map(|(idx, vector)| {
-            let similarity = cosine_similarity_vectorized(query, vector).unwrap_or(0.0); // Handle errors gracefully
-            SimilarityResult { index: idx, similarity, data: database.data(idx).cloned() }
-        })
-        .collect();
-
-    // Sort by similarity (descending, NaN last) and take top k
-    results.sort_unstable_by(|a, b| cmp_similarity_desc(a.similarity, b.similarity));
-    results.truncate(k);
-
-    Ok(results)
-}
-
-/// Vectorized cosine similarity using iterator patterns for LLVM optimization
-/// This approach allows LLVM to auto-vectorize the operations safely
-fn cosine_similarity_vectorized(a: &[f32], b: &[f32]) -> Result<f32, VectorError> {
-    if a.len() != b.len() {
-        return Err(VectorError::DimensionMismatch);
-    }
-
-    // Use iterator patterns that LLVM can auto-vectorize
-    let (dot_product, norm_a_sq, norm_b_sq) = a
-        .iter()
-        .zip(b.iter())
-        .map(|(&ai, &bi)| (ai * bi, ai * ai, bi * bi))
-        .fold((0.0f32, 0.0f32, 0.0f32), |(dot, norm_a, norm_b), (d, na, nb)| {
-            (dot + d, norm_a + na, norm_b + nb)
-        });
-
-    let magnitude = (norm_a_sq * norm_b_sq).sqrt();
-    if magnitude == 0.0 {
-        Ok(0.0)
-    } else {
-        Ok(dot_product / magnitude)
-    }
+    top_k_similarity(query, database.vectors().iter(), k, |idx| database.data(idx).cloned())
 }
 
 /// Flat CSR-backed result sets for [`bulk_similarity_search`].
@@ -146,7 +149,7 @@ pub fn bulk_similarity_search<T: DatabaseValue>(
     k: usize,
 ) -> Result<BulkSimilarityResults<T>, VectorError> {
     let per_query = k.min(database.vectors().len());
-    let mut entries = Vec::with_capacity(queries.len().saturating_mul(per_query));
+    let mut entries = Vec::with_capacity(queries.len().checked_mul(per_query).unwrap_or(0));
     let mut offsets = Vec::with_capacity(queries.len() + 1);
     offsets.push(0);
     for query in queries {
@@ -167,21 +170,7 @@ pub fn slice_based_search<T: DatabaseValue>(
         return Err(VectorError::InvalidOperation);
     }
 
-    let mut results: Vec<SimilarityResult<T>> = vectors
-        .iter()
-        .zip(data.iter())
-        .enumerate()
-        .map(|(idx, (vector, data_item))| {
-            let similarity = cosine_similarity_vectorized(query, vector).unwrap_or(0.0);
-            SimilarityResult { index: idx, similarity, data: Some(data_item.clone()) }
-        })
-        .collect();
-
-    // Sort by similarity (descending, NaN last) and truncate
-    results.sort_unstable_by(|a, b| cmp_similarity_desc(a.similarity, b.similarity));
-    results.truncate(k);
-
-    Ok(results)
+    top_k_similarity(query, vectors.iter().copied(), k, |idx| Some(data[idx].clone()))
 }
 
 /// Batch operations with iterator pipelines for LLVM optimization
@@ -375,11 +364,11 @@ mod tests {
     }
 
     #[test]
-    fn test_vectorized_cosine_similarity() {
+    fn test_cosine_similarity() {
         let a = vec![1.0, 2.0, 3.0];
         let b = vec![4.0, 5.0, 6.0];
 
-        let similarity = cosine_similarity_vectorized(&a, &b).unwrap();
+        let similarity = cosine_similarity(&a, &b).unwrap();
         assert!(similarity > 0.9); // Should be high similarity
     }
 
@@ -474,7 +463,7 @@ mod tests {
         let a = vec![1.0, 2.0];
         let b = vec![1.0, 2.0, 3.0];
 
-        let result = cosine_similarity_vectorized(&a, &b);
+        let result = cosine_similarity(&a, &b);
         assert!(matches!(result, Err(VectorError::DimensionMismatch)));
     }
 

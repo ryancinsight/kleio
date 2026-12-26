@@ -18,8 +18,10 @@ impl BlinkTreeIndex {
 
         // Find the leftmost leaf that might contain start_key
         let mut current_page_id = self.find_leftmost_leaf_for_key(start_key)?;
+        let mut visited = std::collections::HashSet::new();
 
         while current_page_id != super::SENTINEL_PAGE_ID {
+            Self::visit_page(&mut visited, current_page_id)?;
             let leaf_node = self.read_node(current_page_id)?;
 
             match &leaf_node {
@@ -27,7 +29,12 @@ impl BlinkTreeIndex {
                     // Scan through keys in this leaf
                     for (i, key) in keys.iter().enumerate() {
                         if key >= start_key && key <= end_key {
-                            results.push((key.clone(), values[i].to_primary_keys()));
+                            let entry = values.get(i).ok_or_else(|| {
+                                BlinkTreeError::Generic(format!(
+                                    "Malformed leaf node: missing value at index {i}"
+                                ))
+                            })?;
+                            results.push((key.clone(), entry.to_primary_keys()));
                         } else if key > end_key {
                             // We've gone past the end range
                             return Ok(results);
@@ -58,54 +65,60 @@ impl BlinkTreeIndex {
         key: &KeyType,
     ) -> Result<super::PageId, BlinkTreeError> {
         let mut current_page_id = self.root_page_id;
+        let mut visited = std::collections::HashSet::new();
 
         loop {
+            Self::visit_page(&mut visited, current_page_id)?;
             let current_node = self.read_node(current_page_id)?;
 
             if current_node.is_leaf() {
                 return Ok(current_page_id);
             }
             // Find the leftmost child that might contain our key
-            current_page_id = self.find_leftmost_child_for_key(&current_node, key)?;
+            current_page_id = self.find_leftmost_child_for_key(current_node, key, &mut visited)?;
         }
     }
 
     /// Find the leftmost child in an internal node that might contain the key
     fn find_leftmost_child_for_key(
         &self,
-        internal_node: &BlinkTreeNode,
+        mut internal_node: BlinkTreeNode,
         search_key: &KeyType,
+        visited: &mut std::collections::HashSet<super::PageId>,
     ) -> Result<super::PageId, BlinkTreeError> {
-        match internal_node {
-            BlinkTreeNode::Internal { keys, children, right_link, .. } => {
-                // Check if this node is safe for our search key
-                if !internal_node.is_safe_for_key(search_key) {
-                    // Key might be in right sibling due to concurrent split
-                    if let Some(right_page_id) = right_link {
-                        let right_node = self.read_node(*right_page_id)?;
-                        return self.find_leftmost_child_for_key(&right_node, search_key);
+        loop {
+            match internal_node {
+                BlinkTreeNode::Internal { ref keys, ref children, right_link, .. } => {
+                    // Check if this node is safe for our search key
+                    if !internal_node.is_safe_for_key(search_key) {
+                        // Key might be in right sibling due to concurrent split
+                        if let Some(right_page_id) = right_link {
+                            Self::visit_page(visited, right_page_id)?;
+                            internal_node = self.read_node(right_page_id)?;
+                            continue;
+                        }
                     }
-                }
 
-                // Find the appropriate child (matches inclusive high_key: <= goes left)
-                for (i, key) in keys.iter().enumerate() {
-                    if search_key <= key {
-                        return children.get(i).copied().ok_or_else(|| {
-                            BlinkTreeError::Generic(format!(
-                                "Malformed internal node: missing child at index {i}"
-                            ))
-                        });
+                    // Find the appropriate child (matches inclusive high_key: <= goes left)
+                    for (i, key) in keys.iter().enumerate() {
+                        if search_key <= key {
+                            return children.get(i).copied().ok_or_else(|| {
+                                BlinkTreeError::Generic(format!(
+                                    "Malformed internal node: missing child at index {i}"
+                                ))
+                            });
+                        }
                     }
-                }
 
-                // Key is > all keys in this node, go to rightmost child
-                children.last().copied().ok_or_else(|| {
-                    BlinkTreeError::Generic(
-                        "Malformed internal node: children list is empty".to_string(),
-                    )
-                })
+                    // Key is > all keys in this node, go to rightmost child
+                    return children.last().copied().ok_or_else(|| {
+                        BlinkTreeError::Generic(
+                            "Malformed internal node: children list is empty".to_string(),
+                        )
+                    });
+                }
+                _ => return Err(BlinkTreeError::UnexpectedNodeType),
             }
-            _ => Err(BlinkTreeError::UnexpectedNodeType),
         }
     }
 

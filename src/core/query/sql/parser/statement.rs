@@ -189,6 +189,14 @@ impl SqlParser {
                     }
                     None => return Err(SqlParseError::UnexpectedEOF),
                 };
+                if !dim_str.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(SqlParseError::InvalidDataTypeParameter {
+                        type_name: "VECTOR".to_string(),
+                        parameter: dim_str,
+                        position: dim_token_pos,
+                        reason: "Dimension must be a positive integer".to_string(),
+                    });
+                }
                 let dimension = dim_str.parse::<u32>().map_err(|_| {
                     SqlParseError::InvalidDataTypeParameter {
                         type_name: "VECTOR".to_string(),
