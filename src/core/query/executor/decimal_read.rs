@@ -6,7 +6,7 @@ use super::utils::legacy_sql_primary_key;
 use super::QueryExecutor;
 use crate::core::common::types::ColumnType;
 use crate::core::common::OxidbError;
-use crate::core::execution::operators::{filter::FilterOperator, project::project_tuple};
+use crate::core::execution::operators::{filter::FilterOperator, project::ProjectionPlan};
 use crate::core::execution::{ExecutionOperator, Tuple};
 use crate::core::indexing::{decimal_key::DecimalIndexComparison, decimal_snapshot::DecimalLookup};
 use crate::core::optimizer::Expression;
@@ -188,6 +188,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
                 })
                 .collect::<Result<Vec<_>, _>>()?,
         };
+        let mut projection = ProjectionPlan::new(indices);
         let ConditionValue::Literal(value) = &plan.predicate.value else {
             return Err(invariant());
         };
@@ -216,7 +217,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
             {
                 return Err(invariant());
             }
-            rows.push(project_tuple(tuple, &indices)?.into_boxed_slice());
+            rows.push(projection.project(tuple)?.into_boxed_slice());
             Ok(())
         };
         // Iterate the borrowed range/null postings directly; no intermediate
