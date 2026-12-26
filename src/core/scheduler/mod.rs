@@ -181,7 +181,7 @@ impl Scheduler {
         let mut stats = SchedulerStats { uptime: self.start_time.elapsed(), ..Default::default() };
 
         let mut total_execution_time = Duration::new(0, 0);
-        let mut completed_count = 0;
+        let mut completed_count = 0_u64;
         let mut last_completed: Option<Instant> = None;
 
         // Analyze all tasks
@@ -216,9 +216,11 @@ impl Scheduler {
             *stats.tasks_by_priority.entry(task.priority).or_insert(0) += 1;
         }
 
-        // Calculate average execution time
+        // Calculate average execution time without u32 truncation or overflow.
         if completed_count > 0 {
-            stats.average_execution_time = total_execution_time / completed_count as u32;
+            let avg_nanos = total_execution_time.as_nanos() / u128::from(completed_count);
+            let clamped = avg_nanos.min(u128::from(u64::MAX)) as u64;
+            stats.average_execution_time = Duration::from_nanos(clamped);
         }
 
         stats.total_execution_time = total_execution_time;
