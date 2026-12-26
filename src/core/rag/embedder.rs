@@ -3,7 +3,7 @@
 use super::document::{Document, Embedding};
 use crate::core::common::OxidbError;
 use async_trait::async_trait;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 /// Trait for models that can generate embeddings for documents.
 #[async_trait]
@@ -151,12 +151,12 @@ pub trait FeatureExtractor: Send + Sync {
 
 /// Named entity extractor that identifies common entity types
 pub struct NamedEntityExtractor {
-    entity_patterns: HashMap<String, Vec<String>>,
+    entity_patterns: BTreeMap<String, Vec<String>>,
 }
 
 impl NamedEntityExtractor {
     pub fn new() -> Self {
-        let mut entity_patterns = HashMap::new();
+        let mut entity_patterns = BTreeMap::new();
 
         // Common person indicators
         entity_patterns.insert(
