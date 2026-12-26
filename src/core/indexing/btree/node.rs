@@ -375,12 +375,14 @@ impl BPlusTreeNode {
             0 => {
                 // Internal Node
                 let num_keys = read_u32(&mut cursor)? as usize;
+                check_remaining_count(&cursor, num_keys, 4)?;
                 let mut keys = Vec::with_capacity(num_keys);
                 for _ in 0..num_keys {
                     let key_len = read_u32(&mut cursor)? as usize;
                     keys.push(read_vec_u8(&mut cursor, key_len)?);
                 }
                 let num_children = read_u32(&mut cursor)? as usize;
+                check_remaining_count(&cursor, num_children, 8)?;
                 let mut children = Vec::with_capacity(num_children);
                 for _ in 0..num_children {
                     children.push(read_u64(&mut cursor)?);
@@ -390,15 +392,18 @@ impl BPlusTreeNode {
             1 => {
                 // Leaf Node
                 let num_keys = read_u32(&mut cursor)? as usize;
+                check_remaining_count(&cursor, num_keys, 4)?;
                 let mut keys = Vec::with_capacity(num_keys);
                 for _ in 0..num_keys {
                     let key_len = read_u32(&mut cursor)? as usize;
                     keys.push(read_vec_u8(&mut cursor, key_len)?);
                 }
                 let num_values_vecs = read_u32(&mut cursor)? as usize;
+                check_remaining_count(&cursor, num_values_vecs, 4)?;
                 let mut values = Vec::with_capacity(num_values_vecs);
                 for _ in 0..num_values_vecs {
                     let num_pks_for_key = read_u32(&mut cursor)? as usize;
+                    check_remaining_count(&cursor, num_pks_for_key, 4)?;
                     let mut pks_for_key = PrimaryKeyList::new();
                     for _ in 0..num_pks_for_key {
                         let pk_len = read_u32(&mut cursor)? as usize;
@@ -451,11 +456,28 @@ fn read_bool(cursor: &mut std::io::Cursor<&[u8]>) -> Result<bool, SerializationE
     Ok(val != 0)
 }
 
+fn check_remaining_count(
+    cursor: &std::io::Cursor<&[u8]>,
+    count: usize,
+    bytes_per_item: usize,
+) -> Result<(), SerializationError> {
+    let pos = cursor.position() as usize;
+    let remaining = cursor.get_ref().len().saturating_sub(pos);
+    let max_items = remaining / bytes_per_item.max(1);
+    if count > max_items {
+        return Err(SerializationError::IoError(format!(
+            "declared count {count} exceeds remaining {remaining} bytes"
+        )));
+    }
+    Ok(())
+}
+
 /// Reads a Vec<u8> of specified length from the cursor.
 fn read_vec_u8(
     cursor: &mut std::io::Cursor<&[u8]>,
     len: usize,
 ) -> Result<Vec<u8>, SerializationError> {
+    check_remaining_count(cursor, len, 1)?;
     let mut vec = vec![0u8; len];
     std::io::Read::read_exact(cursor, &mut vec)?;
     Ok(vec)

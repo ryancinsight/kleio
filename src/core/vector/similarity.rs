@@ -76,14 +76,35 @@ pub fn cosine_similarity(v1: &[f32], v2: &[f32]) -> Result<f32, OxidbError> {
     }
 
     let dot_prod = dot_product(v1, v2)?;
-    let magnitude_v1 = dot_product(v1, v1)?.sqrt();
-    let magnitude_v2 = dot_product(v2, v2)?.sqrt();
+    let norm_sq_v1 = dot_product(v1, v1)?;
+    let norm_sq_v2 = dot_product(v2, v2)?;
 
-    if magnitude_v1 == 0.0 || magnitude_v2 == 0.0 {
+    // Fast path for normal finite magnitudes; fall back to f64 scaling if
+    // intermediate f32 squares overflow to infinity or underflow to zero.
+    if norm_sq_v1.is_finite()
+        && norm_sq_v2.is_finite()
+        && norm_sq_v1 > 0.0
+        && norm_sq_v2 > 0.0
+        && dot_prod.is_finite()
+    {
+        return Ok(dot_prod / (norm_sq_v1.sqrt() * norm_sq_v2.sqrt()));
+    }
+
+    let mut sum_dot = 0.0_f64;
+    let mut sum_sq_v1 = 0.0_f64;
+    let mut sum_sq_v2 = 0.0_f64;
+    for (&a, &b) in v1.iter().zip(v2.iter()) {
+        let af = f64::from(a);
+        let bf = f64::from(b);
+        sum_dot += af * bf;
+        sum_sq_v1 += af * af;
+        sum_sq_v2 += bf * bf;
+    }
+    if sum_sq_v1 == 0.0 || sum_sq_v2 == 0.0 {
         return Err(OxidbError::VectorMagnitudeZero);
     }
 
-    Ok(dot_prod / (magnitude_v1 * magnitude_v2))
+    Ok((sum_dot / (sum_sq_v1.sqrt() * sum_sq_v2.sqrt())) as f32)
 }
 
 /// Calculates the Euclidean distance between two vectors.
