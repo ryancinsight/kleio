@@ -448,62 +448,7 @@ impl Connection {
         &mut self,
         command: crate::core::query::commands::Command,
     ) -> Result<QueryResult, OxidbError> {
-        let result = self.executor.execute_command(command)?;
-
-        // Convert ExecutionResult to QueryResult
-        use crate::core::query::executor::ExecutionResult;
-
-        let query_result = match result {
-            ExecutionResult::Query { columns, rows } => {
-                // Convert query rows to Value rows
-                let converted_rows = rows
-                    .into_iter()
-                    .map(|row_values| Row {
-                        values: row_values.into_vec().into_iter().map(data_type_to_value).collect(),
-                    })
-                    .collect();
-
-                QueryResult::Data(DataSet::new(columns, converted_rows))
-            }
-            ExecutionResult::Updated { count } => QueryResult::RowsAffected(count as u64),
-            ExecutionResult::Value(Some(dt)) => QueryResult::Data(DataSet::new(
-                vec!["value".to_string()],
-                vec![Row { values: vec![data_type_to_value(dt)] }],
-            )),
-            ExecutionResult::Value(None) => {
-                QueryResult::Data(DataSet::new(vec!["value".to_string()], vec![]))
-            }
-            ExecutionResult::Values(dts) => QueryResult::Data(DataSet::new(
-                vec!["value".to_string()],
-                dts.into_iter().map(|dt| Row { values: vec![data_type_to_value(dt)] }).collect(),
-            )),
-            ExecutionResult::Deleted(success) => QueryResult::Data(DataSet::new(
-                vec!["deleted".to_string()],
-                vec![Row { values: vec![Value::Boolean(success)] }],
-            )),
-            ExecutionResult::Success => QueryResult::Success,
-            ExecutionResult::RankedResults(results) => {
-                // For ranked results, include distance as a column
-                let columns = vec!["distance".to_string(), "data".to_string()];
-                let converted_rows = results
-                    .into_iter()
-                    .map(|(distance, data_values)| Row {
-                        values: vec![
-                            Value::Float(f64::from(distance)),
-                            // Combine data values into a single JSON string
-                            Value::Text(
-                                serde_json::to_string(&data_values)
-                                    .unwrap_or_else(|_| "[]".to_string()),
-                            ),
-                        ],
-                    })
-                    .collect();
-
-                QueryResult::Data(DataSet::new(columns, converted_rows))
-            }
-        };
-
-        Ok(query_result)
+        self.executor.execute_command(command).map(Self::execution_result_to_query_result)
     }
 
     /// Execute a SQL statement that modifies the database.
