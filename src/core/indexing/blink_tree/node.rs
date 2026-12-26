@@ -428,16 +428,18 @@ impl BlinkTreeNode {
             0 => {
                 // Internal node
                 // Read keys
-                let keys_count = read_u32(&mut cursor)?;
-                let mut keys = Vec::with_capacity(keys_count as usize);
+                let keys_count = read_u32(&mut cursor)? as usize;
+                check_remaining_count(&cursor, keys_count, 4)?;
+                let mut keys = Vec::with_capacity(keys_count);
                 for _ in 0..keys_count {
                     let key_len = read_u32(&mut cursor)?;
                     keys.push(read_vec_u8(&mut cursor, key_len as usize)?);
                 }
 
                 // Read children
-                let children_count = read_u32(&mut cursor)?;
-                let mut children = Vec::with_capacity(children_count as usize);
+                let children_count = read_u32(&mut cursor)? as usize;
+                check_remaining_count(&cursor, children_count, 8)?;
+                let mut children = Vec::with_capacity(children_count);
                 for _ in 0..children_count {
                     children.push(read_u64(&mut cursor)?);
                 }
@@ -447,18 +449,21 @@ impl BlinkTreeNode {
             1 => {
                 // Leaf node
                 // Read keys
-                let keys_count = read_u32(&mut cursor)?;
-                let mut keys = Vec::with_capacity(keys_count as usize);
+                let keys_count = read_u32(&mut cursor)? as usize;
+                check_remaining_count(&cursor, keys_count, 4)?;
+                let mut keys = Vec::with_capacity(keys_count);
                 for _ in 0..keys_count {
                     let key_len = read_u32(&mut cursor)?;
                     keys.push(read_vec_u8(&mut cursor, key_len as usize)?);
                 }
 
                 // Read values
-                let values_count = read_u32(&mut cursor)?;
-                let mut values = Vec::with_capacity(values_count as usize);
+                let values_count = read_u32(&mut cursor)? as usize;
+                check_remaining_count(&cursor, values_count, 4)?;
+                let mut values = Vec::with_capacity(values_count);
                 for _ in 0..values_count {
-                    let pk_list_len = read_u32(&mut cursor)?;
+                    let pk_list_len = read_u32(&mut cursor)? as usize;
+                    check_remaining_count(&cursor, pk_list_len, 4)?;
                     let mut pk_list = PrimaryKeyList::new();
                     for _ in 0..pk_list_len {
                         let pk_len = read_u32(&mut cursor)?;
@@ -500,7 +505,24 @@ fn read_u64(cursor: &mut Cursor<&[u8]>) -> Result<u64, SerializationError> {
     Ok(u64::from_le_bytes(buf))
 }
 
+fn check_remaining_count(
+    cursor: &Cursor<&[u8]>,
+    count: usize,
+    bytes_per_item: usize,
+) -> Result<(), SerializationError> {
+    let pos = cursor.position() as usize;
+    let remaining = cursor.get_ref().len().saturating_sub(pos);
+    let max_items = remaining / bytes_per_item.max(1);
+    if count > max_items {
+        return Err(SerializationError::IoError(format!(
+            "declared count {count} exceeds remaining {remaining} bytes"
+        )));
+    }
+    Ok(())
+}
+
 fn read_vec_u8(cursor: &mut Cursor<&[u8]>, len: usize) -> Result<Vec<u8>, SerializationError> {
+    check_remaining_count(cursor, len, 1)?;
     let mut buf = vec![0u8; len];
     cursor.read_exact(&mut buf)?;
     Ok(buf)
