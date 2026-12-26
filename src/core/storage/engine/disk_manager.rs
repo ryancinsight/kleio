@@ -4,6 +4,13 @@ use crate::core::storage::engine::page::PAGE_SIZE;
 use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Seek, SeekFrom, Write};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, TryLockError};
+
+pub(crate) struct BufferPoolOwnership {
+    pub(crate) epoch: u64,
+    pub(crate) pins: usize,
+    pub(crate) dirty: usize,
+}
 
 /// One coordinated allocator must own each file. Opening a partial final
 /// page fails without repairing or discarding any bytes.
@@ -12,6 +19,8 @@ pub struct DiskManager {
     db_file: File,
     /// The ID of the next page to be allocated.
     next_page_id: PageId,
+    /// Shared, constant-size coordination for one active buffer pool.
+    buffer_pool_ownership: Arc<Mutex<BufferPoolOwnership>>,
     #[cfg(test)]
     pub(super) before_write: Option<Box<dyn FnOnce() + Send + Sync>>,
     #[cfg(test)]
@@ -52,9 +61,15 @@ impl DiskManager {
             )
             .into());
         }
+        let buffer_pool_ownership =
+            Arc::new(Mutex::new(BufferPoolOwnership { epoch: 0, pins: 0, dirty: 0 }));
+        // Initialize lazy native mutex storage with the device. This private
+        // token is not the caller's disk lock and has no competing owners.
+        drop(buffer_pool_ownership.try_lock());
         Ok(Self {
             db_file,
             next_page_id: PageId(len / PAGE_SIZE as u64),
+            buffer_pool_ownership,
             #[cfg(test)]
             before_write: None,
             #[cfg(test)]
@@ -83,6 +98,63 @@ impl DiskManager {
         Ok(())
     }
 
+    /// Claim this device for a quiescent buffer pool. The device and ownership
+    /// mutexes serialize handoff against in-flight I/O and resident operations.
+    pub(crate) fn claim_buffer_pool(
+        &mut self,
+    ) -> Result<(u64, Arc<Mutex<BufferPoolOwnership>>), OxidbError> {
+        let mut ownership = self.buffer_pool_ownership.try_lock().map_err(|error| match error {
+            TryLockError::WouldBlock => {
+                OxidbError::LockConflict { message: "Buffer pool ownership is busy".into() }
+            }
+            TryLockError::Poisoned(_) => {
+                OxidbError::Lock("Buffer pool ownership is poisoned".into())
+            }
+        })?;
+        if ownership.pins != 0 || ownership.dirty != 0 {
+            return Err(OxidbError::LockConflict {
+                message: "Active buffer pool is not quiescent".into(),
+            });
+        }
+        ownership.epoch = ownership.epoch.checked_add(1).ok_or_else(|| {
+            OxidbError::BufferPool("Buffer pool ownership epoch exhausted".into())
+        })?;
+        let epoch = ownership.epoch;
+        drop(ownership);
+        Ok((epoch, Arc::clone(&self.buffer_pool_ownership)))
+    }
+
+    // A caller can replace the device inside the same Arc<Mutex<DiskManager>>.
+    // Epochs are local to a device, so check identity under the device lock.
+    pub(crate) fn for_buffer_pool(
+        &mut self,
+        ownership: &Arc<Mutex<BufferPoolOwnership>>,
+    ) -> Result<&mut Self, OxidbError> {
+        if !Arc::ptr_eq(&self.buffer_pool_ownership, ownership) {
+            return Err(OxidbError::LockConflict {
+                message: "Buffer pool disk manager changed".into(),
+            });
+        }
+        Ok(self)
+    }
+
+    fn ensure_buffer_pool(&self, expected: u64) -> Result<(), OxidbError> {
+        let ownership = self.buffer_pool_ownership.try_lock().map_err(|error| match error {
+            TryLockError::WouldBlock => {
+                OxidbError::LockConflict { message: "Buffer pool ownership is busy".into() }
+            }
+            TryLockError::Poisoned(_) => {
+                OxidbError::Lock("Buffer pool ownership is poisoned".into())
+            }
+        })?;
+        if ownership.epoch != expected {
+            return Err(OxidbError::LockConflict {
+                message: "Buffer pool ownership changed".into(),
+            });
+        }
+        Ok(())
+    }
+
     /// Writes a page to disk at the specified page ID
     ///
     /// # Errors
@@ -92,6 +164,25 @@ impl DiskManager {
     /// - File write operation fails
     /// - The page has not been allocated or its extent overflows
     pub fn write_page(&mut self, page_id: PageId, page_data: &[u8]) -> Result<(), OxidbError> {
+        self.write_page_authorized(page_id, page_data, None)
+    }
+
+    /// Write only for the current coordinated buffer-pool owner.
+    pub(crate) fn write_page_for_pool(
+        &mut self,
+        pool_epoch: u64,
+        page_id: PageId,
+        page_data: &[u8],
+    ) -> Result<(), OxidbError> {
+        self.write_page_authorized(page_id, page_data, Some(pool_epoch))
+    }
+
+    fn write_page_authorized(
+        &mut self,
+        page_id: PageId,
+        page_data: &[u8],
+        pool_epoch: Option<u64>,
+    ) -> Result<(), OxidbError> {
         if page_data.len() != PAGE_SIZE {
             return Err(OxidbError::io_error(format!(
                 "Page data length mismatch: expected {}, got {}",
@@ -104,6 +195,9 @@ impl DiskManager {
         #[cfg(test)]
         if let Some(pause) = self.before_write.take() {
             pause();
+        }
+        if let Some(expected) = pool_epoch {
+            self.ensure_buffer_pool(expected)?;
         }
         self.write_full_page(page_id, page_data)
     }
@@ -123,6 +217,24 @@ impl DiskManager {
         page_id: PageId,
         page_data_buf: &mut [u8],
     ) -> Result<(), OxidbError> {
+        self.read_page_authorized(page_id, page_data_buf, None)
+    }
+
+    pub(crate) fn read_page_for_pool(
+        &mut self,
+        pool_epoch: u64,
+        page_id: PageId,
+        page_data_buf: &mut [u8],
+    ) -> Result<(), OxidbError> {
+        self.read_page_authorized(page_id, page_data_buf, Some(pool_epoch))
+    }
+
+    fn read_page_authorized(
+        &mut self,
+        page_id: PageId,
+        page_data_buf: &mut [u8],
+        pool_epoch: Option<u64>,
+    ) -> Result<(), OxidbError> {
         if page_data_buf.len() != PAGE_SIZE {
             return Err(OxidbError::io_error(format!(
                 "Page data buffer length mismatch: expected {}, got {}",
@@ -136,6 +248,9 @@ impl DiskManager {
         #[cfg(test)]
         if let Some(pause) = self.before_read.take() {
             pause();
+        }
+        if let Some(expected) = pool_epoch {
+            self.ensure_buffer_pool(expected)?;
         }
         match self.db_file.read_exact(page_data_buf) {
             Ok(()) => Ok(()),

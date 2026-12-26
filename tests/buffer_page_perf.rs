@@ -149,6 +149,11 @@ fn warmed_flush_paths_do_not_allocate_page_lists() {
         guard.unpin_page(id, true).unwrap();
         id
     };
+    let (result, counts) = measure(|| BufferPoolManager::flush_page_shared(&pool, id));
+    result.unwrap();
+    assert_eq!(counts, (0, 0));
+    assert_eq!(std::fs::read(file.path()).unwrap()[0], 17);
+
     let mut guard = pool.lock().unwrap();
     guard.fetch_page(id).unwrap().write().unwrap()[0] = 42;
     guard.unpin_page(id, true).unwrap();
