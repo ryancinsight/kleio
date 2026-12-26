@@ -568,6 +568,96 @@ impl BufferPoolManager {
         Ok(())
     }
 
+    /// Flush a dirty page without holding the shared manager during disk I/O.
+    /// The page stays read-locked until clean status is published. Other resident
+    /// pages remain accessible. A clean or absent page requires no disk access.
+    ///
+    /// # Errors
+    /// Contention is reported immediately. If publication conflicts after the
+    /// write, the page may already be on disk and a retry is safe. I/O failures
+    /// never clear the dirty bit.
+    pub fn flush_page_shared(owner: &Mutex<Self>, id: CommonPageId) -> Result<(), OxidbError> {
+        Self::flush_shared_inner(owner, id, || {})
+    }
+
+    fn flush_shared_inner(
+        owner: &Mutex<Self>,
+        id: CommonPageId,
+        after_write: impl FnOnce(),
+    ) -> Result<(), OxidbError> {
+        let lock = || owner.try_lock().map_err(|e| admission_error("manager", e));
+        let pool = lock()?;
+        let Some(ownership) = pool.ownership.as_ref().map(Arc::clone) else {
+            return Ok(());
+        };
+        let ownership_guard = Self::lock_ownership(&ownership)?;
+        if ownership_guard.epoch != pool.disk_epoch {
+            return Err(OxidbError::LockConflict {
+                message: "Buffer pool ownership changed".into(),
+            });
+        }
+        let Some(&slot) = pool.page_table.get(&id) else {
+            return Ok(());
+        };
+        let frame =
+            pool.frames[slot].try_lock().map_err(|e| admission_error("frame metadata", e))?;
+        if !frame.is_dirty {
+            return Ok(());
+        }
+        if frame.page_id != Some(id) {
+            return Err(OxidbError::BufferPool("Mismatched flush mapping".into()));
+        }
+        let disk = Arc::clone(&pool.disk_manager);
+        let disk_epoch = pool.disk_epoch;
+        let data = Arc::clone(&frame.data);
+        let bytes = data.try_read().map_err(|e| admission_error("page data", e))?;
+        drop(ownership_guard);
+        drop(frame);
+        drop(pool);
+        disk.try_lock()
+            .map_err(|e| admission_error("disk manager", e))?
+            .for_buffer_pool(&ownership)?
+            .write_page_for_pool(disk_epoch, id, &*bytes)?;
+        after_write();
+
+        // A caller may even have replaced the whole pool while I/O was in flight.
+        let mut pool = lock()?;
+        if !Arc::ptr_eq(&pool.disk_manager, &disk)
+            || pool.disk_epoch != disk_epoch
+            || pool.ownership.as_ref().is_none_or(|current| !Arc::ptr_eq(current, &ownership))
+            || pool.page_table.get(&id) != Some(&slot)
+        {
+            return Err(OxidbError::LockConflict { message: "Flush owner changed".into() });
+        }
+        let mut frame =
+            pool.frames[slot].try_lock().map_err(|e| admission_error("frame metadata", e))?;
+        if frame.page_id != Some(id) || !Arc::ptr_eq(&frame.data, &data) {
+            return Err(OxidbError::LockConflict { message: "Flush frame changed".into() });
+        }
+        // Another reader may have flushed the same latched bytes and published
+        // first. Only the dirty-to-clean transition releases a handoff blocker.
+        if !frame.is_dirty {
+            return Ok(());
+        }
+        let mut ownership_guard = Self::lock_ownership(&ownership)?;
+        if ownership_guard.epoch != disk_epoch {
+            return Err(OxidbError::LockConflict {
+                message: "Buffer pool ownership changed".into(),
+            });
+        }
+        ownership_guard.dirty = ownership_guard
+            .dirty
+            .checked_sub(1)
+            .ok_or_else(|| OxidbError::BufferPool("Dirty ownership count underflow".into()))?;
+        frame.is_dirty = false;
+        drop(frame);
+        pool.dirty_count = pool
+            .dirty_count
+            .checked_sub(1)
+            .ok_or_else(|| OxidbError::BufferPool("Dirty frame count underflow".into()))?;
+        Ok(())
+    }
+
     /// Flushes a specific page to disk if it's dirty
     ///
     /// Writes the page data to disk and marks it as clean. If the page is not
