@@ -135,6 +135,22 @@ pub enum ComparisonOp {
     NotIn,
 }
 
+impl ComparisonOp {
+    /// Compare the row value against the predicate; scalar `PartialOrd` preserves IEEE NaN behavior.
+    #[inline]
+    fn compare_scalar<T: PartialOrd>(self, row: &T, predicate: &T) -> bool {
+        match self {
+            Self::Equal => row == predicate,
+            Self::NotEqual => row != predicate,
+            Self::LessThan => row < predicate,
+            Self::LessThanOrEqual => row <= predicate,
+            Self::GreaterThan => row > predicate,
+            Self::GreaterThanOrEqual => row >= predicate,
+            _ => false,
+        }
+    }
+}
+
 /// Borrowed value that can reference existing data
 #[derive(Debug)]
 pub enum BorrowedValue<'a> {
@@ -165,33 +181,8 @@ impl<'a> BorrowedPredicate<'a> {
 
         // Compare with predicate value
         match (&self.value, column_value) {
-            (BorrowedValue::Integer(a), Value::Integer(b)) => {
-                // Note: We compare b (column value) against a (predicate value)
-                // For example: "age > 25" means column_value > 25
-                match self.operator {
-                    ComparisonOp::Equal => b == a,
-                    ComparisonOp::NotEqual => b != a,
-                    ComparisonOp::LessThan => b < a,
-                    ComparisonOp::LessThanOrEqual => b <= a,
-                    ComparisonOp::GreaterThan => b > a,
-                    ComparisonOp::GreaterThanOrEqual => b >= a,
-                    _ => false,
-                }
-            }
-            (BorrowedValue::Float(a), Value::Float(b)) => {
-                // For floats, use partial comparison with NaN handling
-                match (b.partial_cmp(a), self.operator) {
-                    (Some(std::cmp::Ordering::Less), ComparisonOp::LessThan) => true,
-                    (Some(std::cmp::Ordering::Less), ComparisonOp::LessThanOrEqual) => true,
-                    (Some(std::cmp::Ordering::Equal), ComparisonOp::LessThanOrEqual) => true,
-                    (Some(std::cmp::Ordering::Equal), ComparisonOp::GreaterThanOrEqual) => true,
-                    (Some(std::cmp::Ordering::Equal), ComparisonOp::Equal) => true,
-                    (Some(std::cmp::Ordering::Greater), ComparisonOp::GreaterThan) => true,
-                    (Some(std::cmp::Ordering::Greater), ComparisonOp::GreaterThanOrEqual) => true,
-                    (None, ComparisonOp::NotEqual) => true, // NaN != anything
-                    _ => false,
-                }
-            }
+            (BorrowedValue::Integer(a), Value::Integer(b)) => self.operator.compare_scalar(b, a),
+            (BorrowedValue::Float(a), Value::Float(b)) => self.operator.compare_scalar(b, a),
             (BorrowedValue::Text(a), Value::Text(b)) => match self.operator {
                 ComparisonOp::Like => self.pattern_match(a, b),
                 ComparisonOp::NotLike => !self.pattern_match(a, b),
