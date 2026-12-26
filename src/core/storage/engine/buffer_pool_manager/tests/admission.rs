@@ -397,6 +397,128 @@ fn staged_recovery_releases_manager_and_rechecks_a_reused_victim() {
 }
 
 #[test]
+fn shared_flush_releases_manager_but_holds_page_until_publication() {
+    let (mut pool, disk, file) = setup_bpm(2);
+    let (dirty, page) = pool.new_page().unwrap();
+    page.write().unwrap()[9] = 71;
+    pool.unpin_page(dirty, true).unwrap();
+    let (other, _) = pool.new_page().unwrap();
+    pool.unpin_page(other, false).unwrap();
+    let pool = Arc::new(Mutex::new(pool));
+
+    let held = page.write().unwrap();
+    let busy = BufferPoolManager::flush_page_shared(&pool, dirty);
+    assert!(matches!(busy, Err(OxidbError::LockConflict { .. })));
+    drop(held);
+    let before = snapshot(&pool.lock().unwrap());
+    let device = disk.lock().unwrap();
+    let busy = BufferPoolManager::flush_page_shared(&pool, dirty);
+    assert!(matches!(busy, Err(OxidbError::LockConflict { .. })));
+    BufferPoolManager::flush_page_shared(&pool, other).unwrap();
+    drop(device);
+    assert_eq!(snapshot(&pool.lock().unwrap()), before);
+
+    let owner = Arc::clone(&pool);
+    disk.lock().unwrap().before_write = Some(Box::new(move || {
+        let mut guard = owner.try_lock().expect("disk write must release the manager");
+        assert!(page.try_write().is_err());
+        let unrelated = guard.fetch_page(other).unwrap();
+        assert_eq!(unrelated.try_read().unwrap()[9], 0);
+        guard.unpin_page(other, false).unwrap();
+    }));
+    BufferPoolManager::flush_page_shared(&pool, dirty).unwrap();
+    assert!(disk.lock().unwrap().before_write.is_none());
+    assert_eq!(std::fs::read(file.path()).unwrap()[9], 71);
+    let after = snapshot(&pool.lock().unwrap());
+    let mut expected = before;
+    expected.frames[expected.map[&dirty]].2 = false;
+    assert_eq!(after, expected);
+}
+
+#[test]
+fn shared_flush_cannot_clear_a_replacement_pools_dirty_bit() {
+    let (mut first, disk, _file) = setup_bpm(1);
+    let (id, page) = first.new_page().unwrap();
+    page.write().unwrap()[0] = 23;
+    first.unpin_page(id, true).unwrap();
+    let (mut second, _disk, file) = setup_bpm(1);
+    let (same_id, other) = second.new_page().unwrap();
+    assert_eq!(same_id, id);
+    other.write().unwrap()[0] = 41;
+    second.unpin_page(id, true).unwrap();
+    let pool = Arc::new(Mutex::new(first));
+    let owner = Arc::clone(&pool);
+    disk.lock().unwrap().before_write = Some(Box::new(move || {
+        *owner.try_lock().unwrap() = second;
+    }));
+    let result = BufferPoolManager::flush_page_shared(&pool, id);
+    assert!(matches!(result, Err(OxidbError::LockConflict { .. })));
+    assert_eq!(std::fs::read(file.path()).unwrap()[0], 0);
+    BufferPoolManager::flush_page_shared(&pool, id).unwrap();
+    assert_eq!(std::fs::read(file.path()).unwrap()[0], 41);
+}
+
+#[test]
+fn superseded_pool_rejects_stale_resident_read_edit_and_clean_flush() {
+    let (mut first, disk, file) = setup_bpm(1);
+    let (id, page) = first.new_page().unwrap();
+    first.unpin_page(id, false).unwrap();
+    drop(page);
+
+    let mut second = BufferPoolManager::new(1, Arc::clone(&disk));
+    let replacement = second.fetch_page(id).unwrap();
+    replacement.write().unwrap()[0] = 41;
+    second.unpin_page(id, true).unwrap();
+    second.flush_page(id).unwrap();
+    assert_eq!(std::fs::read(file.path()).unwrap()[0], 41);
+
+    assert!(matches!(first.fetch_page(id), Err(OxidbError::LockConflict { .. })));
+    let absent = CommonPageId(id.0 + 1);
+    assert!(matches!(first.flush_page(absent), Err(OxidbError::LockConflict { .. })));
+    assert!(matches!(first.unpin_page(absent, false), Err(OxidbError::LockConflict { .. })));
+    let first = Mutex::new(first);
+    let edit = BufferPoolManager::edit_existing(
+        &first,
+        id,
+        |bytes| {
+            bytes[0] = 23;
+            Ok(true)
+        },
+        std::convert::identity,
+    );
+    assert!(matches!(edit, Err(OxidbError::LockConflict { .. })));
+    assert!(matches!(first.lock().unwrap().flush_page(id), Err(OxidbError::LockConflict { .. })));
+    assert!(matches!(
+        BufferPoolManager::flush_page_shared(&first, id),
+        Err(OxidbError::LockConflict { .. })
+    ));
+    assert_eq!(std::fs::read(file.path()).unwrap()[0], 41);
+    let mut reopened = DiskManager::open(file.path().to_path_buf()).unwrap();
+    let mut stored = [0; PAGE_SIZE];
+    reopened.read_page(id, &mut stored).unwrap();
+    assert_eq!(stored[0], 41);
+}
+
+#[test]
+fn dirty_or_pinned_pool_must_quiesce_before_same_disk_handoff() {
+    let (mut first, disk, file) = setup_bpm(1);
+    let (id, page) = first.new_page().unwrap();
+    let mut second = BufferPoolManager::new(1, Arc::clone(&disk));
+    assert!(matches!(second.fetch_page(id), Err(OxidbError::LockConflict { .. })));
+    page.write().unwrap()[0] = 23;
+    first.unpin_page(id, true).unwrap();
+    drop(page);
+
+    assert!(matches!(second.fetch_page(id), Err(OxidbError::LockConflict { .. })));
+    first.flush_page(id).unwrap();
+    assert_eq!(std::fs::read(file.path()).unwrap()[0], 23);
+
+    let replacement = second.fetch_page(id).unwrap();
+    assert_eq!(replacement.read().unwrap()[0], 23);
+    assert!(matches!(first.fetch_page(id), Err(OxidbError::LockConflict { .. })));
+}
+
+#[test]
 fn construction_is_nonblocking_and_claim_reports_busy_or_poisoned_disk() {
     let (_first, disk, _file) = setup_bpm(1);
     let held = disk.lock().unwrap();
@@ -444,6 +566,7 @@ fn unused_pool_does_not_claim_disk_for_absent_pages() {
     active.unpin_page(id, false).unwrap();
     let unused = Mutex::new(BufferPoolManager::new(1, Arc::clone(&disk)));
     let held = disk.lock().unwrap();
+    BufferPoolManager::flush_page_shared(&unused, id).unwrap();
     let mut pending = unused.lock().unwrap();
     pending.flush_page(id).unwrap();
     pending.flush_all_pages().unwrap();
@@ -452,6 +575,95 @@ fn unused_pool_does_not_claim_disk_for_absent_pages() {
     pending.flush_page(id).unwrap();
     active.fetch_page(id).unwrap();
     active.unpin_page(id, false).unwrap();
+}
+
+#[test]
+fn flush_rejects_replaced_device_with_matching_epoch() {
+    check_replaced_device(|pool, id| pool.lock().unwrap().flush_page(id));
+}
+
+#[test]
+fn shared_flush_rejects_replaced_device_with_matching_epoch() {
+    check_replaced_device(BufferPoolManager::flush_page_shared);
+}
+
+fn check_replaced_device(
+    flush: impl Fn(&Mutex<BufferPoolManager>, CommonPageId) -> Result<(), OxidbError>,
+) {
+    let (mut first, disk, original) = setup_bpm(1);
+    let (id, page) = first.new_page().unwrap();
+    page.write().unwrap()[0] = 23;
+    first.unpin_page(id, true).unwrap();
+    let (mut other, device, replacement) = setup_bpm(1);
+    let (same_id, newer) = other.new_page().unwrap();
+    assert_eq!(id, same_id);
+    newer.write().unwrap()[0] = 41;
+    other.unpin_page(id, true).unwrap();
+    other.flush_page(id).unwrap();
+    assert_eq!(first.disk_epoch, other.disk_epoch);
+    let pool = Mutex::new(first);
+    let swap = || std::mem::swap(&mut *disk.lock().unwrap(), &mut *device.lock().unwrap());
+    swap();
+    let result = flush(&pool, id);
+    assert_eq!(std::fs::read(replacement.path()).unwrap()[0], 41);
+    assert!(matches!(result, Err(OxidbError::LockConflict { .. })));
+    assert_eq!(std::fs::read(original.path()).unwrap()[0], 0);
+    {
+        let mut owner = pool.lock().unwrap();
+        assert!(matches!(owner.flush_page(id), Err(OxidbError::LockConflict { .. })));
+        assert!(matches!(owner.new_page(), Err(OxidbError::LockConflict { .. })));
+    }
+    let stored = std::fs::read(replacement.path()).unwrap();
+    assert_eq!(stored.len(), PAGE_SIZE);
+    assert_eq!(stored[0], 41);
+    swap();
+    flush(&pool, id).unwrap();
+    assert_eq!(std::fs::read(original.path()).unwrap()[0], 23);
+}
+
+#[test]
+fn overlapping_flushes_count_the_same_dirty_page_once() {
+    let (mut pool, disk, file) = setup_bpm(2);
+    let (a, first) = pool.new_page().unwrap();
+    first.write().unwrap()[0] = 23;
+    pool.unpin_page(a, true).unwrap();
+    let (b, second) = pool.new_page().unwrap();
+    second.write().unwrap()[0] = 41;
+    pool.unpin_page(b, true).unwrap();
+    let owner = Mutex::new(pool);
+    // A second caller finishes between the first write and clean publication.
+    BufferPoolManager::flush_shared_inner(&owner, a, || {
+        BufferPoolManager::flush_page_shared(&owner, a).unwrap();
+    })
+    .unwrap();
+    let mut successor = BufferPoolManager::new(1, disk);
+    assert!(matches!(successor.fetch_page(b), Err(OxidbError::LockConflict { .. })));
+    BufferPoolManager::flush_page_shared(&owner, b).unwrap();
+    assert_eq!(successor.fetch_page(b).unwrap().read().unwrap()[0], 41);
+    assert_eq!(std::fs::read(file.path()).unwrap()[0], 23);
+}
+
+#[test]
+fn shared_flush_write_failure_preserves_dirty_owner_for_retry() {
+    let (mut pool, disk, file) = setup_bpm(1);
+    let (id, page) = pool.new_page().unwrap();
+    page.write().unwrap()[0] = 73;
+    pool.unpin_page(id, true).unwrap();
+    let pool = Mutex::new(pool);
+
+    let original =
+        disk.lock().unwrap().swap_file_for_test(std::fs::File::open(file.path()).unwrap());
+    let result = BufferPoolManager::flush_page_shared(&pool, id);
+    disk.lock().unwrap().swap_file_for_test(original);
+    assert!(matches!(result, Err(OxidbError::Io(_))));
+    let guard = pool.lock().unwrap();
+    assert!(guard.frames[guard.page_table[&id]].lock().unwrap().is_dirty);
+    drop(guard);
+    assert_eq!(std::fs::read(file.path()).unwrap()[0], 0);
+
+    BufferPoolManager::flush_page_shared(&pool, id).unwrap();
+    assert_eq!(std::fs::read(file.path()).unwrap()[0], 73);
+    assert!(!pool.lock().unwrap().frames[0].lock().unwrap().is_dirty);
 }
 
 #[test]
