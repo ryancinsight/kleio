@@ -25,15 +25,17 @@ impl BlinkTreeIndex {
     /// Find the leaf node that should contain a given key
     fn find_leaf_for_key(&self, key: &KeyType) -> Result<super::PageId, BlinkTreeError> {
         let mut current_page_id = self.root_page_id;
+        let mut visited = std::collections::HashSet::new();
 
         loop {
+            Self::visit_page(&mut visited, current_page_id)?;
             let current_node = self.read_node(current_page_id)?;
 
             if current_node.is_leaf() {
                 return Ok(current_page_id);
             }
             // Follow the appropriate child
-            current_page_id = self.find_next_page_in_internal(&current_node, key)?;
+            current_page_id = self.find_next_page_in_internal(current_node, key, &mut visited)?;
         }
     }
 

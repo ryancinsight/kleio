@@ -59,22 +59,31 @@ pub fn similarity_search<T: DatabaseValue>(
         return Err(VectorError::DimensionMismatch);
     }
 
-    // Use iterator pipeline for LLVM auto-vectorization
-    let mut results: Vec<SimilarityResult<T>> = database
+    // Score into (index, similarity) first so we only clone data for the top-k winners.
+    let mut scored: Vec<(usize, f32)> = database
         .vectors()
         .iter()
         .enumerate()
-        .map(|(idx, vector)| {
-            let similarity = cosine_similarity_vectorized(query, vector).unwrap_or(0.0); // Handle errors gracefully
-            SimilarityResult { index: idx, similarity, data: database.data(idx).cloned() }
+        .map(|(idx, vector)| Ok((idx, cosine_similarity_vectorized(query, vector)?)))
+        .collect::<Result<Vec<_>, VectorError>>()?;
+
+    let take_k = k.min(scored.len());
+    if take_k < scored.len() && take_k > 0 {
+        scored.select_nth_unstable_by(take_k, |a, b| cmp_similarity_desc(a.1, b.1));
+        scored.truncate(take_k);
+    } else if take_k == 0 {
+        scored.clear();
+    }
+    scored.sort_unstable_by(|a, b| cmp_similarity_desc(a.1, b.1));
+
+    Ok(scored
+        .into_iter()
+        .map(|(idx, similarity)| SimilarityResult {
+            index: idx,
+            similarity,
+            data: database.data(idx).cloned(),
         })
-        .collect();
-
-    // Sort by similarity (descending, NaN last) and take top k
-    results.sort_unstable_by(|a, b| cmp_similarity_desc(a.similarity, b.similarity));
-    results.truncate(k);
-
-    Ok(results)
+        .collect())
 }
 
 /// Vectorized cosine similarity using iterator patterns for LLVM optimization
@@ -93,11 +102,30 @@ fn cosine_similarity_vectorized(a: &[f32], b: &[f32]) -> Result<f32, VectorError
             (dot + d, norm_a + na, norm_b + nb)
         });
 
-    let magnitude = (norm_a_sq * norm_b_sq).sqrt();
+    if norm_a_sq.is_finite()
+        && norm_b_sq.is_finite()
+        && dot_product.is_finite()
+        && norm_a_sq > 0.0
+        && norm_b_sq > 0.0
+    {
+        let magnitude = norm_a_sq.sqrt() * norm_b_sq.sqrt();
+        if magnitude > 0.0 && magnitude.is_finite() {
+            return Ok(dot_product / magnitude);
+        }
+    }
+
+    // Fall back to f64 accumulation when f32 squares overflow to inf or underflow to 0.
+    let (dot_f64, norm_a_f64, norm_b_f64) =
+        a.iter().zip(b.iter()).fold((0.0f64, 0.0f64, 0.0f64), |(dot, na, nb), (&ai, &bi)| {
+            let af = f64::from(ai);
+            let bf = f64::from(bi);
+            (dot + af * bf, na + af * af, nb + bf * bf)
+        });
+    let magnitude = norm_a_f64.sqrt() * norm_b_f64.sqrt();
     if magnitude == 0.0 {
         Ok(0.0)
     } else {
-        Ok(dot_product / magnitude)
+        Ok((dot_f64 / magnitude) as f32)
     }
 }
 
@@ -146,7 +174,7 @@ pub fn bulk_similarity_search<T: DatabaseValue>(
     k: usize,
 ) -> Result<BulkSimilarityResults<T>, VectorError> {
     let per_query = k.min(database.vectors().len());
-    let mut entries = Vec::with_capacity(queries.len().saturating_mul(per_query));
+    let mut entries = Vec::with_capacity(queries.len().checked_mul(per_query).unwrap_or(0));
     let mut offsets = Vec::with_capacity(queries.len() + 1);
     offsets.push(0);
     for query in queries {
@@ -167,21 +195,29 @@ pub fn slice_based_search<T: DatabaseValue>(
         return Err(VectorError::InvalidOperation);
     }
 
-    let mut results: Vec<SimilarityResult<T>> = vectors
+    let mut scored: Vec<(usize, f32)> = vectors
         .iter()
-        .zip(data.iter())
         .enumerate()
-        .map(|(idx, (vector, data_item))| {
-            let similarity = cosine_similarity_vectorized(query, vector).unwrap_or(0.0);
-            SimilarityResult { index: idx, similarity, data: Some(data_item.clone()) }
+        .map(|(idx, vector)| Ok((idx, cosine_similarity_vectorized(query, vector)?)))
+        .collect::<Result<Vec<_>, VectorError>>()?;
+
+    let take_k = k.min(scored.len());
+    if take_k < scored.len() && take_k > 0 {
+        scored.select_nth_unstable_by(take_k, |a, b| cmp_similarity_desc(a.1, b.1));
+        scored.truncate(take_k);
+    } else if take_k == 0 {
+        scored.clear();
+    }
+    scored.sort_unstable_by(|a, b| cmp_similarity_desc(a.1, b.1));
+
+    Ok(scored
+        .into_iter()
+        .map(|(idx, similarity)| SimilarityResult {
+            index: idx,
+            similarity,
+            data: Some(data[idx].clone()),
         })
-        .collect();
-
-    // Sort by similarity (descending, NaN last) and truncate
-    results.sort_unstable_by(|a, b| cmp_similarity_desc(a.similarity, b.similarity));
-    results.truncate(k);
-
-    Ok(results)
+        .collect())
 }
 
 /// Batch operations with iterator pipelines for LLVM optimization
