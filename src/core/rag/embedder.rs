@@ -238,43 +238,48 @@ pub struct ContentFeatureExtractor;
 
 impl FeatureExtractor for ContentFeatureExtractor {
     fn extract_features(&self, text: &str) -> Vec<f32> {
-        let mut features = Vec::new();
+        let mut word_count = 0usize;
+        let mut total_word_len = 0usize;
+        let mut unique_words = std::collections::HashSet::new();
+        for word in text.split_whitespace() {
+            word_count += 1;
+            total_word_len += word.len();
+            unique_words.insert(word);
+        }
 
-        // Document length features
-        let word_count = text.split_whitespace().count() as f32;
-        let char_count = text.len() as f32;
-        let sentence_count = text.matches('.').count() as f32;
+        let word_count_f = word_count as f32;
+        let char_count_f = text.len() as f32;
+        let sentence_count_f = text.bytes().filter(|&b| b == b'.').count() as f32;
+        let punctuation_count_f = text.bytes().filter(u8::is_ascii_punctuation).count() as f32;
 
-        // Normalize features
-        features.push((word_count / 1000.0).min(1.0)); // Words per 1000
-        features.push((char_count / 5000.0).min(1.0)); // Chars per 5000
-        features.push((sentence_count / 50.0).min(1.0)); // Sentences per 50
-
-        // Lexical diversity
-        let unique_words: std::collections::HashSet<&str> = text.split_whitespace().collect();
         let lexical_diversity =
-            if word_count > 0.0 { unique_words.len() as f32 / word_count } else { 0.0 };
-        features.push(lexical_diversity);
-
-        // Punctuation density
-        let punctuation_count = text.chars().filter(|c| c.is_ascii_punctuation()).count() as f32;
+            if word_count > 0 { unique_words.len() as f32 / word_count_f } else { 0.0 };
         let punctuation_density =
-            if char_count > 0.0 { punctuation_count / char_count } else { 0.0 };
-        features.push(punctuation_density);
+            if !text.is_empty() { punctuation_count_f / char_count_f } else { 0.0 };
+        let avg_word_length =
+            if word_count > 0 { total_word_len as f32 / word_count_f } else { 0.0 };
 
-        // Average word length
-        let avg_word_length = if word_count > 0.0 {
-            text.split_whitespace().map(|w| w.len()).sum::<usize>() as f32 / word_count
-        } else {
-            0.0
-        };
-        features.push((avg_word_length / 10.0).min(1.0)); // Normalize by max length 10
-
-        features
+        vec![
+            (word_count_f / 1000.0).min(1.0),
+            (char_count_f / 5000.0).min(1.0),
+            (sentence_count_f / 50.0).min(1.0),
+            lexical_diversity,
+            punctuation_density,
+            (avg_word_length / 10.0).min(1.0),
+        ]
     }
 
     fn feature_count(&self) -> usize {
         6 // Number of features extracted
+    }
+}
+
+fn normalize_l2_in_place(features: &mut [f32]) {
+    let magnitude = features.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if magnitude > 0.0 {
+        for x in features {
+            *x /= magnitude;
+        }
     }
 }
 
@@ -294,11 +299,12 @@ impl SemanticEmbedder {
 
     /// Extract all features from text
     fn extract_all_features(&self, text: &str) -> Vec<f32> {
-        let mut all_features = Vec::new();
+        let estimated: usize = self.feature_extractors.iter().map(|e| e.feature_count()).sum();
+        let mut all_features = Vec::with_capacity(self.dimension.max(estimated));
 
         for extractor in &self.feature_extractors {
-            let mut features = extractor.extract_features(text);
-            all_features.append(&mut features);
+            let features = extractor.extract_features(text);
+            all_features.extend(features);
         }
 
         // Pad or truncate to desired dimension
@@ -311,31 +317,13 @@ impl SemanticEmbedder {
 #[async_trait]
 impl EmbeddingModel for SemanticEmbedder {
     async fn embed_document(&self, document: &Document) -> Result<Embedding, OxidbError> {
-        let features = self.extract_all_features(&document.content);
-
-        // Normalize the feature vector
-        let magnitude: f32 = features.iter().map(|x| x * x).sum::<f32>().sqrt();
-        let normalized_features = if magnitude > 0.0 {
-            features.iter().map(|x| x / magnitude).collect()
-        } else {
-            features
-        };
-
-        Ok(Embedding::from(normalized_features))
+        self.embed(&document.content).await
     }
 
     async fn embed(&self, text: &str) -> Result<Embedding, OxidbError> {
-        let features = self.extract_all_features(text);
-
-        // Normalize the feature vector
-        let magnitude: f32 = features.iter().map(|x| x * x).sum::<f32>().sqrt();
-        let normalized_features = if magnitude > 0.0 {
-            features.iter().map(|x| x / magnitude).collect()
-        } else {
-            features
-        };
-
-        Ok(Embedding::from(normalized_features))
+        let mut features = self.extract_all_features(text);
+        normalize_l2_in_place(&mut features);
+        Ok(Embedding::from(features))
     }
 
     fn embedding_dimension(&self) -> usize {
