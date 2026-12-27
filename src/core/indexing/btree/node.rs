@@ -2,7 +2,7 @@ use crate::core::indexing::primary_keys::PrimaryKeyList;
 
 // Type Aliases
 pub type KeyType = Vec<u8>;
-pub type PageId = u64; // Represents a page ID or offset in a file
+pub use crate::core::indexing::PageId;
 pub type PrimaryKey = Vec<u8>; // Represents the primary key of a record
 
 #[derive(Debug, PartialEq, Eq, Clone)]
