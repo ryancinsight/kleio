@@ -28,7 +28,7 @@ pub(super) fn read_seq<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'stati
 }
 
 /// Persist the updated sequence value and mirror it into in-memory state.
-pub(super) fn write_seq<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
+pub(crate) fn write_seq<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
     executor: &mut super::super::QueryExecutor<S>,
     table: &str,
     col: &str,

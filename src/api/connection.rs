@@ -8,6 +8,8 @@ pub use mvcc_reader::SnapshotReader;
 mod migration;
 mod vendor_import;
 pub use vendor_import::VendorMigrationReceipt;
+mod vendor_import_v2;
+pub use vendor_import_v2::{VendorMigrationReceiptV2, VendorTableReceiptV2};
 mod committed_snapshot;
 mod profile_admission;
 #[cfg(test)]
