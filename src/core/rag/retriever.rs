@@ -122,123 +122,145 @@ mod tests {
         InMemoryRetriever::new(documents)
     }
 
-    #[tokio::test]
-    async fn test_in_memory_retriever_cosine_similarity() {
-        let retriever = setup_retriever().await;
-        let query_embedding = Embedding::from(vec![0.45, 0.55]);
+    #[test]
+    fn test_in_memory_retriever_cosine_similarity() {
+        moirai_executor::block_on(async {
+            let retriever = setup_retriever().await;
+            let query_embedding = Embedding::from(vec![0.45, 0.55]);
 
-        // For debugging, let's calculate and print scores manually for each doc
-        println!("Query: {:?}", query_embedding.as_slice());
-        for doc in &retriever.documents {
-            if let Some(emb) = &doc.embedding {
-                let score = cosine_similarity(query_embedding.as_slice(), emb.as_slice());
-                println!("Doc ID: {}, Embedding: {:?}, Score: {:?}", doc.id, emb.as_slice(), score);
+            // For debugging, let's calculate and print scores manually for each doc
+            println!("Query: {:?}", query_embedding.as_slice());
+            for doc in &retriever.documents {
+                if let Some(emb) = &doc.embedding {
+                    let score = cosine_similarity(query_embedding.as_slice(), emb.as_slice());
+                    println!(
+                        "Doc ID: {}, Embedding: {:?}, Score: {:?}",
+                        doc.id,
+                        emb.as_slice(),
+                        score
+                    );
+                }
             }
-        }
 
-        let results =
-            retriever.retrieve(&query_embedding, 2, SimilarityMetric::Cosine).await.unwrap();
+            let results =
+                retriever.retrieve(&query_embedding, 2, SimilarityMetric::Cosine).await.unwrap();
 
-        println!(
-            "Retrieved results: {:?}",
-            results.iter().map(|d| d.id.as_str()).collect::<Vec<&str>>()
-        );
+            println!(
+                "Retrieved results: {:?}",
+                results.iter().map(|d| d.id.as_str()).collect::<Vec<&str>>()
+            );
 
-        assert_eq!(results.len(), 2);
-        // Based on program's output and re-verified calculations:
-        // Query: [0.45, 0.55]
-        // Doc3 [0.5, 0.5], Score: Ok(0.99503714)
-        // Doc4 [0.17, 0.17], Score: Ok(0.99503726)
-        // Doc1/Doc2 [0.12, 0.12], Score: Ok(0.99503714)
-        // Doc4 has the highest score. Doc1, Doc2, Doc3 are tied.
-        // Due to stable sort, their original relative order (doc1, doc2, doc3) is maintained for the tie.
-        assert_eq!(results[0].id, "doc4");
-        assert_eq!(
-            results[1].id, "doc1",
-            "Second document should be doc1 due to tie-breaking with stable sort."
-        );
+            assert_eq!(results.len(), 2);
+            // Based on program's output and re-verified calculations:
+            // Query: [0.45, 0.55]
+            // Doc3 [0.5, 0.5], Score: Ok(0.99503714)
+            // Doc4 [0.17, 0.17], Score: Ok(0.99503726)
+            // Doc1/Doc2 [0.12, 0.12], Score: Ok(0.99503714)
+            // Doc4 has the highest score. Doc1, Doc2, Doc3 are tied.
+            // Due to stable sort, their original relative order (doc1, doc2, doc3) is maintained for the tie.
+            assert_eq!(results[0].id, "doc4");
+            assert_eq!(
+                results[1].id, "doc1",
+                "Second document should be doc1 due to tie-breaking with stable sort."
+            );
+        });
     }
 
-    #[tokio::test]
-    async fn test_in_memory_retriever_dot_product() {
-        let retriever = setup_retriever().await;
-        // Query embedding [1.0, 0.0], should favor embeddings with higher first component if positive
-        // doc1, doc2: [0.12, 0.12] -> dot: 0.12
-        // doc3:       [0.5, 0.5]   -> dot: 0.5
-        // doc4:       [0.17, 0.17] -> dot: 0.17
-        let query_embedding = Embedding::from(vec![1.0, 0.0]);
-        let results =
-            retriever.retrieve(&query_embedding, 2, SimilarityMetric::DotProduct).await.unwrap();
+    #[test]
+    fn test_in_memory_retriever_dot_product() {
+        moirai_executor::block_on(async {
+            let retriever = setup_retriever().await;
+            // Query embedding [1.0, 0.0], should favor embeddings with higher first component if positive
+            // doc1, doc2: [0.12, 0.12] -> dot: 0.12
+            // doc3:       [0.5, 0.5]   -> dot: 0.5
+            // doc4:       [0.17, 0.17] -> dot: 0.17
+            let query_embedding = Embedding::from(vec![1.0, 0.0]);
+            let results = retriever
+                .retrieve(&query_embedding, 2, SimilarityMetric::DotProduct)
+                .await
+                .unwrap();
 
-        assert_eq!(results.len(), 2);
-        assert_eq!(results[0].id, "doc3"); // Highest dot product
-        assert_eq!(results[1].id, "doc4"); // Next highest
+            assert_eq!(results.len(), 2);
+            assert_eq!(results[0].id, "doc3"); // Highest dot product
+            assert_eq!(results[1].id, "doc4"); // Next highest
+        });
     }
 
-    #[tokio::test]
-    async fn test_retrieve_top_k_zero() {
-        let retriever = setup_retriever().await;
-        let query_embedding = Embedding::from(vec![0.1, 0.1]);
-        let results =
-            retriever.retrieve(&query_embedding, 0, SimilarityMetric::Cosine).await.unwrap();
-        assert!(results.is_empty());
+    #[test]
+    fn test_retrieve_top_k_zero() {
+        moirai_executor::block_on(async {
+            let retriever = setup_retriever().await;
+            let query_embedding = Embedding::from(vec![0.1, 0.1]);
+            let results =
+                retriever.retrieve(&query_embedding, 0, SimilarityMetric::Cosine).await.unwrap();
+            assert!(results.is_empty());
+        });
     }
 
-    #[tokio::test]
-    async fn test_retrieve_more_than_available() {
-        let retriever = setup_retriever().await; // Has 4 documents
-        let query_embedding = Embedding::from(vec![0.1, 0.1]);
-        let results =
-            retriever.retrieve(&query_embedding, 10, SimilarityMetric::Cosine).await.unwrap();
-        assert_eq!(results.len(), 4); // Returns all available documents
+    #[test]
+    fn test_retrieve_more_than_available() {
+        moirai_executor::block_on(async {
+            let retriever = setup_retriever().await; // Has 4 documents
+            let query_embedding = Embedding::from(vec![0.1, 0.1]);
+            let results =
+                retriever.retrieve(&query_embedding, 10, SimilarityMetric::Cosine).await.unwrap();
+            assert_eq!(results.len(), 4); // Returns all available documents
+        });
     }
 
-    #[tokio::test]
-    async fn test_retrieve_no_documents_with_embeddings() {
-        let retriever = InMemoryRetriever::new(vec![Document::new(
-            "doc1".to_string(),
-            "no embedding here".to_string(),
-        )]);
-        let query_embedding = Embedding::from(vec![0.1, 0.1]);
-        let results =
-            retriever.retrieve(&query_embedding, 1, SimilarityMetric::Cosine).await.unwrap();
-        assert!(results.is_empty());
+    #[test]
+    fn test_retrieve_no_documents_with_embeddings() {
+        moirai_executor::block_on(async {
+            let retriever = InMemoryRetriever::new(vec![Document::new(
+                "doc1".to_string(),
+                "no embedding here".to_string(),
+            )]);
+            let query_embedding = Embedding::from(vec![0.1, 0.1]);
+            let results =
+                retriever.retrieve(&query_embedding, 1, SimilarityMetric::Cosine).await.unwrap();
+            assert!(results.is_empty());
+        });
     }
-    #[tokio::test]
-    async fn test_in_memory_retriever_cosine_similarity_identical_query() {
-        let retriever = setup_retriever().await;
-        // Query with an embedding identical to doc3's
-        let query_embedding = Embedding::from(vec![0.5, 0.5]);
+    #[test]
+    fn test_in_memory_retriever_cosine_similarity_identical_query() {
+        moirai_executor::block_on(async {
+            let retriever = setup_retriever().await;
+            // Query with an embedding identical to doc3's
+            let query_embedding = Embedding::from(vec![0.5, 0.5]);
 
-        let results =
-            retriever.retrieve(&query_embedding, 1, SimilarityMetric::Cosine).await.unwrap();
+            let results =
+                retriever.retrieve(&query_embedding, 1, SimilarityMetric::Cosine).await.unwrap();
 
-        assert_eq!(results.len(), 1);
-        assert_eq!(results[0].id, "doc3");
-        // The score should be 1.0 (or very close due to float precision)
-        // We can't directly check the score from the retrieve API, but this implies it's the highest.
+            assert_eq!(results.len(), 1);
+            assert_eq!(results[0].id, "doc3");
+            // The score should be 1.0 (or very close due to float precision)
+            // We can't directly check the score from the retrieve API, but this implies it's the highest.
 
-        // Verify score calculation for self-similarity
-        let score = cosine_similarity(&[0.5, 0.5], &[0.5, 0.5]).unwrap();
-        assert_relative_eq!(score, 1.0, epsilon = 1e-6);
+            // Verify score calculation for self-similarity
+            let score = cosine_similarity(&[0.5, 0.5], &[0.5, 0.5]).unwrap();
+            assert_relative_eq!(score, 1.0, epsilon = 1e-6);
+        });
     }
 
-    #[tokio::test]
-    async fn test_in_memory_retriever_nan_scores_sort_last() {
-        let documents = vec![
-            Document::new("nan1".to_string(), "nan".to_string())
-                .with_embedding(Embedding::from(vec![f32::NAN, 0.0])),
-            Document::new("hi".to_string(), "hi".to_string())
-                .with_embedding(Embedding::from(vec![1.0, 0.0])),
-            Document::new("nan2".to_string(), "neg nan".to_string())
-                .with_embedding(Embedding::from(vec![-f32::NAN, 0.0])),
-            Document::new("lo".to_string(), "lo".to_string())
-                .with_embedding(Embedding::from(vec![0.0, 1.0])),
-        ];
-        let retriever = InMemoryRetriever::new(documents);
-        let query = Embedding::from(vec![1.0, 0.0]);
-        let results = retriever.retrieve(&query, 4, SimilarityMetric::DotProduct).await.unwrap();
-        let ids: Vec<&str> = results.iter().map(|d| d.id.as_str()).collect();
-        assert_eq!(ids, vec!["hi", "lo", "nan1", "nan2"]);
+    #[test]
+    fn test_in_memory_retriever_nan_scores_sort_last() {
+        moirai_executor::block_on(async {
+            let documents = vec![
+                Document::new("nan1".to_string(), "nan".to_string())
+                    .with_embedding(Embedding::from(vec![f32::NAN, 0.0])),
+                Document::new("hi".to_string(), "hi".to_string())
+                    .with_embedding(Embedding::from(vec![1.0, 0.0])),
+                Document::new("nan2".to_string(), "neg nan".to_string())
+                    .with_embedding(Embedding::from(vec![-f32::NAN, 0.0])),
+                Document::new("lo".to_string(), "lo".to_string())
+                    .with_embedding(Embedding::from(vec![0.0, 1.0])),
+            ];
+            let retriever = InMemoryRetriever::new(documents);
+            let query = Embedding::from(vec![1.0, 0.0]);
+            let results =
+                retriever.retrieve(&query, 4, SimilarityMetric::DotProduct).await.unwrap();
+            let ids: Vec<&str> = results.iter().map(|d| d.id.as_str()).collect();
+            assert_eq!(ids, vec!["hi", "lo", "nan1", "nan2"]);
+        });
     }
 }

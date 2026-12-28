@@ -208,7 +208,6 @@ mod tests {
     use crate::core::wal::reader::{WalReader, WalReaderConfig};
     use crate::core::wal::writer::{WalWriter, WalWriterConfig};
     use tempfile::NamedTempFile;
-    use tokio;
 
     fn create_test_wal_with_records(records: Vec<LogRecord>) -> NamedTempFile {
         let temp_file = NamedTempFile::new().unwrap();
@@ -223,190 +222,202 @@ mod tests {
         temp_file
     }
 
-    #[tokio::test]
-    async fn test_analysis_empty_wal() {
-        let temp_file = create_test_wal_with_records(vec![]);
-        let config = WalReaderConfig::default();
-        let mut wal_reader = WalReader::new(temp_file.path(), config);
+    #[test]
+    fn test_analysis_empty_wal() {
+        moirai_executor::block_on(async {
+            let temp_file = create_test_wal_with_records(vec![]);
+            let config = WalReaderConfig::default();
+            let mut wal_reader = WalReader::new(temp_file.path(), config);
 
-        let mut analysis = AnalysisPhase::new(&mut wal_reader);
-        let result = analysis.analyze().await.unwrap();
+            let mut analysis = AnalysisPhase::new(&mut wal_reader);
+            let result = analysis.analyze().await.unwrap();
 
-        assert_eq!(result.transaction_table.len(), 0);
-        assert_eq!(result.dirty_page_table.len(), 0);
-        assert_eq!(result.redo_lsn, None);
-        assert_eq!(result.last_checkpoint_lsn, None);
-        assert!(!result.recovery_needed());
+            assert_eq!(result.transaction_table.len(), 0);
+            assert_eq!(result.dirty_page_table.len(), 0);
+            assert_eq!(result.redo_lsn, None);
+            assert_eq!(result.last_checkpoint_lsn, None);
+            assert!(!result.recovery_needed());
+        });
     }
 
-    #[tokio::test]
-    async fn test_analysis_simple_transaction() {
-        let tx_id = TransactionId(1);
-        let page_id = PageId(100);
-        let slot_id = SlotId(1);
+    #[test]
+    fn test_analysis_simple_transaction() {
+        moirai_executor::block_on(async {
+            let tx_id = TransactionId(1);
+            let page_id = PageId(100);
+            let slot_id = SlotId(1);
 
-        let records = vec![
-            LogRecord::BeginTransaction { lsn: 1, tx_id },
-            LogRecord::InsertRecord {
-                lsn: 2,
-                tx_id,
-                page_id,
-                slot_id,
-                record_data: vec![1, 2, 3],
-                prev_lsn: 1,
-            },
-            LogRecord::CommitTransaction { lsn: 3, tx_id, prev_lsn: 2 },
-        ];
+            let records = vec![
+                LogRecord::BeginTransaction { lsn: 1, tx_id },
+                LogRecord::InsertRecord {
+                    lsn: 2,
+                    tx_id,
+                    page_id,
+                    slot_id,
+                    record_data: vec![1, 2, 3],
+                    prev_lsn: 1,
+                },
+                LogRecord::CommitTransaction { lsn: 3, tx_id, prev_lsn: 2 },
+            ];
 
-        let temp_file = create_test_wal_with_records(records);
-        let config = WalReaderConfig::default();
-        let mut wal_reader = WalReader::new(temp_file.path(), config);
+            let temp_file = create_test_wal_with_records(records);
+            let config = WalReaderConfig::default();
+            let mut wal_reader = WalReader::new(temp_file.path(), config);
 
-        let mut analysis = AnalysisPhase::new(&mut wal_reader);
-        let result = analysis.analyze().await.unwrap();
+            let mut analysis = AnalysisPhase::new(&mut wal_reader);
+            let result = analysis.analyze().await.unwrap();
 
-        assert_eq!(result.transaction_table.len(), 1);
-        assert_eq!(result.dirty_page_table.len(), 1);
-        assert_eq!(result.redo_lsn, Some(2)); // LSN of the insert record
-        assert_eq!(result.records_processed, 3);
+            assert_eq!(result.transaction_table.len(), 1);
+            assert_eq!(result.dirty_page_table.len(), 1);
+            assert_eq!(result.redo_lsn, Some(2)); // LSN of the insert record
+            assert_eq!(result.records_processed, 3);
 
-        // Transaction should be committed
-        let tx_info = result.transaction_table.get(&tx_id).unwrap();
-        assert_eq!(tx_info.state, crate::core::recovery::types::TransactionState::Committed);
-        assert!(!tx_info.needs_undo());
+            // Transaction should be committed
+            let tx_info = result.transaction_table.get(&tx_id).unwrap();
+            assert_eq!(tx_info.state, crate::core::recovery::types::TransactionState::Committed);
+            assert!(!tx_info.needs_undo());
 
-        // Page should be in dirty page table
-        let page_info = result.dirty_page_table.get(&page_id).unwrap();
-        assert_eq!(page_info.recovery_lsn, 2);
+            // Page should be in dirty page table
+            let page_info = result.dirty_page_table.get(&page_id).unwrap();
+            assert_eq!(page_info.recovery_lsn, 2);
+        });
     }
 
-    #[tokio::test]
-    async fn test_analysis_active_transaction() {
-        let tx_id = TransactionId(1);
-        let page_id = PageId(100);
-        let slot_id = SlotId(1);
+    #[test]
+    fn test_analysis_active_transaction() {
+        moirai_executor::block_on(async {
+            let tx_id = TransactionId(1);
+            let page_id = PageId(100);
+            let slot_id = SlotId(1);
 
-        let records = vec![
-            LogRecord::BeginTransaction { lsn: 1, tx_id },
-            LogRecord::InsertRecord {
-                lsn: 2,
-                tx_id,
-                page_id,
-                slot_id,
-                record_data: vec![1, 2, 3],
-                prev_lsn: 1,
-            },
-            // No commit record - transaction is still active
-        ];
+            let records = vec![
+                LogRecord::BeginTransaction { lsn: 1, tx_id },
+                LogRecord::InsertRecord {
+                    lsn: 2,
+                    tx_id,
+                    page_id,
+                    slot_id,
+                    record_data: vec![1, 2, 3],
+                    prev_lsn: 1,
+                },
+                // No commit record - transaction is still active
+            ];
 
-        let temp_file = create_test_wal_with_records(records);
-        let config = WalReaderConfig::default();
-        let mut wal_reader = WalReader::new(temp_file.path(), config);
+            let temp_file = create_test_wal_with_records(records);
+            let config = WalReaderConfig::default();
+            let mut wal_reader = WalReader::new(temp_file.path(), config);
 
-        let mut analysis = AnalysisPhase::new(&mut wal_reader);
-        let result = analysis.analyze().await.unwrap();
+            let mut analysis = AnalysisPhase::new(&mut wal_reader);
+            let result = analysis.analyze().await.unwrap();
 
-        assert_eq!(result.active_transaction_count(), 1);
-        assert!(result.recovery_needed());
+            assert_eq!(result.active_transaction_count(), 1);
+            assert!(result.recovery_needed());
 
-        // Transaction should be active and need undo
-        let tx_info = result.transaction_table.get(&tx_id).unwrap();
-        assert_eq!(tx_info.state, crate::core::recovery::types::TransactionState::Active);
-        assert!(tx_info.needs_undo());
+            // Transaction should be active and need undo
+            let tx_info = result.transaction_table.get(&tx_id).unwrap();
+            assert_eq!(tx_info.state, crate::core::recovery::types::TransactionState::Active);
+            assert!(tx_info.needs_undo());
+        });
     }
 
-    #[tokio::test]
-    async fn test_analysis_with_checkpoint() {
-        let tx_id = TransactionId(1);
-        let page_id = PageId(100);
+    #[test]
+    fn test_analysis_with_checkpoint() {
+        moirai_executor::block_on(async {
+            let tx_id = TransactionId(1);
+            let page_id = PageId(100);
 
-        let active_transactions = vec![ActiveTransactionInfo { tx_id, last_lsn: 5 }];
+            let active_transactions = vec![ActiveTransactionInfo { tx_id, last_lsn: 5 }];
 
-        let dirty_pages = vec![DirtyPageInfo { page_id, recovery_lsn: 3 }];
+            let dirty_pages = vec![DirtyPageInfo { page_id, recovery_lsn: 3 }];
 
-        let records = vec![
-            LogRecord::CheckpointBegin { lsn: 10 },
-            LogRecord::CheckpointEnd { lsn: 11, active_transactions, dirty_pages },
-            LogRecord::UpdateRecord {
-                lsn: 12,
-                tx_id,
-                page_id,
-                slot_id: SlotId(1),
-                old_record_data: vec![1, 2],
-                new_record_data: vec![3, 4],
-                prev_lsn: 5,
-            },
-        ];
+            let records = vec![
+                LogRecord::CheckpointBegin { lsn: 10 },
+                LogRecord::CheckpointEnd { lsn: 11, active_transactions, dirty_pages },
+                LogRecord::UpdateRecord {
+                    lsn: 12,
+                    tx_id,
+                    page_id,
+                    slot_id: SlotId(1),
+                    old_record_data: vec![1, 2],
+                    new_record_data: vec![3, 4],
+                    prev_lsn: 5,
+                },
+            ];
 
-        let temp_file = create_test_wal_with_records(records);
-        let config = WalReaderConfig::default();
-        let mut wal_reader = WalReader::new(temp_file.path(), config);
+            let temp_file = create_test_wal_with_records(records);
+            let config = WalReaderConfig::default();
+            let mut wal_reader = WalReader::new(temp_file.path(), config);
 
-        let mut analysis = AnalysisPhase::new(&mut wal_reader);
-        let result = analysis.analyze().await.unwrap();
+            let mut analysis = AnalysisPhase::new(&mut wal_reader);
+            let result = analysis.analyze().await.unwrap();
 
-        assert_eq!(result.last_checkpoint_lsn, Some(11));
-        assert_eq!(result.transaction_table.len(), 1);
-        assert_eq!(result.dirty_page_table.len(), 1);
-        assert_eq!(result.redo_lsn, Some(3)); // From checkpoint dirty page info
+            assert_eq!(result.last_checkpoint_lsn, Some(11));
+            assert_eq!(result.transaction_table.len(), 1);
+            assert_eq!(result.dirty_page_table.len(), 1);
+            assert_eq!(result.redo_lsn, Some(3)); // From checkpoint dirty page info
 
-        // Transaction should be updated with new LSN
-        let tx_info = result.transaction_table.get(&tx_id).unwrap();
-        assert_eq!(tx_info.last_lsn, 12); // Updated by the UpdateRecord
+            // Transaction should be updated with new LSN
+            let tx_info = result.transaction_table.get(&tx_id).unwrap();
+            assert_eq!(tx_info.last_lsn, 12); // Updated by the UpdateRecord
+        });
     }
 
-    #[tokio::test]
-    async fn checkpoint_window_preserves_commits_and_the_earliest_dirty_record() {
-        let tx_id = TransactionId(7);
-        let other = TransactionId(8);
-        let page_id = PageId(42);
-        let log = create_test_wal_with_records(vec![
-            LogRecord::BeginTransaction { lsn: 1, tx_id },
-            LogRecord::CheckpointBegin { lsn: 2 },
-            LogRecord::CommitTransaction { lsn: 3, tx_id, prev_lsn: 1 },
-            LogRecord::BeginTransaction { lsn: 4, tx_id: other },
-            LogRecord::InsertRecord {
-                lsn: 5,
-                tx_id: other,
-                page_id,
-                slot_id: SlotId(1),
-                record_data: vec![1],
-                prev_lsn: 4,
-            },
-            LogRecord::CheckpointEnd {
-                lsn: 6,
-                active_transactions: vec![ActiveTransactionInfo { tx_id, last_lsn: 1 }],
-                dirty_pages: vec![],
-            },
-            LogRecord::CheckpointBegin { lsn: 7 },
-        ]);
-        let mut reader = WalReader::with_defaults(log.path());
-        let result = AnalysisPhase::new(&mut reader).analyze().await.unwrap();
-        assert_eq!(result.last_checkpoint_lsn, Some(6));
-        assert_eq!(result.records_processed, 6);
-        assert!(!result.transaction_table.get(&tx_id).unwrap().needs_undo());
-        assert_eq!(result.active_transaction_count(), 1);
-        assert_eq!(result.transaction_table.get(&other).unwrap().last_lsn, 5);
-        assert_eq!(result.redo_lsn, Some(5));
+    #[test]
+    fn checkpoint_window_preserves_commits_and_the_earliest_dirty_record() {
+        moirai_executor::block_on(async {
+            let tx_id = TransactionId(7);
+            let other = TransactionId(8);
+            let page_id = PageId(42);
+            let log = create_test_wal_with_records(vec![
+                LogRecord::BeginTransaction { lsn: 1, tx_id },
+                LogRecord::CheckpointBegin { lsn: 2 },
+                LogRecord::CommitTransaction { lsn: 3, tx_id, prev_lsn: 1 },
+                LogRecord::BeginTransaction { lsn: 4, tx_id: other },
+                LogRecord::InsertRecord {
+                    lsn: 5,
+                    tx_id: other,
+                    page_id,
+                    slot_id: SlotId(1),
+                    record_data: vec![1],
+                    prev_lsn: 4,
+                },
+                LogRecord::CheckpointEnd {
+                    lsn: 6,
+                    active_transactions: vec![ActiveTransactionInfo { tx_id, last_lsn: 1 }],
+                    dirty_pages: vec![],
+                },
+                LogRecord::CheckpointBegin { lsn: 7 },
+            ]);
+            let mut reader = WalReader::with_defaults(log.path());
+            let result = AnalysisPhase::new(&mut reader).analyze().await.unwrap();
+            assert_eq!(result.last_checkpoint_lsn, Some(6));
+            assert_eq!(result.records_processed, 6);
+            assert!(!result.transaction_table.get(&tx_id).unwrap().needs_undo());
+            assert_eq!(result.active_transaction_count(), 1);
+            assert_eq!(result.transaction_table.get(&other).unwrap().last_lsn, 5);
+            assert_eq!(result.redo_lsn, Some(5));
+        });
     }
 
-    #[tokio::test]
-    async fn interrupted_checkpoint_retains_the_last_complete_recovery_boundary() {
-        let page_id = PageId(42);
-        let tx_id = TransactionId(7);
-        let log = create_test_wal_with_records(vec![
-            LogRecord::CheckpointBegin { lsn: 10 },
-            LogRecord::CheckpointEnd {
-                lsn: 11,
-                active_transactions: vec![ActiveTransactionInfo { tx_id, last_lsn: 4 }],
-                dirty_pages: vec![DirtyPageInfo { page_id, recovery_lsn: 3 }],
-            },
-            LogRecord::CheckpointBegin { lsn: 12 },
-        ]);
-        let mut reader = WalReader::with_defaults(log.path());
-        let result = AnalysisPhase::new(&mut reader).analyze().await.unwrap();
-        assert_eq!(result.last_checkpoint_lsn, Some(11));
-        assert_eq!(result.redo_lsn, Some(3));
-        assert_eq!(result.transaction_table.get(&tx_id).unwrap().last_lsn, 4);
+    #[test]
+    fn interrupted_checkpoint_retains_the_last_complete_recovery_boundary() {
+        moirai_executor::block_on(async {
+            let page_id = PageId(42);
+            let tx_id = TransactionId(7);
+            let log = create_test_wal_with_records(vec![
+                LogRecord::CheckpointBegin { lsn: 10 },
+                LogRecord::CheckpointEnd {
+                    lsn: 11,
+                    active_transactions: vec![ActiveTransactionInfo { tx_id, last_lsn: 4 }],
+                    dirty_pages: vec![DirtyPageInfo { page_id, recovery_lsn: 3 }],
+                },
+                LogRecord::CheckpointBegin { lsn: 12 },
+            ]);
+            let mut reader = WalReader::with_defaults(log.path());
+            let result = AnalysisPhase::new(&mut reader).analyze().await.unwrap();
+            assert_eq!(result.last_checkpoint_lsn, Some(11));
+            assert_eq!(result.redo_lsn, Some(3));
+            assert_eq!(result.transaction_table.get(&tx_id).unwrap().last_lsn, 4);
+        });
     }
 }

@@ -391,120 +391,138 @@ mod tests {
     use super::*;
     use crate::core::rag::document::Document;
 
-    #[tokio::test]
-    async fn test_semantic_embedder() {
-        let embedder = SemanticEmbedder::new(30);
-        let doc = Document::new(
+    #[test]
+    fn test_semantic_embedder() {
+        moirai_executor::block_on(async {
+            let embedder = SemanticEmbedder::new(30);
+            let doc = Document::new(
             "test".to_string(),
             "This is a sample document about technology and innovation. Dr. Smith works at the university.".to_string()
         );
 
-        let embedding = embedder.embed_document(&doc).await.unwrap();
-        assert_eq!(embedding.vector.len(), 30);
+            let embedding = embedder.embed_document(&doc).await.unwrap();
+            assert_eq!(embedding.vector.len(), 30);
 
-        // Should have some non-zero values
-        let has_features = embedding.vector.iter().any(|&x| x > 0.0);
-        assert!(has_features, "Should extract some features");
+            // Should have some non-zero values
+            let has_features = embedding.vector.iter().any(|&x| x > 0.0);
+            assert!(has_features, "Should extract some features");
+        });
     }
 
-    #[tokio::test]
-    async fn test_named_entity_extractor() {
-        let extractor = NamedEntityExtractor::new();
-        let features = extractor.extract_features("Dr. Smith works at the university in the city.");
+    #[test]
+    fn test_named_entity_extractor() {
+        moirai_executor::block_on(async {
+            let extractor = NamedEntityExtractor::new();
+            let features =
+                extractor.extract_features("Dr. Smith works at the university in the city.");
 
-        assert!(!features.is_empty());
-        assert!(features.iter().any(|&x| x > 0.0), "Should detect entities");
+            assert!(!features.is_empty());
+            assert!(features.iter().any(|&x| x > 0.0), "Should detect entities");
+        });
     }
 
-    #[tokio::test]
-    async fn test_content_feature_extractor() {
-        let extractor = ContentFeatureExtractor;
-        let features = extractor.extract_features(
-            "This is a test. It has multiple sentences. Each sentence ends with a period.",
-        );
+    #[test]
+    fn test_content_feature_extractor() {
+        moirai_executor::block_on(async {
+            let extractor = ContentFeatureExtractor;
+            let features = extractor.extract_features(
+                "This is a test. It has multiple sentences. Each sentence ends with a period.",
+            );
 
-        assert_eq!(features.len(), 6);
-        assert!(
-            features.iter().all(|&x| (0.0..=1.0).contains(&x)),
-            "Features should be normalized"
-        );
+            assert_eq!(features.len(), 6);
+            assert!(
+                features.iter().all(|&x| (0.0..=1.0).contains(&x)),
+                "Features should be normalized"
+            );
+        });
     }
 
-    #[tokio::test]
-    async fn test_tfidf_embedder() {
-        let docs = vec![
-            Document::new("1".to_string(), "apple banana cherry".to_string()),
-            Document::new("2".to_string(), "banana cherry date".to_string()),
-            Document::new("3".to_string(), "cherry date elderberry".to_string()),
-        ];
+    #[test]
+    fn test_tfidf_embedder() {
+        moirai_executor::block_on(async {
+            let docs = vec![
+                Document::new("1".to_string(), "apple banana cherry".to_string()),
+                Document::new("2".to_string(), "banana cherry date".to_string()),
+                Document::new("3".to_string(), "cherry date elderberry".to_string()),
+            ];
 
-        let embedder = TfIdfEmbedder::new(&docs);
-        let embedding = embedder.embed_document(&docs[0]).await.unwrap();
+            let embedder = TfIdfEmbedder::new(&docs);
+            let embedding = embedder.embed_document(&docs[0]).await.unwrap();
 
-        assert!(!embedding.vector.is_empty());
+            assert!(!embedding.vector.is_empty());
 
-        // Check that the embedding is normalized
-        let magnitude: f32 = embedding.vector.iter().map(|x| x * x).sum::<f32>().sqrt();
-        assert!((magnitude - 1.0).abs() < 0.01, "Embedding should be normalized");
+            // Check that the embedding is normalized
+            let magnitude: f32 = embedding.vector.iter().map(|x| x * x).sum::<f32>().sqrt();
+            assert!((magnitude - 1.0).abs() < 0.01, "Embedding should be normalized");
+        });
     }
 
-    #[tokio::test]
-    async fn test_mock_embedding_model_single_document() {
-        let model = MockEmbeddingModel { dimension: 3, fixed_embedding_value: Some(0.5) };
-        let doc = Document::new("id1".to_string(), "Test content".to_string());
-        let embedding = model.embed_document(&doc).await.unwrap();
-        assert_eq!(embedding.vector, vec![0.5, 0.5, 0.5]);
-        assert_eq!(embedding.vector.len(), 3);
+    #[test]
+    fn test_mock_embedding_model_single_document() {
+        moirai_executor::block_on(async {
+            let model = MockEmbeddingModel { dimension: 3, fixed_embedding_value: Some(0.5) };
+            let doc = Document::new("id1".to_string(), "Test content".to_string());
+            let embedding = model.embed_document(&doc).await.unwrap();
+            assert_eq!(embedding.vector, vec![0.5, 0.5, 0.5]);
+            assert_eq!(embedding.vector.len(), 3);
+        });
     }
 
-    #[tokio::test]
-    async fn test_mock_embedding_model_batch_documents() {
-        let model = MockEmbeddingModel { dimension: 2, fixed_embedding_value: None };
-        let docs = vec![
-            Document::new("id1".to_string(), "Short".to_string()), // len 5 -> 0.05
-            Document::new("id2".to_string(), "Longer content".to_string()), // len 14 -> 0.14
-        ];
-        let embeddings = model.embed_documents(&docs).await.unwrap();
-        assert_eq!(embeddings.len(), 2);
-        assert_eq!(embeddings[0].vector, vec![0.05, 0.05]);
-        assert_eq!(embeddings[1].vector, vec![0.14, 0.14]);
+    #[test]
+    fn test_mock_embedding_model_batch_documents() {
+        moirai_executor::block_on(async {
+            let model = MockEmbeddingModel { dimension: 2, fixed_embedding_value: None };
+            let docs = vec![
+                Document::new("id1".to_string(), "Short".to_string()), // len 5 -> 0.05
+                Document::new("id2".to_string(), "Longer content".to_string()), // len 14 -> 0.14
+            ];
+            let embeddings = model.embed_documents(&docs).await.unwrap();
+            assert_eq!(embeddings.len(), 2);
+            assert_eq!(embeddings[0].vector, vec![0.05, 0.05]);
+            assert_eq!(embeddings[1].vector, vec![0.14, 0.14]);
+        });
     }
 
-    #[tokio::test]
-    async fn test_mock_embedding_model_default_batch_via_single() {
-        struct TestModel {
-            dimension: usize,
-        }
-        #[async_trait]
-        impl EmbeddingModel for TestModel {
-            fn embedding_dimension(&self) -> usize {
-                self.dimension
+    #[test]
+    fn test_mock_embedding_model_default_batch_via_single() {
+        moirai_executor::block_on(async {
+            struct TestModel {
+                dimension: usize,
             }
-
-            async fn embed(&self, text: &str) -> Result<Embedding, OxidbError> {
-                // Simple test implementation: use text length as basis for embedding
-                let hash_value = text.len() % 10;
-                Ok(Embedding::from(vec![hash_value as f32; self.dimension]))
-            }
-
-            async fn embed_document(&self, document: &Document) -> Result<Embedding, OxidbError> {
-                Ok(Embedding::from(vec![
-                    (document.id.chars().last().unwrap_or('0').to_digit(10).unwrap_or(0) % 10)
-                        as f32;
+            #[async_trait]
+            impl EmbeddingModel for TestModel {
+                fn embedding_dimension(&self) -> usize {
                     self.dimension
-                ]))
-            }
-        }
+                }
 
-        let model = TestModel { dimension: 1 };
-        let docs = vec![
-            Document::new("doc1".to_string(), "".to_string()),
-            Document::new("doc2".to_string(), "".to_string()),
-        ];
-        // This test relies on the default implementation of embed_documents
-        let embeddings = model.embed_documents(&docs).await.unwrap();
-        assert_eq!(embeddings.len(), 2);
-        assert_eq!(embeddings[0].vector, vec![1.0]);
-        assert_eq!(embeddings[1].vector, vec![2.0]);
+                async fn embed(&self, text: &str) -> Result<Embedding, OxidbError> {
+                    // Simple test implementation: use text length as basis for embedding
+                    let hash_value = text.len() % 10;
+                    Ok(Embedding::from(vec![hash_value as f32; self.dimension]))
+                }
+
+                async fn embed_document(
+                    &self,
+                    document: &Document,
+                ) -> Result<Embedding, OxidbError> {
+                    Ok(Embedding::from(vec![
+                        (document.id.chars().last().unwrap_or('0').to_digit(10).unwrap_or(0) % 10)
+                            as f32;
+                        self.dimension
+                    ]))
+                }
+            }
+
+            let model = TestModel { dimension: 1 };
+            let docs = vec![
+                Document::new("doc1".to_string(), "".to_string()),
+                Document::new("doc2".to_string(), "".to_string()),
+            ];
+            // This test relies on the default implementation of embed_documents
+            let embeddings = model.embed_documents(&docs).await.unwrap();
+            assert_eq!(embeddings.len(), 2);
+            assert_eq!(embeddings[0].vector, vec![1.0]);
+            assert_eq!(embeddings[1].vector, vec![2.0]);
+        });
     }
 }

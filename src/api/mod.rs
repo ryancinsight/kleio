@@ -7,7 +7,7 @@ mod async_connection;
 mod connection;
 pub mod types;
 
-pub use async_connection::AsyncConnection;
+pub use async_connection::{AsyncConnection, AsyncSnapshotReader};
 pub use connection::{
     CheckpointReceipt, CommittedSnapshot, Connection, DecimalIndexSnapshot, LegacyMigrationReceipt,
     SnapshotReader, VendorMigrationReceipt,

@@ -384,82 +384,84 @@ impl GraphRAGEngine for SpyGraphEngine {
     }
 }
 
-#[tokio::test]
-async fn issue_144_rag_hybrid_respects_config_scores_and_paths() {
-    let seen = Arc::new(Mutex::new(Vec::new()));
-    let node = |id, content: &str, v: Vec<f32>| KnowledgeNode {
-        id,
-        node_type: "doc".into(),
-        content: content.into(),
-        embedding: Some(Embedding { vector: v }),
-        metadata: HashMap::new(),
-    };
-    let graph = Arc::new(SpyGraphEngine {
-        seen: seen.clone(),
-        docs: vec![node(10, "g10", vec![1.0, 0.0]), node(20, "g20", vec![0.0, 1.0])],
-        paths: vec![
-            ReasoningPath {
-                nodes: vec![1, 10],
-                edges: vec![],
-                score: 0.9,
-                description: "p10".into(),
+#[test]
+fn issue_144_rag_hybrid_respects_config_scores_and_paths() {
+    moirai_executor::block_on(async {
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let node = |id, content: &str, v: Vec<f32>| KnowledgeNode {
+            id,
+            node_type: "doc".into(),
+            content: content.into(),
+            embedding: Some(Embedding { vector: v }),
+            metadata: HashMap::new(),
+        };
+        let graph = Arc::new(SpyGraphEngine {
+            seen: seen.clone(),
+            docs: vec![node(10, "g10", vec![1.0, 0.0]), node(20, "g20", vec![0.0, 1.0])],
+            paths: vec![
+                ReasoningPath {
+                    nodes: vec![1, 10],
+                    edges: vec![],
+                    score: 0.9,
+                    description: "p10".into(),
+                },
+                ReasoningPath {
+                    nodes: vec![2, 20],
+                    edges: vec![],
+                    score: 0.5,
+                    description: "p20".into(),
+                },
+            ],
+            scores: vec![0.8, 0.7],
+        });
+        let retriever = Arc::new(StaticRetriever(vec![
+            Document::new("v_low".into(), "low".into())
+                .with_embedding(Embedding { vector: vec![0.0, 1.0] }),
+            Document::new("v_hi".into(), "hi".into())
+                .with_embedding(Embedding { vector: vec![1.0, 0.0] }),
+        ]));
+        let mut engine = HybridRAGEngine::new(
+            retriever,
+            graph,
+            Arc::new(ConstEmbedder(vec![1.0, 0.0])),
+            HybridRAGConfig {
+                max_vector_results: 15,
+                max_graph_depth: 2,
+                min_similarity: 0.5,
+                enable_graph_expansion: true,
+                enable_vector_filtering: true,
+                ..HybridRAGConfig::default()
             },
-            ReasoningPath {
-                nodes: vec![2, 20],
-                edges: vec![],
-                score: 0.5,
-                description: "p20".into(),
-            },
-        ],
-        scores: vec![0.8, 0.7],
-    });
-    let retriever = Arc::new(StaticRetriever(vec![
-        Document::new("v_low".into(), "low".into())
-            .with_embedding(Embedding { vector: vec![0.0, 1.0] }),
-        Document::new("v_hi".into(), "hi".into())
-            .with_embedding(Embedding { vector: vec![1.0, 0.0] }),
-    ]));
-    let mut engine = HybridRAGEngine::new(
-        retriever,
-        graph,
-        Arc::new(ConstEmbedder(vec![1.0, 0.0])),
-        HybridRAGConfig {
-            max_vector_results: 15,
-            max_graph_depth: 2,
-            min_similarity: 0.5,
-            enable_graph_expansion: true,
-            enable_vector_filtering: true,
-            ..HybridRAGConfig::default()
-        },
-    );
-    let results = engine.query("q", None).await.unwrap();
-    assert_eq!(*seen.lock().unwrap(), vec![15]);
-    let ids: Vec<_> = results.iter().map(|r| r.document.id.as_str()).collect();
-    assert!(
-        ids.contains(&"v_hi")
-            && ids.contains(&"10")
-            && !ids.contains(&"v_low")
-            && !ids.contains(&"20")
-    );
-    assert!(
-        (results.iter().find(|r| r.document.id == "v_hi").unwrap().vector_score.unwrap() - 1.0)
-            .abs()
-            < 1e-5
-    );
-    let g10 = results.iter().find(|r| r.document.id == "10").unwrap();
-    assert_eq!(g10.graph_path.as_deref(), Some(&["1".to_string(), "10".to_string()][..]));
-    assert!(!g10.related_entities.contains(&"g20".to_string()));
+        );
+        let results = engine.query("q", None).await.unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![15]);
+        let ids: Vec<_> = results.iter().map(|r| r.document.id.as_str()).collect();
+        assert!(
+            ids.contains(&"v_hi")
+                && ids.contains(&"10")
+                && !ids.contains(&"v_low")
+                && !ids.contains(&"20")
+        );
+        assert!(
+            (results.iter().find(|r| r.document.id == "v_hi").unwrap().vector_score.unwrap() - 1.0)
+                .abs()
+                < 1e-5
+        );
+        let g10 = results.iter().find(|r| r.document.id == "10").unwrap();
+        assert_eq!(g10.graph_path.as_deref(), Some(&["1".to_string(), "10".to_string()][..]));
+        assert!(!g10.related_entities.contains(&"g20".to_string()));
 
-    let mut cfg = engine.config().clone();
-    cfg.enable_graph_expansion = false;
-    cfg.enable_vector_filtering = false;
-    engine.set_config(cfg.clone());
-    let vec_only = engine.query("q", None).await.unwrap();
-    assert_eq!(seen.lock().unwrap().len(), 1);
-    assert_eq!(vec_only.len(), 1);
-    cfg.enable_graph_expansion = true;
-    engine.set_config(cfg);
-    assert!(engine.query("q", None).await.unwrap().iter().any(|r| r.document.id == "20"));
+        let mut cfg = engine.config().clone();
+        cfg.enable_graph_expansion = false;
+        cfg.enable_vector_filtering = false;
+        engine.set_config(cfg.clone());
+        let vec_only = engine.query("q", None).await.unwrap();
+        assert_eq!(seen.lock().unwrap().len(), 1);
+        assert_eq!(vec_only.len(), 1);
+        cfg.enable_graph_expansion = true;
+        engine.set_config(cfg);
+        assert!(engine.query("q", None).await.unwrap().iter().any(|r| r.document.id == "20"));
+    });
 }
 
 #[test]
