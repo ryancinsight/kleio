@@ -1435,7 +1435,6 @@ dependencies = [
  "serde_json",
  "serde_with",
  "tempfile",
- "tokio",
  "toml",
  "uuid",
  "wasm-bindgen",
