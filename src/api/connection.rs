@@ -11,6 +11,8 @@ pub use vendor_import::VendorMigrationReceipt;
 mod committed_snapshot;
 mod profile_admission;
 #[cfg(test)]
+mod savepoint_recovery;
+#[cfg(test)]
 mod vacuum_tests;
 pub use committed_snapshot::CommittedSnapshot;
 pub use migration::LegacyMigrationReceipt;

@@ -10,6 +10,7 @@ on:
       - "rust-toolchain.toml"
       - "examples/vendor_logical_import.rs"
       - "tests/fixtures/logical-migration/v1/**"
+      - "tests/fixtures/savepoint-205/**"
       - ".github/workflows/logical-migration-oracle.yml"
   pull_request:
     paths:
@@ -19,6 +20,7 @@ on:
       - "rust-toolchain.toml"
       - "examples/vendor_logical_import.rs"
       - "tests/fixtures/logical-migration/v1/**"
+      - "tests/fixtures/savepoint-205/**"
       - ".github/workflows/logical-migration-oracle.yml"
 
 permissions:
@@ -84,6 +86,9 @@ jobs:
           if [[ "$ready" != true ]]; then docker logs "$DATABASE"; exit 1; fi
           printf 'SELECT VERSION();\n' | "${client[@]}"
           if [[ "$VENDOR" == postgresql ]]; then
+            fixture=../../savepoint-205
+            "${client[@]}" -A -t -F $'\t' < "$fixture/trace.sql" > savepoints.tsv
+            diff -u "$fixture/rows.tsv" savepoints.tsv
             "${client[@]}" < source.sql
             "${client[@]}" -A -t -F $'\t' < postgresql-query.sql > projection.tsv
           else

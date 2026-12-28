@@ -1,0 +1,38 @@
+name: Savepoint release comparison
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "src/core/query/executor/savepoints.rs"
+      - "tests/savepoint_cost_205.rs"
+      - "tests/support/compare_savepoints.py"
+      - ".github/workflows/savepoint-cost.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    name: Savepoints (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 25
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15, windows-2022]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: control
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        working-directory: candidate
+        run: rustup toolchain install
+      - name: Compare creation, compensation and allocation requests
+        run: python3 candidate/tests/support/compare_savepoints.py control candidate
