@@ -52,12 +52,8 @@ pub(crate) fn record_before_image<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sy
     if executor.savepoints.is_empty() {
         return Ok(());
     }
-    let committed: HashSet<u64> = executor
-        .transaction_manager
-        .get_committed_tx_ids_snapshot()
-        .into_iter()
-        .map(|id| id.0)
-        .collect();
+    let committed: HashSet<u64> =
+        executor.transaction_manager.committed_tx_ids().iter().map(|id| id.0).collect();
     let snap = executor.transaction_manager.current_active_transaction_id().map_or(0, |id| id.0);
     let key_vec = key.to_vec();
     let old = executor
@@ -123,6 +119,10 @@ pub(crate) fn try_execute_tx_control<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send +
     executor: &mut QueryExecutor<S>,
     sql: &str,
 ) -> Result<Option<ExecutionResult>, OxidbError> {
+    // This entry point runs before execute_command, even for reads and retries.
+    if executor.poisoned {
+        return Err(OxidbError::Storage("authority outcome uncertain; reopen".into()));
+    }
     let ctrl = parse_tx_control(sql)?;
     if executor.tx_aborted {
         match ctrl {
@@ -156,8 +156,8 @@ pub(crate) fn try_execute_tx_control<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send +
 
 fn active_explicit_tx<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
     executor: &QueryExecutor<S>,
-) -> Result<(Transaction, HashSet<u64>), OxidbError> {
-    let tx = executor
+) -> Result<Transaction, OxidbError> {
+    executor
         .transaction_manager
         .get_active_transaction()
         .filter(|t| t.id.0 != 0)
@@ -166,14 +166,7 @@ fn active_explicit_tx<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static
             OxidbError::Transaction(
                 "SAVEPOINT commands can only be used in an active transaction block".into(),
             )
-        })?;
-    let committed: HashSet<u64> = executor
-        .transaction_manager
-        .get_committed_tx_ids_snapshot()
-        .into_iter()
-        .map(|id| id.0)
-        .collect();
-    Ok((tx, committed))
+        })
 }
 
 fn create_savepoint<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
@@ -207,35 +200,44 @@ fn rollback_to_savepoint<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'sta
     executor: &mut QueryExecutor<S>,
     name: &str,
 ) -> Result<(), OxidbError> {
-    let (tx, committed) = active_explicit_tx(executor)?;
+    let tx = active_explicit_tx(executor)?;
     let Some(pos) = executor.savepoints.iter().rposition(|sp| sp.name.eq_ignore_ascii_case(name))
     else {
         return Err(OxidbError::Transaction(format!("Savepoint '{name}' does not exist")));
     };
     let undo_pos = executor.savepoints[pos].undo_pos;
-    let auto_increment = executor.savepoints[pos].auto_increment.clone();
-    let delta: Vec<(Vec<u8>, Option<Vec<u8>>)> =
-        executor.savepoint_undo.drain(undo_pos..).collect();
-    // Compensating puts/deletes in reverse order under the same active tx ID
-    // keep physical WAL recovery 100% consistent without altering WAL formats.
-    for (key, prev) in delta.into_iter().rev() {
+    // A younger marker could point past the shortened log, or incorrectly
+    // clear the abort after only part of this rollback. Allow this target
+    // and its ancestors only, including when optional 25P02 mode is off.
+    executor.savepoints.truncate(pos + 1);
+    executor.tx_aborted = true;
+    executor.index_cache_valid = false;
+    let mut committed = None;
+    while executor.savepoint_undo.len() > undo_pos {
+        // Both failures precede mutation. Leave the next entry in place.
         let lsn = executor.log_manager.allocate_physical::<false>()?;
         let mut store = executor
             .store
             .write()
             .map_err(|e| OxidbError::LockTimeout(format!("store write: {e}")))?;
+
+        // The store takes ownership of PUT buffers. Once handed off, an
+        // error may follow a complete WAL append. Only reopen can resolve
+        // that outcome. Never reissue a write or decision on this handle.
+        executor.poisoned = true;
+        let (key, prev) = executor.savepoint_undo.pop().expect("nonempty undo suffix");
         match prev {
             Some(val) => store.put(key, val, &tx, lsn)?,
             None => {
-                store.delete(&key, &tx, lsn, &committed)?;
+                let ids = committed.get_or_insert_with(|| {
+                    executor.transaction_manager.committed_tx_ids().iter().map(|id| id.0).collect()
+                });
+                store.delete(&key, &tx, lsn, ids)?;
             }
         }
+        executor.poisoned = false;
     }
-    // Secondary index cache may contain rolled-back entries; fall back to
-    // authoritative prefix scans until the next clean rebuild/reopen.
-    executor.index_cache_valid = false;
-    executor.auto_increment_state = auto_increment;
-    executor.savepoints.truncate(pos + 1); // Keep target savepoint per SQL standard
+    executor.auto_increment_state.clone_from(&executor.savepoints[pos].auto_increment);
     executor.tx_aborted = false;
     Ok(())
 }

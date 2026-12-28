@@ -25,6 +25,11 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
             }
             command => command,
         };
+        // Bind first so a deferred SQL ROLLBACK is recognized here.
+        // Connection::commit and pre-parsed commands bypass SQL interception.
+        if self.tx_aborted && !matches!(command, Command::RollbackTransaction) {
+            return Err(super::savepoints::aborted_tx_error());
+        }
         command.validate_select_execution(self.decimal_profile)?;
         if !self.decimal_profile && contains_sql_decimal(&command) {
             return Err(OxidbError::NotImplemented {
