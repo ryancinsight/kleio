@@ -78,3 +78,16 @@ fn delta_cost() {
     // A coarse tripwire for quadratic growth, not a throughput SLA.
     assert!(large <= small * 12 + 500_000);
 }
+
+#[test]
+fn warmed_plain_marker_only_allocates_its_name() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Connection::open_sql_transactional(dir.path()).unwrap();
+    db.begin_transaction().unwrap();
+    db.execute("SAVEPOINT warm").unwrap();
+    db.execute("RELEASE warm").unwrap();
+    // Spare stack capacity and no sequence metadata in this fixture.
+    let (_, calls, bytes) = sample(&mut db, "SAVEPOINT sample_42");
+    assert_eq!((calls, bytes), (1, "sample_42".len()));
+    db.rollback().unwrap();
+}

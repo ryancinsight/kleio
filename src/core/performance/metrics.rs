@@ -129,27 +129,33 @@ impl QueryMetrics {
 
         // Track by query type
         let query_type = self.extract_query_type(query);
-        self.execution_times_by_type.entry(query_type).or_default().push(duration);
+        if let Some(times) = self.execution_times_by_type.get_mut(query_type) {
+            times.push(duration);
+        } else {
+            self.execution_times_by_type.entry(query_type.to_owned()).or_default().push(duration);
+        }
     }
 
-    /// Extract query type from SQL string
-    fn extract_query_type(&self, query: &str) -> String {
-        let trimmed = query.trim().to_uppercase();
-        if trimmed.starts_with("SELECT") {
-            "SELECT".to_string()
-        } else if trimmed.starts_with("INSERT") {
-            "INSERT".to_string()
-        } else if trimmed.starts_with("UPDATE") {
-            "UPDATE".to_string()
-        } else if trimmed.starts_with("DELETE") {
-            "DELETE".to_string()
-        } else if trimmed.starts_with("CREATE") {
-            "CREATE".to_string()
-        } else if trimmed.starts_with("DROP") {
-            "DROP".to_string()
+    /// Preserve the existing prefix categories without allocating an uppercase
+    /// copy of the statement or a new key on every measured savepoint.
+    fn extract_query_type(&self, query: &str) -> &'static str {
+        const TYPES: [&str; 6] = ["SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "DROP"];
+        let trimmed = query.trim_start();
+        // Unicode case conversion can expand a character. Only the first
+        // six characters can contribute to any of the recognized prefixes.
+        let upper;
+        let prefix = if trimmed.as_bytes().iter().take(6).all(u8::is_ascii) {
+            trimmed
         } else {
-            "OTHER".to_string()
-        }
+            upper = trimmed.chars().take(6).flat_map(char::to_uppercase).collect::<String>();
+            &upper
+        };
+        TYPES
+            .into_iter()
+            .find(|kind| {
+                prefix.get(..kind.len()).is_some_and(|text| text.eq_ignore_ascii_case(kind))
+            })
+            .unwrap_or("OTHER")
     }
 }
 
@@ -281,6 +287,10 @@ mod tests {
     #[test]
     fn test_query_type_extraction() {
         let metrics = QueryMetrics::new();
+        assert_eq!(metrics.extract_query_type("   sElEct é"), "SELECT");
+        assert_eq!(metrics.extract_query_type("ſelect"), "SELECT");
+        assert_eq!(metrics.extract_query_type("drop"), "DROP");
+        assert_eq!(metrics.extract_query_type("SAVEPOINT a"), "OTHER");
         assert_eq!(metrics.extract_query_type("SELECT * FROM users"), "SELECT");
         assert_eq!(metrics.extract_query_type("INSERT INTO users VALUES (1)"), "INSERT");
         assert_eq!(metrics.extract_query_type("UPDATE users SET name = 'test'"), "UPDATE");

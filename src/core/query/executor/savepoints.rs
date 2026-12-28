@@ -72,7 +72,29 @@ enum TxControl {
     PlainRollback,
 }
 
+/// Recognize just SAVEPOINT followed by one unquoted lexer word. Keep
+/// comments, quotes, malformed input and every other command on the lexer.
+fn simple_savepoint(sql: &str) -> Option<&str> {
+    let (keyword, rest) = sql.trim_start().split_at_checked("SAVEPOINT".len())?;
+    if !keyword.eq_ignore_ascii_case("SAVEPOINT") || !rest.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let rest = rest.trim();
+    let name = rest.strip_suffix(';').map_or(rest, str::trim_end);
+    let (first, tail) = name.as_bytes().split_first()?;
+    if (*first == b'_' || first.is_ascii_alphabetic())
+        && tail.iter().all(|b| *b == b'_' || b.is_ascii_alphanumeric())
+    {
+        Some(name)
+    } else {
+        None
+    }
+}
+
 fn parse_tx_control(sql: &str) -> Result<Option<TxControl>, OxidbError> {
+    if let Some(name) = simple_savepoint(sql) {
+        return Ok(Some(TxControl::Savepoint(name.to_owned())));
+    }
     let Ok(tokens) = tokenize(sql) else {
         return Ok(None);
     };
@@ -156,17 +178,12 @@ pub(crate) fn try_execute_tx_control<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send +
 
 fn active_explicit_tx<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
     executor: &QueryExecutor<S>,
-) -> Result<Transaction, OxidbError> {
-    executor
-        .transaction_manager
-        .get_active_transaction()
-        .filter(|t| t.id.0 != 0)
-        .map(Transaction::clone_for_store)
-        .ok_or_else(|| {
-            OxidbError::Transaction(
-                "SAVEPOINT commands can only be used in an active transaction block".into(),
-            )
-        })
+) -> Result<&Transaction, OxidbError> {
+    executor.transaction_manager.get_active_transaction().filter(|t| t.id.0 != 0).ok_or_else(|| {
+        OxidbError::Transaction(
+            "SAVEPOINT commands can only be used in an active transaction block".into(),
+        )
+    })
 }
 
 fn create_savepoint<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
@@ -200,7 +217,7 @@ fn rollback_to_savepoint<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'sta
     executor: &mut QueryExecutor<S>,
     name: &str,
 ) -> Result<(), OxidbError> {
-    let tx = active_explicit_tx(executor)?;
+    let tx = active_explicit_tx(executor)?.clone_for_store();
     let Some(pos) = executor.savepoints.iter().rposition(|sp| sp.name.eq_ignore_ascii_case(name))
     else {
         return Err(OxidbError::Transaction(format!("Savepoint '{name}' does not exist")));
@@ -240,4 +257,37 @@ fn rollback_to_savepoint<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'sta
     executor.auto_increment_state.clone_from(&executor.savepoints[pos].auto_increment);
     executor.tx_aborted = false;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn simple_markers_match_lexer_identifiers() {
+        for sql in ["SAVEPOINT x", " SaVePoInT _a9 ; ", "savepoint\tAbC_2", "SAVEPOINT x;"] {
+            let name = simple_savepoint(sql).unwrap();
+            let tokens = tokenize(sql).unwrap();
+            assert!(tokens[0].is_kw("SAVEPOINT"));
+            assert_eq!(tokens[1].tok, Tok::Word(name.to_owned()));
+        }
+        for sql in [
+            "SAVEPOINT",
+            "SAVEPOINTx",
+            "SAVEPOINT 1x",
+            "SAVEPOINT a b",
+            "SAVEPOINT a; COMMIT",
+            "SAVEPOINT a--x",
+            "SAVEPOINT /*c*/ n",
+            "SAVEPOINT \"a b\"",
+            "SAVEPOINT a$1",
+            "SAVEPOINT é",
+            "SAVEPOINé",
+        ] {
+            assert_eq!(simple_savepoint(sql), None, "{sql}");
+        }
+        assert!(
+            matches!(parse_tx_control("SAVEPOINT /*c*/ \"odd name\""), Ok(Some(TxControl::Savepoint(s))) if s == "odd name")
+        );
+    }
 }
