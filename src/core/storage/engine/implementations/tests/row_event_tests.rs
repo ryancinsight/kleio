@@ -298,6 +298,7 @@ fn no_history_delete_logs_record_without_materializing_and_failed_mutation_is_at
     file.log_wal_entry(&WalEntry::TransactionCommit { lsn: 1, transaction_id: 2 }).unwrap();
     let before = std::fs::read(&wal).unwrap();
     let saved = dir.path().join("saved.wal");
+    file.close_wal_handle_for_test();
     std::fs::rename(&wal, &saved).unwrap();
     std::fs::create_dir(&wal).unwrap();
     assert!(matches!(file.delete(&key, &tx(3), 4, &HashSet::from([1, 2])), Err(OxidbError::Io(_))));

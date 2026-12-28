@@ -20,6 +20,9 @@ fn warm_owned_put_allocates_only_its_physical_wal() {
     let tx = Transaction::new(TransactionId(0));
     let mut store = SimpleFileKvStore::new(dir.path().join("own.db")).unwrap();
     let writer = WalWriter::new(&dir.path().join("ref.db"));
+    writer
+        .log_entry(&WalEntry::Put { lsn: 0, transaction_id: 0, key: vec![], value: vec![] })
+        .unwrap();
     let (_, positive) = thread_alloc::measure(|| black_box(vec![0u8; 1024]));
     assert_eq!(positive, (1, 1024));
     for (i, (key_len, value_len)) in [(256, 65536), (0, 0), (256, 64)].into_iter().enumerate() {

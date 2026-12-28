@@ -3,8 +3,9 @@ use crate::core::common::types::Lsn; // Added Lsn
 use crate::core::common::OxidbError;
 use consus_compression::{Checksum, Crc32};
 use std::fs::OpenOptions;
-use std::io::{self, BufWriter, Read, Write};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf}; // Corrected path for traits
+use std::sync::Mutex;
 
 /// Operation type identifier for a 'Put' (insert/update) operation in the WAL.
 const PUT_OPERATION: u8 = 0x01;
@@ -440,13 +441,53 @@ mod tests {
             Err(e) => panic!("Expected EOF error, but got a different error: {:?}", e),
         }
     }
+    #[test]
+    fn test_wal_writer_keeps_handle_open_and_syncs_decisions_only() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db_path = dir.path().join("batch.db");
+        let writer = WalWriter::new(&db_path);
+
+        for i in 0..1_000_u64 {
+            writer
+                .log_entry(&WalEntry::Put {
+                    lsn: i + 1,
+                    transaction_id: 42,
+                    key: format!("k{i}").into_bytes(),
+                    value: format!("v{i}").into_bytes(),
+                })
+                .expect("put");
+        }
+        writer
+            .log_entry(&WalEntry::TransactionCommit { lsn: 1_001, transaction_id: 42 })
+            .expect("commit");
+        assert_eq!(writer.io_counts_for_test(), (1, 1));
+
+        writer.close_handle();
+        writer
+            .log_entry(&WalEntry::Put {
+                lsn: 1_002,
+                transaction_id: 0,
+                key: b"auto1".to_vec(),
+                value: b"val1".to_vec(),
+            })
+            .expect("tx0 put");
+        writer
+            .log_entry(&WalEntry::Delete { lsn: 1_003, transaction_id: 0, key: b"auto1".to_vec() })
+            .expect("tx0 delete");
+        assert_eq!(writer.io_counts_for_test(), (2, 3));
+    }
 }
 
 #[derive(Debug)]
 pub struct WalWriter {
     wal_file_path: PathBuf,
+    handle: Mutex<Option<std::fs::File>>,
     #[cfg(test)]
     fail_next_sync: std::sync::atomic::AtomicBool,
+    #[cfg(test)]
+    open_count: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    sync_count: std::sync::atomic::AtomicU64,
 }
 
 impl WalWriter {
@@ -457,8 +498,13 @@ impl WalWriter {
     pub fn new(db_file_path: &Path) -> Self {
         Self {
             wal_file_path: Self::path_for(db_file_path),
+            handle: Mutex::new(None),
             #[cfg(test)]
             fail_next_sync: std::sync::atomic::AtomicBool::new(false),
+            #[cfg(test)]
+            open_count: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            sync_count: std::sync::atomic::AtomicU64::new(0),
         }
     }
 
@@ -476,35 +522,90 @@ impl WalWriter {
         &self.wal_file_path
     }
 
+    /// Close the cached append handle so truncation, checkpoint rotation, or unlink
+    /// operates without a stale open descriptor.
+    pub(crate) fn close_handle(&self) {
+        let mut guard = self.handle.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *guard = None;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn io_counts_for_test(&self) -> (u64, u64) {
+        (
+            self.open_count.load(std::sync::atomic::Ordering::Relaxed),
+            self.sync_count.load(std::sync::atomic::Ordering::Relaxed),
+        )
+    }
+
     #[cfg(test)]
     pub(crate) fn fail_next_sync_for_test(&self) {
         self.fail_next_sync.store(true, std::sync::atomic::Ordering::Release);
     }
 
-    /// Logs a `WalEntry` to the WAL file.
-    /// This involves serializing the entry and appending it to the file.
-    /// The write is flushed and synced to disk to ensure durability.
-    pub fn log_entry(&self, entry: &WalEntry) -> Result<(), OxidbError> {
-        let file_result = OpenOptions::new().create(true).append(true).open(&self.wal_file_path);
+    const fn requires_sync(entry: &WalEntry) -> bool {
+        matches!(
+            entry,
+            WalEntry::TransactionCommit { .. }
+                | WalEntry::TransactionRollback { .. }
+                | WalEntry::Put { transaction_id: 0, .. }
+                | WalEntry::Delete { transaction_id: 0, .. }
+        )
+    }
 
-        if let Err(e) = &file_result {
-            eprintln!(
-                "[engine::wal::WalWriter::log_entry] Error opening file {:?}: {}",
-                self.wal_file_path, e
-            );
+    const fn encoded_len(entry: &WalEntry) -> usize {
+        match entry {
+            WalEntry::Put { key, value, .. } => 37 + key.len() + value.len(),
+            WalEntry::Delete { key, .. } => 29 + key.len(),
+            WalEntry::TransactionCommit { .. } | WalEntry::TransactionRollback { .. } => 21,
         }
-        let file = file_result.map_err(OxidbError::Io)?;
+    }
 
-        let mut writer = BufWriter::new(file);
-        <WalEntry as DataSerializer<WalEntry>>::serialize(entry, &mut writer)?;
-        writer.flush().map_err(OxidbError::Io)?;
+    /// Logs a `WalEntry` to the WAL file using a retained append handle.
+    ///
+    /// Deciding records (transaction 0 autocommit, commit, and rollback) are synced
+    /// immediately; data records belonging to a nonzero transaction rely on the
+    /// subsequent commit or rollback record's `sync_all`.
+    pub fn log_entry(&self, entry: &WalEntry) -> Result<(), OxidbError> {
+        let mut encoded = Vec::with_capacity(Self::encoded_len(entry));
+        <WalEntry as DataSerializer<WalEntry>>::serialize(entry, &mut encoded)?;
+
+        let mut guard = self
+            .handle
+            .lock()
+            .map_err(|_| OxidbError::Storage("WAL writer lock poisoned".into()))?;
+        if guard.is_none() {
+            let file_result =
+                OpenOptions::new().create(true).append(true).open(&self.wal_file_path);
+            let file = file_result.map_err(OxidbError::Io)?;
+            #[cfg(test)]
+            self.open_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            *guard = Some(file);
+        }
+
+        let Some(file) = guard.as_mut() else {
+            return Err(OxidbError::Storage("WAL writer handle missing after open".into()));
+        };
+        if let Err(err) = file.write_all(&encoded) {
+            *guard = None;
+            return Err(OxidbError::Io(err));
+        }
+
         #[cfg(test)]
         if self.fail_next_sync.swap(false, std::sync::atomic::Ordering::AcqRel) {
+            *guard = None;
             return Err(OxidbError::Io(io::Error::other(
                 "synthetic sync failure after complete WAL flush",
             )));
         }
-        writer.get_ref().sync_all().map_err(OxidbError::Io)?;
+
+        if Self::requires_sync(entry) {
+            if let Err(err) = file.sync_all() {
+                *guard = None;
+                return Err(OxidbError::Io(err));
+            }
+            #[cfg(test)]
+            self.sync_count.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        }
 
         Ok(())
     }
