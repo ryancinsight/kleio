@@ -216,6 +216,7 @@ impl SimpleFileKvStore {
     /// It was never acknowledged, and the WAL is healthy without it.
     pub(crate) fn remove_unfinished_record(&mut self) -> Result<(), OxidbError> {
         if let (Some(start), Some(_)) = (self.unfinished_from, &self.lease) {
+            self.wal_writer.close_handle();
             let wal = std::fs::OpenOptions::new().write(true).open(self.wal_writer.path())?;
             let length = wal.metadata()?.len();
             wal.set_len(start)?;
@@ -260,6 +261,11 @@ impl SimpleFileKvStore {
         self.wal_writer.fail_next_sync_for_test();
     }
 
+    #[cfg(test)]
+    pub(crate) fn close_wal_handle_for_test(&self) {
+        self.wal_writer.close_handle();
+    }
+
     /// Write a crash-safe checkpoint and rotate the WAL for a leased profile.
     pub(crate) fn checkpoint_leased(
         &mut self,
@@ -297,6 +303,7 @@ impl SimpleFileKvStore {
             latest_committed_tx,
             highest_tx_id,
         };
+        self.wal_writer.close_handle();
         let written = match checkpoint::write_leased_checkpoint(
             profile_dir,
             self.wal_writer.path(),
@@ -381,6 +388,7 @@ impl SimpleFileKvStore {
         if self.lease.is_some() {
             return Ok(());
         }
+        self.wal_writer.close_handle();
         let result = persistence::save_data_to_disk(
             &self.file_path,
             &self.cache,

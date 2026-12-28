@@ -411,6 +411,7 @@ fn failed_commit_marker_disallows_named_cache_until_reopen() {
     let before = std::fs::read(&wal).unwrap();
     // Synthetic fixture only: make the next WAL open fail without changing
     // any bytes in the original file. The outcome of COMMIT is not exposed.
+    db.executor.store.read().unwrap().close_wal_handle_for_test();
     std::fs::rename(&wal, &held).unwrap();
     std::fs::create_dir(&wal).unwrap();
     assert!(db.commit().is_err());

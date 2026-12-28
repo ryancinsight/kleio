@@ -1300,6 +1300,7 @@ fn rollback_marker_failure_does_not_change_visible_versions() {
 
     let wal = derive_wal_path(&path);
     let saved_wal = dir.path().join("saved.wal");
+    store.close_wal_handle_for_test();
     std::fs::rename(&wal, &saved_wal).unwrap();
     std::fs::create_dir(&wal).unwrap();
     let rollback = WalEntry::TransactionRollback { lsn: 4, transaction_id: 1 };
@@ -1651,6 +1652,7 @@ fn tx_zero_barrier_conflict_and_wal_failure_leave_history_unchanged() {
         file.log_wal_entry(&WalEntry::TransactionCommit { lsn: 3, transaction_id: 1 }).unwrap();
         let persisted = read(&wal).unwrap();
         let saved = dir.path().join(format!("{name}-saved.wal"));
+        file.close_wal_handle_for_test();
         std::fs::rename(&wal, &saved).unwrap();
         std::fs::create_dir(&wal).unwrap();
         // Each mutation must independently reach the injected I/O failure
@@ -1930,6 +1932,7 @@ fn wal_event_order_covers_boundaries_recovery_and_failed_append() {
     failed.put(key.clone(), vec![1], &tx(0), 1).unwrap();
     let wal = derive_wal_path(&path2);
     let saved = dir.path().join("saved-highest.wal");
+    failed.close_wal_handle_for_test();
     std::fs::rename(&wal, &saved).unwrap();
     std::fs::create_dir(&wal).unwrap();
     assert!(failed.put(key.clone(), vec![2], &tx(900), 2).is_err());

@@ -303,6 +303,7 @@ fn poisoned_executor_and_uncertain_physical_wal_reject_maintenance() {
     // has not yet learned of the I/O failure. Restoring bytes does not restore
     // the uncertain in-memory write authority.
     let saved = dir.path().join("saved.wal");
+    db.executor.store.read().unwrap().close_wal_handle_for_test();
     std::fs::rename(&wal, &saved).unwrap();
     std::fs::create_dir(&wal).unwrap();
     let tx0 = Transaction::new(TransactionId(0));
