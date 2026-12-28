@@ -153,12 +153,51 @@ pub(crate) fn check_unique_secondary_indexes<
     if metas.is_empty() {
         return Ok(());
     }
-    let rows = scan_table_maps(executor, table)?;
+    type TableRows = Vec<(Vec<u8>, HashMap<Vec<u8>, DataType>)>;
+    let mut fallback_rows: Option<TableRows> = None;
     for meta in metas {
         let Some(target) = encode_index_tuple(&meta.columns, row)? else {
             continue;
         };
-        for (rk, existing) in &rows {
+        // Fast path: probe the in-memory `pidx_<name>` hash index when complete and valid.
+        if executor.index_cache_valid {
+            let idx_name = format!("pidx_{}", meta.name);
+            let candidates = {
+                let mgr = executor
+                    .index_manager
+                    .read()
+                    .map_err(|e| OxidbError::LockTimeout(format!("index read: {e}")))?;
+                if mgr.get_index(&idx_name).is_some() {
+                    Some(mgr.find_by_index(&idx_name, &target)?.unwrap_or_default())
+                } else {
+                    None
+                }
+            };
+            if let Some(row_keys) = candidates {
+                for rk in row_keys {
+                    if exclude_key.is_some_and(|ek| ek == rk.as_slice()) {
+                        continue;
+                    }
+                    if let Some(bytes) = executor.get(&rk)? {
+                        let existing = super::row_codec::decode_row_map(&bytes)?;
+                        if encode_index_tuple(&meta.columns, &existing)?.as_deref()
+                            == Some(target.as_slice())
+                        {
+                            return Err(OxidbError::ConstraintViolation(format!(
+                                "Duplicate value violates UNIQUE index '{}'",
+                                meta.name
+                            )));
+                        }
+                    }
+                }
+                continue;
+            }
+        }
+        let rows = match &fallback_rows {
+            Some(r) => r,
+            None => fallback_rows.insert(scan_table_maps(executor, table)?),
+        };
+        for (rk, existing) in rows {
             if exclude_key.is_some_and(|ek| ek == rk.as_slice()) {
                 continue;
             }
@@ -186,7 +225,7 @@ pub(crate) fn insert_row_into_table_indexes<
         .into_iter()
         .filter(|m| m.table.eq_ignore_ascii_case(table))
         .collect();
-    let mut mgr = executor
+    let mgr = executor
         .index_manager
         .write()
         .map_err(|e| OxidbError::LockTimeout(format!("index write: {e}")))?;
@@ -194,21 +233,20 @@ pub(crate) fn insert_row_into_table_indexes<
         if let Some(val) = row.get(col.name.as_bytes()) {
             if *val != DataType::Null || col.is_primary_key {
                 let idx_name = format!("idx_{table}_{}", col.name);
-                if mgr.get_index(&idx_name).is_none() {
-                    let _ = mgr.create_empty_hash_index(idx_name.clone());
+                // Never lazily create a partial index on single-row insert.
+                if mgr.get_index(&idx_name).is_some() {
+                    let encoded = crate::core::common::serialization::serialize_data_type(val)?;
+                    let _ = mgr.insert_into_index(&idx_name, &encoded, &row_key.to_vec());
                 }
-                let encoded = crate::core::common::serialization::serialize_data_type(val)?;
-                let _ = mgr.insert_into_index(&idx_name, &encoded, &row_key.to_vec());
             }
         }
     }
     for meta in metas {
         let idx_name = format!("pidx_{}", meta.name);
-        if mgr.get_index(&idx_name).is_none() {
-            let _ = mgr.create_empty_hash_index(idx_name.clone());
-        }
-        if let Some(tb) = encode_index_tuple(&meta.columns, row)? {
-            let _ = mgr.insert_into_index(&idx_name, &tb, &row_key.to_vec());
+        if mgr.get_index(&idx_name).is_some() {
+            if let Some(tb) = encode_index_tuple(&meta.columns, row)? {
+                let _ = mgr.insert_into_index(&idx_name, &tb, &row_key.to_vec());
+            }
         }
     }
     Ok(())

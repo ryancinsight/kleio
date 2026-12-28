@@ -88,6 +88,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
             active_tx_mut.prev_lsn = lsn;
         }
 
+        super::savepoints::record_before_image(self, &schema_key)?;
         self.store
             .write()
             .map_err(|e| {
@@ -254,6 +255,11 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         }
         // 3. Delete all data rows associated with the table
         {
+            for key in &keys_to_delete {
+                super::savepoints::record_before_image(self, key)?;
+            }
+            let schema_key = Self::schema_key(&table_name);
+            super::savepoints::record_before_image(self, &schema_key)?;
             let mut store = self
                 .store
                 .write()

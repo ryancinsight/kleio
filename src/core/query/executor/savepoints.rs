@@ -1,19 +1,19 @@
 //! Savepoints (`SAVEPOINT`, `RELEASE`, `ROLLBACK TO`) and PostgreSQL `25P02`
-//! aborted-transaction state using compensating writes under the active tx ID
-//! (zero WAL format changes).
+//! aborted-transaction state using O(1) creation and O(delta) undo compensation
+//! under the active transaction ID (zero WAL format changes).
 
 use super::relational::lexer::{tokenize, Tok};
 use super::{ExecutionResult, QueryExecutor};
 use crate::core::common::OxidbError;
 use crate::core::storage::engine::traits::KeyValueStore;
 use crate::core::transaction::Transaction;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 
-/// Captured uncommitted visible snapshot for one savepoint.
+/// Captured delta marker for one savepoint.
 #[derive(Debug, Clone)]
 pub(crate) struct SavepointState {
     pub(super) name: String,
-    pub(super) snapshot: BTreeMap<Vec<u8>, Vec<u8>>,
+    pub(super) undo_pos: usize,
     pub(super) auto_increment: HashMap<String, i64>,
 }
 
@@ -40,6 +40,33 @@ pub(crate) fn mark_aborted_on_error<
     {
         executor.tx_aborted = true;
     }
+}
+
+/// Record the before-image of `key` when at least one savepoint is active.
+///
+/// Zero overhead (no store read, no allocation) when no savepoint exists.
+pub(crate) fn record_before_image<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
+    executor: &mut QueryExecutor<S>,
+    key: &[u8],
+) -> Result<(), OxidbError> {
+    if executor.savepoints.is_empty() {
+        return Ok(());
+    }
+    let committed: HashSet<u64> = executor
+        .transaction_manager
+        .get_committed_tx_ids_snapshot()
+        .into_iter()
+        .map(|id| id.0)
+        .collect();
+    let snap = executor.transaction_manager.current_active_transaction_id().map_or(0, |id| id.0);
+    let key_vec = key.to_vec();
+    let old = executor
+        .store
+        .read()
+        .map_err(|e| OxidbError::LockTimeout(format!("store read: {e}")))?
+        .get(&key_vec, snap, &committed)?;
+    executor.savepoint_undo.push((key_vec, old));
+    Ok(())
 }
 
 enum TxControl {
@@ -153,15 +180,10 @@ fn create_savepoint<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
     executor: &mut QueryExecutor<S>,
     name: String,
 ) -> Result<(), OxidbError> {
-    let (tx, committed) = active_explicit_tx(executor)?;
-    let raw = executor
-        .store
-        .read()
-        .map_err(|e| OxidbError::LockTimeout(format!("store read: {e}")))?
-        .scan_visible(tx.id.0, &committed)?;
-    let snapshot: BTreeMap<Vec<u8>, Vec<u8>> = raw.into_iter().collect();
+    let _ = active_explicit_tx(executor)?;
+    let undo_pos = executor.savepoint_undo.len();
     let auto_increment = executor.auto_increment_state.clone();
-    executor.savepoints.push(SavepointState { name, snapshot, auto_increment });
+    executor.savepoints.push(SavepointState { name, undo_pos, auto_increment });
     Ok(())
 }
 
@@ -175,6 +197,9 @@ fn release_savepoint<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>
         return Err(OxidbError::Transaction(format!("Savepoint '{name}' does not exist")));
     };
     executor.savepoints.truncate(pos);
+    if executor.savepoints.is_empty() {
+        executor.savepoint_undo.clear();
+    }
     Ok(())
 }
 
@@ -187,37 +212,29 @@ fn rollback_to_savepoint<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'sta
     else {
         return Err(OxidbError::Transaction(format!("Savepoint '{name}' does not exist")));
     };
-    let target = executor.savepoints[pos].clone();
-    let current: BTreeMap<Vec<u8>, Vec<u8>> = executor
-        .store
-        .read()
-        .map_err(|e| OxidbError::LockTimeout(format!("store read: {e}")))?
-        .scan_visible(tx.id.0, &committed)?
-        .into_iter()
-        .collect();
-    // Compensating puts/deletes under the same active tx ID keep physical WAL
-    // recovery 100% consistent without altering WAL record formats.
-    for key in current.keys() {
-        if !target.snapshot.contains_key(key) {
-            let lsn = executor.log_manager.allocate_physical::<false>()?;
-            executor
-                .store
-                .write()
-                .map_err(|e| OxidbError::LockTimeout(format!("store write: {e}")))?
-                .delete(key, &tx, lsn, &committed)?;
+    let undo_pos = executor.savepoints[pos].undo_pos;
+    let auto_increment = executor.savepoints[pos].auto_increment.clone();
+    let delta: Vec<(Vec<u8>, Option<Vec<u8>>)> =
+        executor.savepoint_undo.drain(undo_pos..).collect();
+    // Compensating puts/deletes in reverse order under the same active tx ID
+    // keep physical WAL recovery 100% consistent without altering WAL formats.
+    for (key, prev) in delta.into_iter().rev() {
+        let lsn = executor.log_manager.allocate_physical::<false>()?;
+        let mut store = executor
+            .store
+            .write()
+            .map_err(|e| OxidbError::LockTimeout(format!("store write: {e}")))?;
+        match prev {
+            Some(val) => store.put(key, val, &tx, lsn)?,
+            None => {
+                store.delete(&key, &tx, lsn, &committed)?;
+            }
         }
     }
-    for (key, val) in &target.snapshot {
-        if current.get(key) != Some(val) {
-            let lsn = executor.log_manager.allocate_physical::<false>()?;
-            executor
-                .store
-                .write()
-                .map_err(|e| OxidbError::LockTimeout(format!("store write: {e}")))?
-                .put(key.clone(), val.clone(), &tx, lsn)?;
-        }
-    }
-    executor.auto_increment_state = target.auto_increment;
+    // Secondary index cache may contain rolled-back entries; fall back to
+    // authoritative prefix scans until the next clean rebuild/reopen.
+    executor.index_cache_valid = false;
+    executor.auto_increment_state = auto_increment;
     executor.savepoints.truncate(pos + 1); // Keep target savepoint per SQL standard
     executor.tx_aborted = false;
     Ok(())

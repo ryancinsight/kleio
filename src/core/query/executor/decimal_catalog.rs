@@ -269,6 +269,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
                 .into_iter()
                 .map(|id| id.0)
                 .collect();
+            super::savepoints::record_before_image(self, CATALOG_KEY)?;
             let deleted = self
                 .store
                 .write()

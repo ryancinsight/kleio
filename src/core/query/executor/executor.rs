@@ -46,6 +46,8 @@ pub struct QueryExecutor<S: KeyValueStore<Vec<u8>, Vec<u8>>> {
     pub(crate) aborted_tx_mode: bool,
     pub(crate) tx_aborted: bool,
     pub(crate) savepoints: Vec<super::savepoints::SavepointState>,
+    pub(crate) savepoint_undo: Vec<(Vec<u8>, Option<Vec<u8>>)>,
+    pub(crate) index_cache_valid: bool,
     pub(crate) decimal_catalog: Option<super::decimal_catalog::DecimalCatalog>,
     // Identity of this one leased executor, not a persisted index field.
     decimal_catalog_owner: Option<Arc<()>>,
@@ -153,6 +155,8 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
             aborted_tx_mode: sql_parity_profile,
             tx_aborted: false,
             savepoints: Vec::new(),
+            savepoint_undo: Vec::new(),
+            index_cache_valid: true,
             decimal_catalog: None,
             decimal_catalog_owner: decimal_catalog_mode.then(|| Arc::new(())),
         };
@@ -318,6 +322,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         // Use a simple transaction for schema storage
         let tx = crate::core::transaction::Transaction::new(TransactionId(0));
         let lsn: crate::core::common::types::Lsn = 0;
+        super::savepoints::record_before_image(self, &schema_key)?;
 
         let mut store = self.store.write().map_err(|e| {
             OxidbError::LockTimeout(format!("Failed to acquire write lock on store: {e}"))
@@ -356,6 +361,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         }
         // Preserve the legacy tx0 data-record contract, but explicit writes
         // must be associated with the transaction that can commit/abort them.
+        super::savepoints::record_before_image(self, &key)?;
         let lsn = if tx.id.0 == 0 { 0 } else { self.log_manager.allocate_physical::<false>()? };
         self.store
             .write()

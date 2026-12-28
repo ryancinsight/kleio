@@ -2,9 +2,10 @@
 //! (powering concurrent multi-threaded `SnapshotReader`s).
 
 use super::ast::{EvalRow, ExtQuery};
-use super::engine::execute_query_on_rows;
+use super::engine::execute_query_on_source;
 use super::expr_parser::Cursor;
 use super::lexer::{tokenize, Tok};
+use super::scan::RowSource;
 use crate::core::common::types::Value;
 use crate::core::common::OxidbError;
 use crate::core::query::executor::{ExecutionResult, ValueConverter};
@@ -36,11 +37,17 @@ pub(crate) fn execute_select_on_snapshot<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
     if cursor.pos != tokens.len() {
         return Err(OxidbError::SqlParsing("Unexpected trailing tokens in SELECT query".into()));
     }
-    let raw = store.scan_visible(0, committed)?;
+    let source = RowSource {
+        store,
+        snapshot_id: 0,
+        committed,
+        index_manager: None,
+        sql_parity_profile,
+        index_cache_valid: false,
+    };
     let dt_params: Vec<DataType> =
         params.iter().map(ValueConverter::convert_value_to_datatype).collect();
-    let table =
-        execute_query_on_rows(&raw, sql_parity_profile, &query, &dt_params, &HashMap::new())?;
+    let table = execute_query_on_source(&source, &query, &dt_params, &HashMap::new())?;
     Ok(ExecutionResult::Query {
         columns: table.column_names(),
         rows: table.rows.into_iter().map(EvalRow::into_boxed).collect(),

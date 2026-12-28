@@ -209,6 +209,7 @@ pub(crate) fn put_raw_key<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'st
         .transaction_manager
         .get_active_transaction()
         .map_or_else(|| Transaction::new(TransactionId(0)), Transaction::clone_for_store);
+    super::super::savepoints::record_before_image(executor, &key)?;
     let lsn = if tx.id.0 == 0 { 0 } else { executor.log_manager.allocate_physical::<false>()? };
     executor
         .store
@@ -231,6 +232,7 @@ pub(crate) fn delete_raw_key<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 
         .into_iter()
         .map(|id| id.0)
         .collect();
+    super::super::savepoints::record_before_image(executor, key)?;
     let lsn = if tx.id.0 == 0 { 0 } else { executor.log_manager.allocate_physical::<false>()? };
     executor
         .store
