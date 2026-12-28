@@ -10,7 +10,7 @@ pub mod types;
 pub use async_connection::{AsyncConnection, AsyncSnapshotReader};
 pub use connection::{
     CheckpointReceipt, CommittedSnapshot, Connection, DecimalIndexSnapshot, LegacyMigrationReceipt,
-    SnapshotReader, VendorMigrationReceipt,
+    SnapshotReader, VendorMigrationReceipt, VendorMigrationReceiptV2, VendorTableReceiptV2,
 };
 pub use types::{QueryResult, Row};
 

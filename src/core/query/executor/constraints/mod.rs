@@ -14,7 +14,9 @@ mod row_codec;
 mod sequences;
 mod validate;
 
+pub(crate) use ddl_ops::exec_create_table;
 pub(crate) use dispatch::try_execute_ddl_or_constrained;
+pub(crate) use dml_hooks::insert_batch_with_constraints;
 pub(crate) use foreign_key::{
     delete_raw_key, enforce_fk_on_delete, enforce_fk_on_update, put_raw_key, referencing_fks,
 };
@@ -23,5 +25,5 @@ pub(crate) use indexes::{
     update_row_in_table_indexes,
 };
 pub(crate) use row_codec::{decode_parity_row, encode_row_key, encode_row_map};
-pub(crate) use sequences::{drop_table_seqs, next_seq, observe_seq};
+pub(crate) use sequences::{drop_table_seqs, next_seq, observe_seq, write_seq};
 pub(crate) use validate::{eval_default_expr, scan_table_maps, validate_row_constraints};

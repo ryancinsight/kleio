@@ -138,7 +138,9 @@ pub(super) fn try_parity_insert<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync
     Ok(Some(ExecutionResult::Updated { count }))
 }
 
-fn insert_batch_with_constraints<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
+pub(crate) fn insert_batch_with_constraints<
+    S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static,
+>(
     executor: &mut super::super::QueryExecutor<S>,
     table: &str,
     schema: &Schema,

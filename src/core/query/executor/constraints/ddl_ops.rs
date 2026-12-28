@@ -10,7 +10,7 @@ use crate::core::types::constraints::TableConstraint;
 use crate::core::types::schema::ColumnDef;
 use crate::core::types::Schema;
 
-pub(super) fn exec_create_table<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
+pub(crate) fn exec_create_table<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
     executor: &mut super::super::QueryExecutor<S>,
     name: String,
     if_not_exists: bool,

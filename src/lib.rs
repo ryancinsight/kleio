@@ -37,7 +37,7 @@ pub use crate::core::common::types::Value;
 pub use api::{
     AsyncConnection, AsyncSnapshotReader, CheckpointReceipt, CommittedSnapshot, Connection,
     DecimalIndexSnapshot, LegacyMigrationReceipt, QueryResult, Row, SnapshotReader,
-    VendorMigrationReceipt,
+    VendorMigrationReceipt, VendorMigrationReceiptV2, VendorTableReceiptV2,
 };
 
 // Core module exports for advanced users
