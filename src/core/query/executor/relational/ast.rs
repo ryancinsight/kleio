@@ -7,7 +7,7 @@ use crate::core::common::types::Decimal;
 pub(crate) struct EvalRow(pub(super) Box<[crate::core::types::DataType]>);
 
 impl EvalRow {
-    pub(super) fn new(cells: Vec<crate::core::types::DataType>) -> Self {
+    pub(crate) fn new(cells: Vec<crate::core::types::DataType>) -> Self {
         Self(cells.into_boxed_slice())
     }
 
@@ -151,6 +151,41 @@ pub(crate) enum AggKind {
     Avg,
     Min,
     Max,
+    StringAgg,
+}
+
+/// Window frame specification (`OVER ( [PARTITION BY ...] [ORDER BY ...] )`).
+#[derive(Debug, Clone)]
+pub(crate) struct WindowSpec {
+    pub(super) partition_by: Vec<ScalarExpr>,
+    pub(super) order_by: Vec<OrderItem>,
+}
+
+/// Window function variants.
+#[derive(Debug, Clone)]
+pub(crate) enum WindowFunc {
+    RowNumber,
+    Rank,
+    DenseRank,
+    Lag {
+        expr: Box<ScalarExpr>,
+        offset: usize,
+        default: Option<Box<ScalarExpr>>,
+    },
+    Lead {
+        expr: Box<ScalarExpr>,
+        offset: usize,
+        default: Option<Box<ScalarExpr>>,
+    },
+    FirstValue(Box<ScalarExpr>),
+    LastValue(Box<ScalarExpr>),
+    Agg {
+        kind: AggKind,
+        distinct: bool,
+        arg: Option<Box<ScalarExpr>>,
+        delim: Option<Box<ScalarExpr>>,
+        filter: Option<Box<ScalarExpr>>,
+    },
 }
 
 /// Scalar and predicate expression tree.
@@ -222,7 +257,23 @@ pub(crate) enum ScalarExpr {
         kind: AggKind,
         distinct: bool,
         arg: Option<Box<ScalarExpr>>,
+        delim: Option<Box<ScalarExpr>>,
+        filter: Option<Box<ScalarExpr>>,
     },
+    Window {
+        func: Box<WindowFunc>,
+        over: WindowSpec,
+    },
+    Exists {
+        query: Box<ExtQuery>,
+        negated: bool,
+    },
+    InSubquery {
+        expr: Box<ScalarExpr>,
+        query: Box<ExtQuery>,
+        negated: bool,
+    },
+    ScalarSubquery(Box<ExtQuery>),
     Func {
         name: String,
         args: Vec<ScalarExpr>,
@@ -253,4 +304,11 @@ pub(crate) enum BinOp {
     Div,
     Mod,
     Concat,
+    JsonArrow,
+    JsonArrowText,
+    JsonContains,
+    RegexMatch,
+    RegexNotMatch,
+    RegexIMatch,
+    RegexNotIMatch,
 }

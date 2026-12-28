@@ -222,7 +222,13 @@ impl<'a> Cursor<'a> {
             self.expect_tok(&Tok::RParen, "')'")?;
             SourceKind::Subquery(Box::new(sub))
         } else {
-            SourceKind::Table(self.expect_ident()?)
+            let first = self.expect_ident()?;
+            let name = if self.eat_tok(&Tok::Dot) {
+                format!("{first}.{}", self.expect_ident()?)
+            } else {
+                first
+            };
+            SourceKind::Table(name)
         };
         let alias = self.parse_optional_alias(false)?;
         Ok(TableSource { kind, alias })
@@ -301,7 +307,7 @@ impl<'a> Cursor<'a> {
         Ok(Some(JoinSpec { kind, source, on }))
     }
 
-    fn parse_optional_order_by(&mut self) -> Result<Vec<OrderItem>, OxidbError> {
+    pub(super) fn parse_optional_order_by(&mut self) -> Result<Vec<OrderItem>, OxidbError> {
         let mut items = Vec::new();
         if !self.eat_kw("ORDER") {
             return Ok(items);

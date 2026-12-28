@@ -1,12 +1,18 @@
 //! Scalar expression evaluator and 3VL semantics for the relational engine.
 
-use super::ast::{BinOp, ScalarExpr, UnOp};
+use super::ast::{BinOp, ExtQuery, ScalarExpr, UnOp};
+use super::engine::TableData;
 use super::eval_arith::eval_arith;
+use super::eval_ext::eval_ext_binop;
 use super::eval_funcs::{cast_value, eval_func};
+use super::subquery::{eval_exists, eval_in_subquery, eval_scalar_subquery, OuterScope};
 use crate::core::common::types::Decimal;
 use crate::core::common::OxidbError;
 use crate::core::execution::operators::filter::{equal, like_match, order, Tribool};
 use crate::core::types::{DataType, OrderedFloat};
+
+pub(crate) type SubqueryRunner<'a> =
+    dyn Fn(&ExtQuery, Option<&OuterScope<'_>>) -> Result<TableData, OxidbError> + 'a;
 
 /// Column metadata for a row produced by a scan or join.
 #[derive(Debug, Clone)]
@@ -27,6 +33,27 @@ pub(crate) struct EvalCtx<'a> {
     pub(crate) row: &'a [DataType],
     pub(crate) params: &'a [DataType],
     pub(crate) agg_values: Option<&'a [DataType]>,
+    pub(crate) window_values: Option<&'a [DataType]>,
+    pub(crate) outer: Option<&'a OuterScope<'a>>,
+    pub(crate) subquery_runner: Option<&'a SubqueryRunner<'a>>,
+}
+
+impl<'a> EvalCtx<'a> {
+    pub(crate) const fn new(
+        layout: &'a [ColInfo],
+        row: &'a [DataType],
+        params: &'a [DataType],
+    ) -> Self {
+        Self {
+            layout,
+            row,
+            params,
+            agg_values: None,
+            window_values: None,
+            outer: None,
+            subquery_runner: None,
+        }
+    }
 }
 
 pub(super) fn resolve_column_index(
@@ -99,8 +126,18 @@ pub(crate) fn eval_expr(
             .cloned()
             .ok_or(OxidbError::ParameterIndexOutOfBounds { index: *idx, max: ctx.params.len() }),
         ScalarExpr::Column { table, name } => {
-            let idx = resolve_column_index(ctx.layout, table.as_deref(), name)?;
-            Ok(ctx.row.get(idx).cloned().unwrap_or(DataType::Null))
+            if let Ok(idx) = resolve_column_index(ctx.layout, table.as_deref(), name) {
+                return Ok(ctx.row.get(idx).cloned().unwrap_or(DataType::Null));
+            }
+            if let Some(outer) = ctx.outer {
+                if let Ok(idx) = resolve_column_index(outer.layout, table.as_deref(), name) {
+                    return Ok(outer.row.get(idx).cloned().unwrap_or(DataType::Null));
+                }
+            }
+            let err = resolve_column_index(ctx.layout, table.as_deref(), name);
+            Err(err.err().unwrap_or_else(|| OxidbError::InvalidInput {
+                message: format!("Column '{name}' not found"),
+            }))
         }
         ScalarExpr::Aggregate { .. } => {
             let values = ctx.agg_values.ok_or_else(|| {
@@ -112,6 +149,38 @@ pub(crate) fn eval_expr(
                 .get(pos)
                 .cloned()
                 .ok_or_else(|| OxidbError::Internal("Aggregate slot out of range".into()))
+        }
+        ScalarExpr::Window { .. } => {
+            let values = ctx.window_values.ok_or_else(|| {
+                OxidbError::Execution("Window function not allowed in this context".into())
+            })?;
+            let pos = *agg_cursor;
+            *agg_cursor += 1;
+            values
+                .get(pos)
+                .cloned()
+                .ok_or_else(|| OxidbError::Internal("Window slot out of range".into()))
+        }
+        ScalarExpr::Exists { query, negated } => {
+            let runner = ctx.subquery_runner.ok_or_else(|| {
+                OxidbError::Execution("Subquery not allowed in this context".into())
+            })?;
+            let scope = OuterScope { layout: ctx.layout, row: ctx.row };
+            eval_exists(query, *negated, &|q| runner(q, Some(&scope)))
+        }
+        ScalarExpr::InSubquery { expr, query, negated } => {
+            let runner = ctx.subquery_runner.ok_or_else(|| {
+                OxidbError::Execution("Subquery not allowed in this context".into())
+            })?;
+            let scope = OuterScope { layout: ctx.layout, row: ctx.row };
+            eval_in_subquery(expr, query, *negated, ctx, agg_cursor, &|q| runner(q, Some(&scope)))
+        }
+        ScalarExpr::ScalarSubquery(query) => {
+            let runner = ctx.subquery_runner.ok_or_else(|| {
+                OxidbError::Execution("Subquery not allowed in this context".into())
+            })?;
+            let scope = OuterScope { layout: ctx.layout, row: ctx.row };
+            eval_scalar_subquery(query, &|q| runner(q, Some(&scope)))
         }
         ScalarExpr::Unary { op, expr } => eval_unary(*op, expr, ctx, agg_cursor),
         ScalarExpr::Binary { op, left, right } => eval_binary(*op, left, right, ctx, agg_cursor),
@@ -414,6 +483,17 @@ fn eval_binary(
             let l = eval_expr(left, ctx, agg_cursor)?;
             let r = eval_expr(right, ctx, agg_cursor)?;
             eval_arith(op, l, r)
+        }
+        BinOp::JsonArrow
+        | BinOp::JsonArrowText
+        | BinOp::JsonContains
+        | BinOp::RegexMatch
+        | BinOp::RegexNotMatch
+        | BinOp::RegexIMatch
+        | BinOp::RegexNotIMatch => {
+            let l = eval_expr(left, ctx, agg_cursor)?;
+            let r = eval_expr(right, ctx, agg_cursor)?;
+            eval_ext_binop(op, &l, &r)
         }
     }
 }

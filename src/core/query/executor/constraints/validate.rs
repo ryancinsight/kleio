@@ -16,7 +16,7 @@ pub(crate) fn eval_default_expr(expr_sql: &str) -> Result<DataType, OxidbError> 
     let tokens = tokenize(expr_sql)?;
     let mut cursor = Cursor::new(&tokens);
     let expr = cursor.parse_expr()?;
-    let ctx = EvalCtx { layout: &[], row: &[], params: &[], agg_values: None };
+    let ctx = EvalCtx::new(&[], &[], &[]);
     let mut c = 0;
     eval_expr(&expr, &ctx, &mut c)
 }
@@ -37,7 +37,7 @@ pub(super) fn eval_check_3vl(
         .iter()
         .map(|c| row_map.get(c.name.as_bytes()).cloned().unwrap_or(DataType::Null))
         .collect();
-    let ctx = EvalCtx { layout: &layout, row: &row, params: &[], agg_values: None };
+    let ctx = EvalCtx::new(&layout, &row, &[]);
     let mut c = 0;
     match eval_expr(&expr, &ctx, &mut c)? {
         DataType::Boolean(false) => Ok(false),

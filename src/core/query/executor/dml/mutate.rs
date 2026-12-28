@@ -40,7 +40,7 @@ pub(super) fn exec_update<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'st
             .iter()
             .map(|c| old_row.get(c.name.as_bytes()).cloned().unwrap_or(DataType::Null))
             .collect();
-        let ctx = EvalCtx { layout: &layout, row: &cells, params, agg_values: None };
+        let ctx = EvalCtx::new(&layout, &cells, params);
         if let Some(cond) = &stmt.where_clause {
             if !eval_predicate(cond, &ctx)? {
                 continue;
@@ -102,7 +102,7 @@ pub(super) fn exec_delete<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'st
             .iter()
             .map(|c| row.get(c.name.as_bytes()).cloned().unwrap_or(DataType::Null))
             .collect();
-        let ctx = EvalCtx { layout: &layout, row: &cells, params, agg_values: None };
+        let ctx = EvalCtx::new(&layout, &cells, params);
         if let Some(cond) = &stmt.where_clause {
             if !eval_predicate(cond, &ctx)? {
                 continue;
@@ -184,7 +184,7 @@ pub(super) fn project_returning(
             .iter()
             .map(|c| row.get(c.name.as_bytes()).cloned().unwrap_or(DataType::Null))
             .collect();
-        let ctx = EvalCtx { layout: &layout, row: &row_cells, params, agg_values: None };
+        let ctx = EvalCtx::new(&layout, &row_cells, params);
         let mut projected = Vec::with_capacity(columns.len());
         for item in items {
             match item {

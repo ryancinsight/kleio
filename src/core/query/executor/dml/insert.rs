@@ -104,7 +104,7 @@ fn materialize_source<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static
 ) -> Result<Vec<Vec<DataType>>, OxidbError> {
     match source {
         InsertSource::Values(batch) => {
-            let empty = EvalCtx { layout: &[], row: &[], params, agg_values: None };
+            let empty = EvalCtx::new(&[], &[], params);
             let mut out = Vec::with_capacity(batch.len());
             for slots in batch {
                 let mut row = Vec::with_capacity(slots.len());
@@ -282,7 +282,7 @@ fn apply_conflict_update<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'sta
         layout.push(ColInfo::new(Some("EXCLUDED".into()), col.name.clone()));
         row_cells.push(excluded.get(col.name.as_bytes()).cloned().unwrap_or(DataType::Null));
     }
-    let ctx = EvalCtx { layout: &layout, row: &row_cells, params, agg_values: None };
+    let ctx = EvalCtx::new(&layout, &row_cells, params);
     if let Some(cond) = where_clause {
         if !eval_predicate(cond, &ctx)? {
             return Ok(None);

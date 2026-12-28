@@ -86,7 +86,7 @@ pub(super) fn sort_rows(
 ) -> Result<(), OxidbError> {
     let mut keys: Vec<EvalRow> = Vec::with_capacity(data.rows.len());
     for row in &data.rows {
-        let ctx = EvalCtx { layout: &data.layout, row: row.cells(), params, agg_values: None };
+        let ctx = EvalCtx::new(&data.layout, row.cells(), params);
         let mut row_keys = Vec::with_capacity(order_by.len());
         for item in order_by {
             let val = match item.expr {
@@ -175,7 +175,7 @@ pub(super) fn apply_offset_limit(
     limit_expr: Option<&ScalarExpr>,
     params: &[DataType],
 ) -> Result<(), OxidbError> {
-    let empty_ctx = EvalCtx { layout: &[], row: &[], params, agg_values: None };
+    let empty_ctx = EvalCtx::new(&[], &[], params);
     if let Some(expr) = offset_expr {
         let mut cursor = 0;
         let val = eval_expr(expr, &empty_ctx, &mut cursor)?;
