@@ -128,6 +128,23 @@ pub fn euclidean_distance(v1: &[f32], v2: &[f32]) -> Result<f32, OxidbError> {
     Ok(sum_sq_diff.sqrt())
 }
 
+/// Computes similarity scores between `query` and each candidate vector in order.
+///
+/// Uses Moirai's adaptive data-parallel runtime (`moirai-parallel`) over `hermes-simd`
+/// kernels: small batches run inline without scheduling overhead while large batches
+/// fan out across the shared Moirai scheduler. Propagates the first error in input order.
+pub fn batch_similarity<V: AsRef<[f32]> + Sync>(
+    metric: SimilarityMetric,
+    query: &[f32],
+    candidates: &[V],
+) -> Result<Vec<f32>, OxidbError> {
+    use moirai_parallel::ParallelSlice;
+
+    let results: Vec<Result<f32, OxidbError>> =
+        candidates.par().map_collect(|cand| metric.calculate(query, cand.as_ref()));
+    results.into_iter().collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

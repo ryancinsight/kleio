@@ -284,6 +284,72 @@ impl Scheduler {
 
         Ok(removed_count)
     }
+
+    /// Schedule and execute a synchronous closure on the shared Moirai runtime,
+    /// recording its `Pending -> Running -> Completed | Failed` lifecycle and duration.
+    pub fn run_task<F, T>(
+        &self,
+        name: impl Into<String>,
+        priority: Priority,
+        job: F,
+    ) -> Result<T, String>
+    where
+        F: FnOnce() -> Result<T, String> + Send,
+        T: Send,
+    {
+        let task_id = self.schedule_task(name.into(), priority)?;
+        self.start_task(task_id)?;
+
+        let slot = Mutex::new(None);
+        moirai_parallel::scope(|s| {
+            s.spawn(|| {
+                let res = job();
+                let mut guard = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                *guard = Some(res);
+            });
+        });
+        let outcome: Result<T, String> = slot
+            .into_inner()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .unwrap_or_else(|| Err(format!("Moirai task {task_id} did not produce a result")));
+
+        match outcome {
+            Ok(value) => {
+                self.complete_task(task_id)?;
+                Ok(value)
+            }
+            Err(err) => {
+                let _ = self.fail_task(task_id, err.clone());
+                Err(err)
+            }
+        }
+    }
+
+    /// Schedule and drive an async future to completion on the shared Moirai executor
+    /// without requiring Tokio, recording lifecycle transitions and execution duration.
+    pub fn run_async_task<F, T>(
+        &self,
+        name: impl Into<String>,
+        priority: Priority,
+        future: F,
+    ) -> Result<T, String>
+    where
+        F: std::future::Future<Output = Result<T, String>> + Send,
+        T: Send,
+    {
+        let task_id = self.schedule_task(name.into(), priority)?;
+        self.start_task(task_id)?;
+        match moirai_executor::block_on(future) {
+            Ok(value) => {
+                self.complete_task(task_id)?;
+                Ok(value)
+            }
+            Err(err) => {
+                let _ = self.fail_task(task_id, err.clone());
+                Err(err)
+            }
+        }
+    }
 }
 
 impl Default for Scheduler {

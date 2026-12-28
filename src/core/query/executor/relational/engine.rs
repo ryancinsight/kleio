@@ -12,6 +12,7 @@ use super::project::{project_flat, project_grouped};
 use crate::core::common::OxidbError;
 use crate::core::storage::engine::traits::KeyValueStore;
 use crate::core::types::DataType;
+use moirai_parallel::ParallelSlice;
 use std::collections::{HashMap, HashSet};
 
 const MAX_RECURSIVE_ITERS: usize = 1000;
@@ -207,11 +208,14 @@ fn execute_select(
         current = execute_join(join.kind, current, right, join.on.as_ref(), params)?;
     }
     if let Some(cond) = &stmt.where_clause {
+        let layout = &current.layout;
+        let flags: Vec<Result<bool, OxidbError>> = current.rows.par().map_collect(|row| {
+            let ctx = EvalCtx { layout, row: row.cells(), params, agg_values: None };
+            eval_predicate(cond, &ctx)
+        });
         let mut kept = Vec::new();
-        for row in current.rows {
-            let ctx =
-                EvalCtx { layout: &current.layout, row: row.cells(), params, agg_values: None };
-            if eval_predicate(cond, &ctx)? {
+        for (row, matched) in current.rows.into_iter().zip(flags) {
+            if matched? {
                 kept.push(row);
             }
         }
