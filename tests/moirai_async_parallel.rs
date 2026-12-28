@@ -144,3 +144,40 @@ fn scheduler_executes_sync_and_async_tasks_on_moirai() {
     let failed = scheduler.get_tasks_by_status(TaskStatus::Failed(String::new())).expect("failed");
     assert_eq!(failed.len(), 1);
 }
+
+#[test]
+fn async_snapshot_reader_isolates_reads_while_writer_commits_on_moirai() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let profile = dir.path().join("async_snap_v4");
+
+    moirai_executor::block_on(async {
+        let conn = AsyncConnection::open_sql_transactional(&profile).expect("open async v4");
+        conn.execute("CREATE TABLE items (id INTEGER PRIMARY KEY, qty INTEGER NOT NULL)")
+            .await
+            .expect("create");
+        conn.execute("INSERT INTO items (id, qty) VALUES (1, 10), (2, 20)").await.expect("seed");
+
+        let reader = conn.async_snapshot_reader().await.expect("async snapshot reader");
+
+        // Writer commits a new row and updates an existing row after snapshot capture.
+        conn.execute("INSERT INTO items (id, qty) VALUES (3, 30)").await.expect("insert 3");
+        conn.execute("UPDATE items SET qty = 99 WHERE id = 1").await.expect("update 1");
+
+        // Frozen AsyncSnapshotReader still observes the pre-mutation state on Moirai.
+        let snap_res = reader
+            .query_with_params("SELECT SUM(qty) FROM items WHERE id <= $1", &[Value::Integer(10)])
+            .await
+            .expect("snapshot query");
+        let QueryResult::Data(snap_data) = snap_res else {
+            panic!("expected Data, got {snap_res:?}");
+        };
+        assert_eq!(snap_data.rows[0].values, vec![Value::Integer(30)]);
+
+        // Writer connection sees the newly committed state.
+        let live_res = conn.query("SELECT SUM(qty) FROM items").await.expect("live query");
+        let QueryResult::Data(live_data) = live_res else {
+            panic!("expected Data, got {live_res:?}");
+        };
+        assert_eq!(live_data.rows[0].values, vec![Value::Integer(149)]);
+    });
+}

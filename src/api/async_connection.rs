@@ -96,4 +96,43 @@ impl AsyncConnection {
             guard.lock().map_err(|_| OxidbError::Lock("AsyncConnection mutex poisoned".into()))?;
         conn.snapshot_reader()
     }
+
+    /// Capture an async MVCC [`AsyncSnapshotReader`] powered by Moirai.
+    pub async fn async_snapshot_reader(&self) -> Result<AsyncSnapshotReader, OxidbError> {
+        Ok(AsyncSnapshotReader { inner: self.snapshot_reader().await? })
+    }
+}
+
+/// Cloneable async read-only MVCC snapshot handle executed via Moirai's runtime
+/// without requiring Tokio.
+#[derive(Clone, Debug)]
+pub struct AsyncSnapshotReader {
+    inner: SnapshotReader,
+}
+
+impl AsyncSnapshotReader {
+    /// Execute a read-only `SELECT` or `WITH` query against the frozen snapshot on Moirai.
+    pub async fn query(&self, sql: &str) -> Result<QueryResult, OxidbError> {
+        self.query_with_params(sql, &[]).await
+    }
+
+    /// Execute a parameterized read-only `SELECT` or `WITH` query against the frozen snapshot on Moirai.
+    pub async fn query_with_params(
+        &self,
+        sql: &str,
+        params: &[Value],
+    ) -> Result<QueryResult, OxidbError> {
+        let reader = &self.inner;
+        let slot = StdMutex::new(None);
+        moirai_parallel::scope(|s| {
+            s.spawn(|| {
+                let res = reader.query_with_params(sql, params);
+                let mut guard = slot.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                *guard = Some(res);
+            });
+        });
+        slot.into_inner().unwrap_or_else(std::sync::PoisonError::into_inner).unwrap_or_else(|| {
+            Err(OxidbError::Internal("AsyncSnapshotReader Moirai task produced no result".into()))
+        })
+    }
 }
