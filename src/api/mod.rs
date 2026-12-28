@@ -3,9 +3,11 @@
 //! This module provides the public interface for interacting with the database,
 //! including connection management and query execution.
 
+mod async_connection;
 mod connection;
 pub mod types;
 
+pub use async_connection::AsyncConnection;
 pub use connection::{
     CheckpointReceipt, CommittedSnapshot, Connection, DecimalIndexSnapshot, LegacyMigrationReceipt,
     SnapshotReader, VendorMigrationReceipt,
