@@ -524,6 +524,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static> QueryExecutor<S
                     }
                 }
 
+                super::savepoints::record_before_image(self, &key)?;
                 self.store
                     .write()
                     .map_err(|e| {

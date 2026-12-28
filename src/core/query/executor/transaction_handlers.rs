@@ -46,6 +46,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
             self.lock_manager.release_locks(tx_id_to_release.0); // Pass u64 for release_locks
             self.transaction_manager.commit_transaction().map_err(OxidbError::Io)?;
             self.savepoints.clear();
+            self.savepoint_undo.clear();
             self.tx_aborted = false;
             Ok(ExecutionResult::Success)
         } else {
@@ -188,6 +189,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
                 self.transaction_manager.abort_transaction().map_err(OxidbError::Io)?;
             }
             self.savepoints.clear();
+            self.savepoint_undo.clear();
             self.tx_aborted = false;
             Ok(ExecutionResult::Success)
         } else {
@@ -227,11 +229,13 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         self.transaction_manager.finish_physical_decision(tx, committed)?;
         if !committed {
             self.rebuild_primary_indexes()?;
+            self.index_cache_valid = true;
         } else if self.decimal_catalog_mode {
             self.decimal_catalog = candidate;
         }
         self.lock_manager.release_locks(tx.0);
         self.savepoints.clear();
+        self.savepoint_undo.clear();
         self.tx_aborted = false;
         self.poisoned = false;
         Ok(ExecutionResult::Success)

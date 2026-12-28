@@ -3,12 +3,14 @@
 
 use super::agg::expr_has_agg;
 use super::ast::{
-    CteDef, EvalRow, ExtQuery, JoinKind, OrderItem, QueryBody, ScalarExpr, SelectItem, SelectStmt,
-    SetOpKind, SourceKind, TableSource,
+    CteDef, EvalRow, ExtQuery, OrderItem, QueryBody, ScalarExpr, SelectItem, SelectStmt, SetOpKind,
+    SourceKind, TableSource,
 };
 use super::eval::{eval_predicate, ColInfo, EvalCtx};
+use super::join::execute_join;
 use super::post_ops::{apply_offset_limit, apply_set_op, sort_rows};
 use super::project::{project_flat, project_grouped};
+use super::scan::{scan_base_table_from_rows, scan_table_with_hint, RowSource};
 use crate::core::common::OxidbError;
 use crate::core::storage::engine::traits::KeyValueStore;
 use crate::core::types::DataType;
@@ -30,6 +32,27 @@ impl TableData {
     }
 }
 
+enum ScanBackend<'a, S: KeyValueStore<Vec<u8>, Vec<u8>>> {
+    Store(&'a RowSource<'a, S>),
+    Rows { raw: &'a [(Vec<u8>, Vec<u8>)], sql_parity_profile: bool },
+}
+
+impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> ScanBackend<'_, S> {
+    fn scan_table(
+        &self,
+        table_name: &str,
+        filter_hint: Option<&ScalarExpr>,
+        params: &[DataType],
+    ) -> Result<TableData, OxidbError> {
+        match self {
+            Self::Store(source) => scan_table_with_hint(source, table_name, filter_hint, params),
+            Self::Rows { raw, sql_parity_profile } => {
+                scan_base_table_from_rows(raw, *sql_parity_profile, table_name)
+            }
+        }
+    }
+}
+
 pub(super) fn execute_query<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
     executor: &super::super::QueryExecutor<S>,
     query: &ExtQuery,
@@ -44,12 +67,26 @@ pub(super) fn execute_query<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + '
         .collect();
     let snapshot_id =
         executor.transaction_manager.current_active_transaction_id().map_or(0, |id| id.0);
-    let raw = executor
-        .store
-        .read()
-        .map_err(|e| OxidbError::LockTimeout(format!("store read: {e}")))?
-        .scan_visible(snapshot_id, &committed)?;
-    execute_query_on_rows(&raw, executor.sql_parity_profile, query, params, outer_ctes)
+    let store =
+        executor.store.read().map_err(|e| OxidbError::LockTimeout(format!("store read: {e}")))?;
+    let source = RowSource {
+        store: &*store,
+        snapshot_id,
+        committed: &committed,
+        index_manager: Some(&executor.index_manager),
+        sql_parity_profile: executor.sql_parity_profile,
+        index_cache_valid: executor.index_cache_valid,
+    };
+    execute_query_on_source(&source, query, params, outer_ctes)
+}
+
+pub(super) fn execute_query_on_source<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
+    source: &RowSource<'_, S>,
+    query: &ExtQuery,
+    params: &[DataType],
+    outer_ctes: &HashMap<String, TableData>,
+) -> Result<TableData, OxidbError> {
+    execute_query_with_backend(&ScanBackend::Store(source), query, params, outer_ctes)
 }
 
 pub(crate) fn execute_query_on_rows(
@@ -59,17 +96,26 @@ pub(crate) fn execute_query_on_rows(
     params: &[DataType],
     outer_ctes: &HashMap<String, TableData>,
 ) -> Result<TableData, OxidbError> {
+    let backend: ScanBackend<'_, crate::core::storage::engine::SimpleFileKvStore> =
+        ScanBackend::Rows { raw, sql_parity_profile };
+    execute_query_with_backend(&backend, query, params, outer_ctes)
+}
+
+fn execute_query_with_backend<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
+    backend: &ScanBackend<'_, S>,
+    query: &ExtQuery,
+    params: &[DataType],
+    outer_ctes: &HashMap<String, TableData>,
+) -> Result<TableData, OxidbError> {
     let mut ctes = outer_ctes.clone();
     for cte in &query.ctes {
-        let data = eval_cte(raw, sql_parity_profile, cte, query.recursive, params, &ctes)?;
+        let data = eval_cte(backend, cte, query.recursive, params, &ctes)?;
         ctes.insert(cte.name.to_ascii_lowercase(), data);
     }
     let mut result = match &query.body {
-        QueryBody::Select(stmt) => {
-            execute_select(raw, sql_parity_profile, stmt, params, &ctes, &query.order_by)?
-        }
+        QueryBody::Select(stmt) => execute_select(backend, stmt, params, &ctes, &query.order_by)?,
         QueryBody::SetOp { .. } => {
-            let mut res = execute_body(raw, sql_parity_profile, &query.body, params, &ctes)?;
+            let mut res = execute_body(backend, &query.body, params, &ctes)?;
             if !query.order_by.is_empty() {
                 sort_rows(&mut res, &query.order_by, params)?;
             }
@@ -80,9 +126,8 @@ pub(crate) fn execute_query_on_rows(
     Ok(result)
 }
 
-fn eval_cte(
-    raw: &[(Vec<u8>, Vec<u8>)],
-    sql_parity_profile: bool,
+fn eval_cte<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
+    backend: &ScanBackend<'_, S>,
     cte: &CteDef,
     recursive: bool,
     params: &[DataType],
@@ -95,7 +140,7 @@ fn eval_cte(
             right,
         } = &cte.query.body
         {
-            let mut base = execute_body(raw, sql_parity_profile, left, params, ctes)?;
+            let mut base = execute_body(backend, left, params, ctes)?;
             if !cte.column_aliases.is_empty() {
                 rename_layout(&mut base, &cte.column_aliases, &cte.name)?;
             } else {
@@ -120,7 +165,7 @@ fn eval_cte(
                 }
                 let mut inner_ctes = ctes.clone();
                 inner_ctes.insert(cte.name.to_ascii_lowercase(), working);
-                let step = execute_body(raw, sql_parity_profile, right, params, &inner_ctes)?;
+                let step = execute_body(backend, right, params, &inner_ctes)?;
                 let mut next_rows = Vec::new();
                 for row in step.rows {
                     if *kind == SetOpKind::Union && !seen.insert(row.clone()) {
@@ -144,7 +189,7 @@ fn eval_cte(
             return Ok(data);
         }
     }
-    let mut data = execute_query_on_rows(raw, sql_parity_profile, &cte.query, params, ctes)?;
+    let mut data = execute_query_with_backend(backend, &cte.query, params, ctes)?;
     if !cte.column_aliases.is_empty() {
         rename_layout(&mut data, &cte.column_aliases, &cte.name)?;
     } else {
@@ -174,37 +219,36 @@ fn rename_layout(
     Ok(())
 }
 
-fn execute_body(
-    raw: &[(Vec<u8>, Vec<u8>)],
-    sql_parity_profile: bool,
+fn execute_body<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
+    backend: &ScanBackend<'_, S>,
     body: &QueryBody,
     params: &[DataType],
     ctes: &HashMap<String, TableData>,
 ) -> Result<TableData, OxidbError> {
     match body {
-        QueryBody::Select(stmt) => execute_select(raw, sql_parity_profile, stmt, params, ctes, &[]),
+        QueryBody::Select(stmt) => execute_select(backend, stmt, params, ctes, &[]),
         QueryBody::SetOp { kind, left, right } => {
-            let lhs = execute_body(raw, sql_parity_profile, left, params, ctes)?;
-            let rhs = execute_body(raw, sql_parity_profile, right, params, ctes)?;
+            let lhs = execute_body(backend, left, params, ctes)?;
+            let rhs = execute_body(backend, right, params, ctes)?;
             apply_set_op(*kind, lhs, rhs)
         }
     }
 }
 
-fn execute_select(
-    raw: &[(Vec<u8>, Vec<u8>)],
-    sql_parity_profile: bool,
+fn execute_select<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
+    backend: &ScanBackend<'_, S>,
     stmt: &SelectStmt,
     params: &[DataType],
     ctes: &HashMap<String, TableData>,
     outer_order_by: &[OrderItem],
 ) -> Result<TableData, OxidbError> {
+    let filter_hint = if stmt.joins.is_empty() { stmt.where_clause.as_ref() } else { None };
     let mut current = match &stmt.from {
         None => TableData { layout: Vec::new(), rows: vec![EvalRow::new(Vec::new())] },
-        Some(src) => load_source(raw, sql_parity_profile, src, params, ctes)?,
+        Some(src) => load_source(backend, src, filter_hint, params, ctes)?,
     };
     for join in &stmt.joins {
-        let right = load_source(raw, sql_parity_profile, &join.source, params, ctes)?;
+        let right = load_source(backend, &join.source, None, params, ctes)?;
         current = execute_join(join.kind, current, right, join.on.as_ref(), params)?;
     }
     if let Some(cond) = &stmt.where_clause {
@@ -251,22 +295,20 @@ fn execute_select(
     Ok(out)
 }
 
-fn load_source(
-    raw: &[(Vec<u8>, Vec<u8>)],
-    sql_parity_profile: bool,
+fn load_source<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
+    backend: &ScanBackend<'_, S>,
     source: &TableSource,
+    filter_hint: Option<&ScalarExpr>,
     params: &[DataType],
     ctes: &HashMap<String, TableData>,
 ) -> Result<TableData, OxidbError> {
     let mut data = match &source.kind {
-        SourceKind::Subquery(sub) => {
-            execute_query_on_rows(raw, sql_parity_profile, sub, params, ctes)?
-        }
+        SourceKind::Subquery(sub) => execute_query_with_backend(backend, sub, params, ctes)?,
         SourceKind::Table(name) => {
             if let Some(cte) = ctes.get(&name.to_ascii_lowercase()) {
                 cte.clone()
             } else {
-                scan_base_table(raw, sql_parity_profile, name)?
+                backend.scan_table(name, filter_hint, params)?
             }
         }
     };
@@ -276,133 +318,4 @@ fn load_source(
         }
     }
     Ok(data)
-}
-
-fn scan_base_table(
-    raw: &[(Vec<u8>, Vec<u8>)],
-    sql_parity_profile: bool,
-    table_name: &str,
-) -> Result<TableData, OxidbError> {
-    let schema_key = format!("schema:{table_name}");
-    let schema_bytes = raw
-        .iter()
-        .find(|(k, _)| k.as_slice() == schema_key.as_bytes())
-        .map(|(_, v)| v.as_slice())
-        .ok_or_else(|| OxidbError::TableNotFound(table_name.to_owned()))?;
-    let schema: crate::core::types::Schema =
-        serde_json::from_slice(schema_bytes).map_err(OxidbError::Json)?;
-
-    let pk_cols = schema.primary_key_columns();
-    let single_pk = (pk_cols.len() == 1).then(|| pk_cols[0]);
-    let prefix = if pk_cols.len() > 1 {
-        format!("{table_name}_cpk_")
-    } else if let Some(col) = single_pk {
-        format!("{table_name}_pk_{col}_")
-    } else {
-        format!("{table_name}_")
-    };
-    let mut rows = Vec::new();
-    for (key, bytes) in raw {
-        if key.starts_with(b"schema:")
-            || key.starts_with(b"_schema_")
-            || key.starts_with(b"sys:seq:")
-            || key.starts_with(b"sys:index:")
-        {
-            continue;
-        }
-        let Some(suffix) = key.strip_prefix(prefix.as_bytes()) else {
-            continue;
-        };
-        if pk_cols.is_empty()
-            && std::str::from_utf8(suffix)
-                .ok()
-                .and_then(|s| uuid::Uuid::parse_str(s).ok())
-                .is_none()
-        {
-            continue;
-        }
-        let cells = if sql_parity_profile
-            && pk_cols.len() == 1
-            && schema
-                .columns
-                .iter()
-                .find(|c| c.name == pk_cols[0])
-                .is_some_and(|c| c.data_type == crate::core::common::types::ColumnType::Integer)
-        {
-            let (_, vals) = super::super::profile_rows::decode_profile_row_for_schema(
-                key, bytes, table_name, &schema,
-            )?;
-            vals
-        } else {
-            let val = crate::core::common::serialization::deserialize_data_type(bytes)?;
-            let DataType::Map(map) = val else {
-                return Err(OxidbError::Storage("Expected row map".into()));
-            };
-            schema
-                .columns
-                .iter()
-                .map(|c| map.0.get(c.name.as_bytes()).cloned().unwrap_or(DataType::Null))
-                .collect()
-        };
-        rows.push(EvalRow::new(cells));
-    }
-    let layout = schema
-        .columns
-        .iter()
-        .map(|c| ColInfo::new(Some(table_name.to_owned()), c.name.clone()))
-        .collect();
-    Ok(TableData { layout, rows })
-}
-
-fn execute_join(
-    kind: JoinKind,
-    left: TableData,
-    right: TableData,
-    on: Option<&ScalarExpr>,
-    params: &[DataType],
-) -> Result<TableData, OxidbError> {
-    let mut layout = left.layout.clone();
-    layout.extend(right.layout.clone());
-    let left_len = left.layout.len();
-    let right_len = right.layout.len();
-    let mut rows = Vec::new();
-    let mut right_matched = vec![false; right.rows.len()];
-
-    for lrow in &left.rows {
-        let mut l_matched = false;
-        for (ri, rrow) in right.rows.iter().enumerate() {
-            let mut combined = Vec::with_capacity(left_len + right_len);
-            combined.extend_from_slice(lrow.cells());
-            combined.extend_from_slice(rrow.cells());
-            let matches = match (kind, on) {
-                (JoinKind::Cross, _) => true,
-                (_, Some(cond)) => {
-                    let ctx = EvalCtx { layout: &layout, row: &combined, params, agg_values: None };
-                    eval_predicate(cond, &ctx)?
-                }
-                (_, None) => true,
-            };
-            if matches {
-                l_matched = true;
-                right_matched[ri] = true;
-                rows.push(EvalRow::new(combined));
-            }
-        }
-        if !l_matched && matches!(kind, JoinKind::Left | JoinKind::Full) {
-            let mut combined = Vec::with_capacity(left_len + right_len);
-            combined.extend_from_slice(lrow.cells());
-            combined.resize(left_len + right_len, DataType::Null);
-            rows.push(EvalRow::new(combined));
-        }
-    }
-    if matches!(kind, JoinKind::Right | JoinKind::Full) {
-        for (ri, rrow) in right.rows.iter().enumerate() {
-            if !right_matched[ri] {
-                let mut combined = vec![DataType::Null; left_len];
-                combined.extend_from_slice(rrow.cells());
-                rows.push(EvalRow::new(combined));
-            }
-        }
-    }
-    Ok(TableData { layout, rows })
 }

@@ -13,9 +13,11 @@ mod eval_arith;
 mod eval_funcs;
 pub(crate) mod expr_parser;
 mod expr_types;
+mod join;
 pub(crate) mod lexer;
 mod post_ops;
 mod project;
+mod scan;
 mod select_parser;
 mod snapshot;
 
