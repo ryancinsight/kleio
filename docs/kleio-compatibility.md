@@ -29,11 +29,30 @@ comparisons for unordered or keyless data. Preserve retry and interruption
 semantics. PostgreSQL logical replication itself does not copy DDL or sequence
 state, so live cutover needs explicit checks for both.
 
+## Current milestone status
+
+- **Increment 0 (Embedded):** Complete for leased profiles `v1`–`v4`, including
+  checkpointing (`checkpoint.snap`), MVCC `SnapshotReader` /
+  `AsyncSnapshotReader`, buffered decision-only WAL sync (`#124`), and
+  authoritative WAL identity recovery (`#193`).
+- **Increment 1 (Dialects):** Broad `v4` PG/MariaDB SQL parity implemented
+  across Waves 1–2 (`#195`, `#196`), including index-backed scans, hash joins,
+  delta savepoints, subqueries, window functions, views, `INFORMATION_SCHEMA`,
+  JSONB/temporal/regex operators, and `FILTER` aggregates.
+- **Increment 2 (Open and migrate):** `vendor_import` v1 remains intact for
+  single-table PG/MariaDB CI oracles; `vendor_import_v2` (`#197`) adds bounded
+  streaming multi-table JSONL import into `v4` with all `v4` types, constraints,
+  foreign keys, and `SERIAL`/`IDENTITY` sequence restoration.
+- **Increment 3 (Clients and operations):** Not yet started (wire protocol,
+  stock client scenarios, and live cutover remain open).
+
 ## Atlas provider boundaries
 
-- **Moirai:** bounded ordered import/runtime and background jobs; Kleio retains
-  transaction lifetime and commit ordering. Isolate old Tokio/HTTP/RAG adapters
-  before moving the scheduler so embedding does not require them.
+- **Moirai:** Integrated via `moirai-parallel`, `moirai-async`, and
+  `moirai-executor` (`default-features = false`). Root `kleio-db` has zero Tokio
+  in normal, dev, or build dependencies (`#194`). `AsyncConnection`,
+  `AsyncSnapshotReader`, `Scheduler`, and parallel `v4` `WHERE` filtering run
+  on Moirai while Kleio retains transaction lifetime and commit ordering.
 - **Mnemosyne:** backing storage for qualified arenas/scratch and buffer allocation;
   Kleio owns page identity, pinning, dirty/eviction state and durability policy.
 - **Melinoe:** evaluate branded scoped ownership for temporary buffers or disjoint

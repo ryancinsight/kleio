@@ -324,3 +324,32 @@ Table-specific, FULL and parameterized targets are not admitted. A
 parameterized execution of the bare statement accepts exactly zero values.
 
 This SQL command is not admitted by leased profiles v1, v2 or v3.
+
+## SQL parity profile `v4`
+
+`Connection::open_sql_transactional(directory)` opens the opt-in leased `v4`
+profile, extending the single-writer physical-WAL contract of `v1`–`v3` with:
+
+- **Expanded SQL surface:** full PG/MariaDB column types, `UNIQUE`, `CHECK`
+  (3VL), `DEFAULT`, `FOREIGN KEY`, composite PKs, column-level
+  `SERIAL`/`IDENTITY` sequences (`sys:seq:<table>.<col>`), views and
+  `INFORMATION_SCHEMA`, subqueries, window functions, CTEs, extended DML
+  (`INSERT ... SELECT`, `ON CONFLICT` / `ON DUPLICATE KEY`, `RETURNING`,
+  `TRUNCATE`), JSONB/temporal/regex operators, and `FILTER` aggregates. See
+  [sql_support.md](sql_support.md).
+- **Checkpointing (`checkpoint.snap`):** crash-safe snapshot creation and WAL
+  rotation via `Connection::checkpoint` returning `CheckpointReceipt`.
+- **MVCC snapshot readers:** `SnapshotReader` and Moirai-backed
+  `AsyncSnapshotReader` (`AsyncConnection::async_snapshot_reader`) expose
+  consistent read views without blocking the writer.
+- **Execution & savepoints:** zero-copy `RowSource` scans with O(1) PK lookups
+  and secondary index seeks, O(N + M) canonical hash joins, and O(1) create /
+  O(delta) rollback `SAVEPOINT` before-images with PostgreSQL `25P02` semantics.
+- **Buffered WAL & authoritative recovery:** the physical WAL keeps its append
+  handle open with exact pre-allocation and calls `sync_all()` only on deciding
+  records (`#124`). `RecoveryManager` verifies that `WalReader` and replay
+  target the same canonical WAL identity and fails closed before mutating state
+  if they disagree (`#193`).
+- **Moirai concurrency:** `kleio-db` embeds with zero Tokio dependencies
+  (normal, dev, or build). Async wrappers and parallel `WHERE` scans execute on
+  `moirai-async`, `moirai-executor`, and `moirai-parallel` (`#194`).
