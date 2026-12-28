@@ -365,6 +365,11 @@ impl Connection {
         if let Some(ctrl) = savepoints::try_execute_tx_control(&mut self.executor, sql)? {
             return Ok(Some(Self::execution_result_to_query_result(ctrl)));
         }
+        if let Some(view_res) =
+            crate::core::query::executor::views::try_execute_view_ddl(&mut self.executor, sql)?
+        {
+            return Ok(Some(Self::execution_result_to_query_result(view_res)));
+        }
         if let Some(ext) = relational::try_execute_extended_select(&self.executor, sql, params)? {
             return Ok(Some(Self::execution_result_to_query_result(ext)));
         }

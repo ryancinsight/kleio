@@ -142,7 +142,7 @@ fn eval_key_tuple(
     row: &[DataType],
     params: &[DataType],
 ) -> Result<Option<Vec<CanonicalJoinKey>>, OxidbError> {
-    let ctx = EvalCtx { layout, row, params, agg_values: None };
+    let ctx = EvalCtx::new(layout, row, params);
     let mut keys = Vec::with_capacity(exprs.len());
     for expr in exprs {
         let mut cursor = 0;
@@ -209,7 +209,7 @@ fn execute_hash_join(
                     let mut combined = Vec::with_capacity(left_len + right_len);
                     combined.extend_from_slice(lrow.cells());
                     combined.extend_from_slice(rrow.cells());
-                    let ctx = EvalCtx { layout: &layout, row: &combined, params, agg_values: None };
+                    let ctx = EvalCtx::new(&layout, &combined, params);
                     if eval_predicate(cond, &ctx)? {
                         l_matched = true;
                         right_matched[ri] = true;
@@ -260,7 +260,7 @@ fn execute_nested_loop_join(
             let matches = match (kind, on) {
                 (JoinKind::Cross, _) => true,
                 (_, Some(cond)) => {
-                    let ctx = EvalCtx { layout: &layout, row: &combined, params, agg_values: None };
+                    let ctx = EvalCtx::new(&layout, &combined, params);
                     eval_predicate(cond, &ctx)?
                 }
                 (_, None) => true,

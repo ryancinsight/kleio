@@ -6,10 +6,12 @@
 
 mod agg;
 pub(crate) mod ast;
+mod catalog;
 mod dispatch;
 mod engine;
 pub(crate) mod eval;
 mod eval_arith;
+mod eval_ext;
 mod eval_funcs;
 pub(crate) mod expr_parser;
 mod expr_types;
@@ -17,10 +19,13 @@ mod join;
 pub(crate) mod lexer;
 mod post_ops;
 mod project;
+mod regex;
 mod scan;
 mod select_parser;
 mod snapshot;
+mod subquery;
+mod window;
 
 pub(crate) use dispatch::try_execute_extended_select;
-pub(crate) use engine::execute_query_on_rows;
+pub(crate) use engine::{execute_query_on_rows, TableData};
 pub(crate) use snapshot::execute_select_on_snapshot;

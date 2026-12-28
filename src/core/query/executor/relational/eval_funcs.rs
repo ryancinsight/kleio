@@ -263,6 +263,18 @@ pub(super) fn eval_func(name: &str, args: Vec<DataType>) -> Result<DataType, Oxi
         "FLOOR" => eval_floor_ceil(name, args, true),
         "CEIL" | "CEILING" => eval_floor_ceil(name, args, false),
         "SIGN" => eval_sign(args),
+        "NOW" | "CURRENT_TIMESTAMP" => {
+            expect_arity(name, &args, 0)?;
+            super::eval_ext::eval_now()
+        }
+        "CURRENT_DATE" => {
+            expect_arity(name, &args, 0)?;
+            super::eval_ext::eval_current_date()
+        }
+        "EXTRACT" => super::eval_ext::eval_extract(args),
+        "DATE_TRUNC" => super::eval_ext::eval_date_trunc(args),
+        "JSONB_EXTRACT_PATH" => super::eval_ext::eval_json_extract_path(args, false),
+        "JSONB_EXTRACT_PATH_TEXT" => super::eval_ext::eval_json_extract_path(args, true),
         _ => Err(OxidbError::NotImplemented { feature: format!("Scalar function '{name}'") }),
     }
 }

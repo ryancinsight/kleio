@@ -3,8 +3,10 @@
 use super::agg::{collect_agg_calls, eval_group_aggs, partition_groups, AggCall};
 use super::ast::{EvalRow, OrderItem, ScalarExpr, SelectItem, SelectStmt};
 use super::engine::TableData;
-use super::eval::{eval_expr, eval_predicate, ColInfo, EvalCtx};
+use super::eval::{eval_expr, eval_predicate, ColInfo, EvalCtx, SubqueryRunner};
 use super::post_ops::sort_rows_with_keys;
+use super::subquery::OuterScope;
+use super::window::{collect_window_calls, eval_windows, WindowCall};
 use crate::core::common::OxidbError;
 use crate::core::types::DataType;
 
@@ -17,8 +19,9 @@ fn eval_order_keys(
     order_agg: Option<&[DataType]>,
     order_by: &[OrderItem],
 ) -> Result<EvalRow, OxidbError> {
-    let out_ctx = EvalCtx { layout: out_layout, row: projected, params, agg_values: None };
-    let in_ctx = EvalCtx { layout: input_layout, row: input_row, params, agg_values: order_agg };
+    let out_ctx = EvalCtx::new(out_layout, projected, params);
+    let mut in_ctx = EvalCtx::new(input_layout, input_row, params);
+    in_ctx.agg_values = order_agg;
     let mut keys = Vec::with_capacity(order_by.len());
     for item in order_by {
         let val = match &item.expr {
@@ -47,14 +50,29 @@ pub(super) fn project_flat(
     items: &[SelectItem],
     params: &[DataType],
     order_by: &[OrderItem],
+    outer: Option<&OuterScope<'_>>,
+    subquery_runner: Option<&SubqueryRunner<'_>>,
 ) -> Result<TableData, OxidbError> {
+    let mut win_calls: Vec<WindowCall> = Vec::new();
+    let mut win_ranges: Vec<(usize, usize)> = Vec::with_capacity(items.len());
+    for item in items {
+        let start = win_calls.len();
+        if let SelectItem::Expr { expr, .. } = item {
+            collect_window_calls(expr, &mut win_calls);
+        }
+        win_ranges.push((start, win_calls.len()));
+    }
+    let win_matrix = if win_calls.is_empty() {
+        Vec::new()
+    } else {
+        eval_windows(&data.rows, &data.layout, params, &win_calls)?
+    };
     let out_layout = build_output_layout(&data.layout, items)?;
     let mut out_rows = Vec::with_capacity(data.rows.len());
     let mut sort_keys = Vec::with_capacity(if order_by.is_empty() { 0 } else { data.rows.len() });
-    for row in &data.rows {
-        let ctx = EvalCtx { layout: &data.layout, row: row.cells(), params, agg_values: None };
+    for (row_idx, row) in data.rows.iter().enumerate() {
         let mut cells = Vec::with_capacity(out_layout.len());
-        for item in items {
+        for (item, (ws, we)) in items.iter().zip(&win_ranges) {
             match item {
                 SelectItem::Wildcard => cells.extend_from_slice(row.cells()),
                 SelectItem::QualifiedWildcard(tbl) => {
@@ -65,6 +83,12 @@ pub(super) fn project_flat(
                     }
                 }
                 SelectItem::Expr { expr, .. } => {
+                    let mut ctx = EvalCtx::new(&data.layout, row.cells(), params);
+                    ctx.outer = outer;
+                    ctx.subquery_runner = subquery_runner;
+                    if !win_matrix.is_empty() {
+                        ctx.window_values = Some(&win_matrix[row_idx][*ws..*we]);
+                    }
                     let mut cursor = 0;
                     cells.push(eval_expr(expr, &ctx, &mut cursor)?);
                 }
@@ -94,6 +118,8 @@ pub(super) fn project_grouped(
     stmt: &SelectStmt,
     params: &[DataType],
     order_by: &[OrderItem],
+    outer: Option<&OuterScope<'_>>,
+    subquery_runner: Option<&SubqueryRunner<'_>>,
 ) -> Result<TableData, OxidbError> {
     let groups = partition_groups(&data.rows, &stmt.group_by, &data.layout, params)?;
     let mut calls: Vec<AggCall> = Vec::new();
@@ -119,12 +145,10 @@ pub(super) fn project_grouped(
     for (rep, indices) in &groups {
         let agg_vals = eval_group_aggs(&data.rows, indices, &calls, &data.layout, params)?;
         if let Some(having) = &stmt.having {
-            let ctx = EvalCtx {
-                layout: &data.layout,
-                row: rep.cells(),
-                params,
-                agg_values: Some(&agg_vals[having_start..order_start]),
-            };
+            let mut ctx = EvalCtx::new(&data.layout, rep.cells(), params);
+            ctx.agg_values = Some(&agg_vals[having_start..order_start]);
+            ctx.outer = outer;
+            ctx.subquery_runner = subquery_runner;
             if !eval_predicate(having, &ctx)? {
                 continue;
             }
@@ -141,12 +165,10 @@ pub(super) fn project_grouped(
                     }
                 }
                 SelectItem::Expr { expr, .. } => {
-                    let ctx = EvalCtx {
-                        layout: &data.layout,
-                        row: rep.cells(),
-                        params,
-                        agg_values: Some(&agg_vals[*s..*e]),
-                    };
+                    let mut ctx = EvalCtx::new(&data.layout, rep.cells(), params);
+                    ctx.agg_values = Some(&agg_vals[*s..*e]);
+                    ctx.outer = outer;
+                    ctx.subquery_runner = subquery_runner;
                     let mut cursor = 0;
                     cells.push(eval_expr(expr, &ctx, &mut cursor)?);
                 }

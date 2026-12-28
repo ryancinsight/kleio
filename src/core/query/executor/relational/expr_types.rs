@@ -1,28 +1,72 @@
 //! Function-call and `CAST` type parsing helpers for `expr_parser`.
 
-use super::ast::{AggKind, CastType, ScalarExpr};
+use super::ast::{AggKind, CastType, ScalarExpr, WindowFunc, WindowSpec};
 use super::expr_parser::Cursor;
 use super::lexer::Tok;
 use crate::core::common::OxidbError;
 
 impl<'a> Cursor<'a> {
     pub(super) fn parse_call(&mut self, upper: &str, raw: &str) -> Result<ScalarExpr, OxidbError> {
+        if upper == "EXTRACT" {
+            let field = self.expect_ident()?;
+            self.expect_kw("FROM")?;
+            let expr = self.parse_expr()?;
+            self.expect_tok(&Tok::RParen, "')'")?;
+            return Ok(ScalarExpr::Func {
+                name: "EXTRACT".into(),
+                args: vec![ScalarExpr::Str(field), expr],
+            });
+        }
+        if matches!(
+            upper,
+            "ROW_NUMBER" | "RANK" | "DENSE_RANK" | "LAG" | "LEAD" | "FIRST_VALUE" | "LAST_VALUE"
+        ) {
+            let func = self.parse_window_func(upper)?;
+            let over = self.parse_over_clause()?;
+            return Ok(ScalarExpr::Window { func: Box::new(func), over });
+        }
         if let Some(kind) = match upper {
             "COUNT" => Some(AggKind::Count),
             "SUM" => Some(AggKind::Sum),
             "AVG" => Some(AggKind::Avg),
             "MIN" => Some(AggKind::Min),
             "MAX" => Some(AggKind::Max),
+            "STRING_AGG" | "GROUP_CONCAT" => Some(AggKind::StringAgg),
             _ => None,
         } {
-            if kind == AggKind::Count && self.eat_tok(&Tok::Star) {
+            let (distinct, arg, delim) = if kind == AggKind::Count && self.eat_tok(&Tok::Star) {
                 self.expect_tok(&Tok::RParen, "')'")?;
-                return Ok(ScalarExpr::Aggregate { kind, distinct: false, arg: None });
+                (false, None, None)
+            } else {
+                let distinct = self.eat_kw("DISTINCT");
+                let arg = self.parse_expr()?;
+                let delim = if kind == AggKind::StringAgg && self.eat_tok(&Tok::Comma) {
+                    Some(Box::new(self.parse_expr()?))
+                } else if kind == AggKind::StringAgg {
+                    Some(Box::new(ScalarExpr::Str(",".into())))
+                } else {
+                    None
+                };
+                self.expect_tok(&Tok::RParen, "')'")?;
+                (distinct, Some(Box::new(arg)), delim)
+            };
+            let filter = if self.eat_kw("FILTER") {
+                self.expect_tok(&Tok::LParen, "'('")?;
+                self.expect_kw("WHERE")?;
+                let cond = self.parse_expr()?;
+                self.expect_tok(&Tok::RParen, "')'")?;
+                Some(Box::new(cond))
+            } else {
+                None
+            };
+            if self.is_kw("OVER") {
+                let over = self.parse_over_clause()?;
+                return Ok(ScalarExpr::Window {
+                    func: Box::new(WindowFunc::Agg { kind, distinct, arg, delim, filter }),
+                    over,
+                });
             }
-            let distinct = self.eat_kw("DISTINCT");
-            let arg = self.parse_expr()?;
-            self.expect_tok(&Tok::RParen, "')'")?;
-            return Ok(ScalarExpr::Aggregate { kind, distinct, arg: Some(Box::new(arg)) });
+            return Ok(ScalarExpr::Aggregate { kind, distinct, arg, delim, filter });
         }
         if upper == "POSITION" {
             let needle = self.parse_concat(0)?;
@@ -126,6 +170,76 @@ impl<'a> Cursor<'a> {
             "JSON" | "JSONB" => Ok(CastType::Json),
             other => Err(OxidbError::SqlParsing(format!("Unsupported CAST type '{other}'"))),
         }
+    }
+
+    fn parse_window_func(&mut self, upper: &str) -> Result<WindowFunc, OxidbError> {
+        let mut args = Vec::new();
+        if !self.eat_tok(&Tok::RParen) {
+            loop {
+                args.push(self.parse_expr()?);
+                if !self.eat_tok(&Tok::Comma) {
+                    break;
+                }
+            }
+            self.expect_tok(&Tok::RParen, "')'")?;
+        }
+        match upper {
+            "ROW_NUMBER" => Ok(WindowFunc::RowNumber),
+            "RANK" => Ok(WindowFunc::Rank),
+            "DENSE_RANK" => Ok(WindowFunc::DenseRank),
+            "FIRST_VALUE" => {
+                let expr = args.into_iter().next().ok_or_else(|| {
+                    OxidbError::SqlParsing("FIRST_VALUE requires 1 argument".into())
+                })?;
+                Ok(WindowFunc::FirstValue(Box::new(expr)))
+            }
+            "LAST_VALUE" => {
+                let expr = args.into_iter().next().ok_or_else(|| {
+                    OxidbError::SqlParsing("LAST_VALUE requires 1 argument".into())
+                })?;
+                Ok(WindowFunc::LastValue(Box::new(expr)))
+            }
+            "LAG" | "LEAD" => {
+                let mut iter = args.into_iter();
+                let expr = iter.next().ok_or_else(|| {
+                    OxidbError::SqlParsing(format!("{upper} requires at least 1 argument"))
+                })?;
+                let offset = match iter.next() {
+                    None => 1usize,
+                    Some(ScalarExpr::Int(n)) if n >= 0 => n as usize,
+                    _ => {
+                        return Err(OxidbError::SqlParsing(format!(
+                            "{upper} offset must be a non-negative integer"
+                        )));
+                    }
+                };
+                let default = iter.next().map(Box::new);
+                if upper == "LAG" {
+                    Ok(WindowFunc::Lag { expr: Box::new(expr), offset, default })
+                } else {
+                    Ok(WindowFunc::Lead { expr: Box::new(expr), offset, default })
+                }
+            }
+            _ => Err(OxidbError::SqlParsing(format!("Unknown window function '{upper}'"))),
+        }
+    }
+
+    fn parse_over_clause(&mut self) -> Result<WindowSpec, OxidbError> {
+        self.expect_kw("OVER")?;
+        self.expect_tok(&Tok::LParen, "'('")?;
+        let mut partition_by = Vec::new();
+        if self.eat_kw("PARTITION") {
+            self.expect_kw("BY")?;
+            loop {
+                partition_by.push(self.parse_expr()?);
+                if !self.eat_tok(&Tok::Comma) {
+                    break;
+                }
+            }
+        }
+        let order_by = self.parse_optional_order_by()?;
+        self.expect_tok(&Tok::RParen, "')'")?;
+        Ok(WindowSpec { partition_by, order_by })
     }
 
     fn parse_small_num(&mut self, label: &str) -> Result<u8, OxidbError> {

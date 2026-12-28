@@ -107,9 +107,22 @@ impl<'a> Cursor<'a> {
 
     fn parse_not(&mut self, depth: usize) -> Result<ScalarExpr, OxidbError> {
         check_depth(depth)?;
+        if self.is_kw("NOT") && self.peek_at(1).is_some_and(|l| l.is_kw("EXISTS")) {
+            self.pos += 2;
+            self.expect_tok(&Tok::LParen, "'('")?;
+            let query = self.parse_query()?;
+            self.expect_tok(&Tok::RParen, "')'")?;
+            return Ok(ScalarExpr::Exists { query: Box::new(query), negated: true });
+        }
         if self.eat_kw("NOT") {
             let inner = self.parse_not(depth + 1)?;
             return Ok(ScalarExpr::Unary { op: UnOp::Not, expr: Box::new(inner) });
+        }
+        if self.eat_kw("EXISTS") {
+            self.expect_tok(&Tok::LParen, "'('")?;
+            let query = self.parse_query()?;
+            self.expect_tok(&Tok::RParen, "')'")?;
+            return Ok(ScalarExpr::Exists { query: Box::new(query), negated: false });
         }
         self.parse_comparison(depth + 1)
     }
@@ -143,7 +156,11 @@ impl<'a> Cursor<'a> {
             }
             let negated = if self.is_kw("NOT")
                 && self.peek_at(1).is_some_and(|l| {
-                    l.is_kw("IN") || l.is_kw("BETWEEN") || l.is_kw("LIKE") || l.is_kw("ILIKE")
+                    l.is_kw("IN")
+                        || l.is_kw("BETWEEN")
+                        || l.is_kw("LIKE")
+                        || l.is_kw("ILIKE")
+                        || l.is_kw("REGEXP")
                 }) {
                 self.pos += 1;
                 true
@@ -164,6 +181,16 @@ impl<'a> Cursor<'a> {
             }
             if self.eat_kw("IN") {
                 self.expect_tok(&Tok::LParen, "'('")?;
+                if self.is_kw("SELECT") || self.is_kw("WITH") {
+                    let query = self.parse_query()?;
+                    self.expect_tok(&Tok::RParen, "')'")?;
+                    expr = ScalarExpr::InSubquery {
+                        expr: Box::new(expr),
+                        query: Box::new(query),
+                        negated,
+                    };
+                    continue;
+                }
                 let mut list = Vec::new();
                 if !self.eat_tok(&Tok::RParen) {
                     loop {
@@ -175,6 +202,15 @@ impl<'a> Cursor<'a> {
                     self.expect_tok(&Tok::RParen, "')'")?;
                 }
                 expr = ScalarExpr::InList { expr: Box::new(expr), list, negated };
+                continue;
+            }
+            if self.eat_kw("REGEXP") {
+                let pattern = self.parse_concat(depth + 1)?;
+                expr = ScalarExpr::Binary {
+                    op: if negated { BinOp::RegexNotMatch } else { BinOp::RegexMatch },
+                    left: Box::new(expr),
+                    right: Box::new(pattern),
+                };
                 continue;
             }
             if self.eat_kw("LIKE") {
@@ -205,6 +241,11 @@ impl<'a> Cursor<'a> {
                 Some(Tok::Le) => Some(BinOp::Le),
                 Some(Tok::Gt) => Some(BinOp::Gt),
                 Some(Tok::Ge) => Some(BinOp::Ge),
+                Some(Tok::JsonContains) => Some(BinOp::JsonContains),
+                Some(Tok::RegexMatch) => Some(BinOp::RegexMatch),
+                Some(Tok::RegexNotMatch) => Some(BinOp::RegexNotMatch),
+                Some(Tok::RegexIMatch) => Some(BinOp::RegexIMatch),
+                Some(Tok::RegexNotIMatch) => Some(BinOp::RegexNotIMatch),
                 _ => None,
             };
             if let Some(op) = op {
@@ -284,9 +325,27 @@ impl<'a> Cursor<'a> {
 
     fn parse_postfix(&mut self, depth: usize) -> Result<ScalarExpr, OxidbError> {
         let mut expr = self.parse_primary(depth + 1)?;
-        while self.eat_tok(&Tok::DoubleColon) {
-            let target = self.parse_cast_type()?;
-            expr = ScalarExpr::Cast { expr: Box::new(expr), target };
+        loop {
+            if self.eat_tok(&Tok::DoubleColon) {
+                let target = self.parse_cast_type()?;
+                expr = ScalarExpr::Cast { expr: Box::new(expr), target };
+            } else if self.eat_tok(&Tok::Arrow) {
+                let key = self.parse_primary(depth + 1)?;
+                expr = ScalarExpr::Binary {
+                    op: BinOp::JsonArrow,
+                    left: Box::new(expr),
+                    right: Box::new(key),
+                };
+            } else if self.eat_tok(&Tok::ArrowText) {
+                let key = self.parse_primary(depth + 1)?;
+                expr = ScalarExpr::Binary {
+                    op: BinOp::JsonArrowText,
+                    left: Box::new(expr),
+                    right: Box::new(key),
+                };
+            } else {
+                break;
+            }
         }
         Ok(expr)
     }
@@ -338,9 +397,15 @@ impl<'a> Cursor<'a> {
                 Ok(ScalarExpr::Param(*n - 1))
             }
             Tok::LParen => {
-                let inner = self.parse_expr()?;
-                self.expect_tok(&Tok::RParen, "')'")?;
-                Ok(inner)
+                if self.is_kw("SELECT") || self.is_kw("WITH") {
+                    let query = self.parse_query()?;
+                    self.expect_tok(&Tok::RParen, "')'")?;
+                    Ok(ScalarExpr::ScalarSubquery(Box::new(query)))
+                } else {
+                    let inner = self.parse_expr()?;
+                    self.expect_tok(&Tok::RParen, "')'")?;
+                    Ok(inner)
+                }
             }
             Tok::QuotedIdent(name) => self.parse_ident_tail(name.clone()),
             Tok::Word(raw) => {
@@ -349,6 +414,12 @@ impl<'a> Cursor<'a> {
                     "NULL" => Ok(ScalarExpr::Null),
                     "TRUE" => Ok(ScalarExpr::Bool(true)),
                     "FALSE" => Ok(ScalarExpr::Bool(false)),
+                    "CURRENT_DATE" => {
+                        Ok(ScalarExpr::Func { name: "CURRENT_DATE".into(), args: vec![] })
+                    }
+                    "CURRENT_TIMESTAMP" => {
+                        Ok(ScalarExpr::Func { name: "CURRENT_TIMESTAMP".into(), args: vec![] })
+                    }
                     "CASE" => self.parse_case(),
                     "CAST" => {
                         self.expect_tok(&Tok::LParen, "'('")?;

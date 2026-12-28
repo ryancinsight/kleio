@@ -30,6 +30,13 @@ pub(crate) enum Tok {
     Ge,
     Concat,
     DoubleColon,
+    Arrow,
+    ArrowText,
+    JsonContains,
+    RegexMatch,
+    RegexNotMatch,
+    RegexIMatch,
+    RegexNotIMatch,
 }
 
 #[derive(Debug, Clone)]
@@ -225,6 +232,30 @@ pub(crate) fn tokenize(sql: &str) -> Result<Vec<Lexeme>, OxidbError> {
                 i += 3;
                 Tok::NullSafeEq
             }
+            ('-', Some('>'), Some('>')) => {
+                i += 3;
+                Tok::ArrowText
+            }
+            ('!', Some('~'), Some('*')) => {
+                i += 3;
+                Tok::RegexNotIMatch
+            }
+            ('-', Some('>'), _) => {
+                i += 2;
+                Tok::Arrow
+            }
+            ('@', Some('>'), _) => {
+                i += 2;
+                Tok::JsonContains
+            }
+            ('~', Some('*'), _) => {
+                i += 2;
+                Tok::RegexIMatch
+            }
+            ('!', Some('~'), _) => {
+                i += 2;
+                Tok::RegexNotMatch
+            }
             ('<', Some('>'), _) | ('!', Some('='), _) => {
                 i += 2;
                 Tok::NotEq
@@ -300,6 +331,10 @@ pub(crate) fn tokenize(sql: &str) -> Result<Vec<Lexeme>, OxidbError> {
             ('>', _, _) => {
                 i += 1;
                 Tok::Gt
+            }
+            ('~', _, _) => {
+                i += 1;
+                Tok::RegexMatch
             }
             other => {
                 return Err(OxidbError::SqlParsing(format!(

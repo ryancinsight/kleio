@@ -2,7 +2,7 @@
 //! with exact `DECIMAL` accumulation and SQL NULL-equals-NULL grouping keys.
 
 use super::ast::{AggKind, EvalRow, ScalarExpr};
-use super::eval::{eval_expr, values_order, ColInfo, EvalCtx};
+use super::eval::{eval_expr, format_data_type_text, values_order, ColInfo, EvalCtx};
 use crate::core::common::types::Decimal;
 use crate::core::common::OxidbError;
 use crate::core::types::{DataType, OrderedFloat};
@@ -14,13 +14,21 @@ pub(super) struct AggCall {
     pub(super) kind: AggKind,
     pub(super) distinct: bool,
     pub(super) arg: Option<ScalarExpr>,
+    pub(super) delim: Option<ScalarExpr>,
+    pub(super) filter: Option<ScalarExpr>,
 }
 
 /// Collect aggregate calls in pre-order traversal matching `eval_expr`'s cursor order.
 pub(super) fn collect_agg_calls(expr: &ScalarExpr, out: &mut Vec<AggCall>) {
     match expr {
-        ScalarExpr::Aggregate { kind, distinct, arg } => {
-            out.push(AggCall { kind: *kind, distinct: *distinct, arg: arg.as_deref().cloned() });
+        ScalarExpr::Aggregate { kind, distinct, arg, delim, filter } => {
+            out.push(AggCall {
+                kind: *kind,
+                distinct: *distinct,
+                arg: arg.as_deref().cloned(),
+                delim: delim.as_deref().cloned(),
+                filter: filter.as_deref().cloned(),
+            });
         }
         ScalarExpr::Unary { expr, .. }
         | ScalarExpr::IsNull { expr, .. }
@@ -71,7 +79,11 @@ pub(super) fn collect_agg_calls(expr: &ScalarExpr, out: &mut Vec<AggCall>) {
         | ScalarExpr::Decimal(_)
         | ScalarExpr::Str(_)
         | ScalarExpr::Param(_)
-        | ScalarExpr::Column { .. } => {}
+        | ScalarExpr::Column { .. }
+        | ScalarExpr::Window { .. }
+        | ScalarExpr::Exists { .. }
+        | ScalarExpr::InSubquery { .. }
+        | ScalarExpr::ScalarSubquery(_) => {}
     }
 }
 
@@ -100,7 +112,7 @@ pub(super) fn partition_groups(
     let mut map: HashMap<EvalRow, usize> = HashMap::new();
     let mut groups: Vec<(EvalRow, Vec<usize>)> = Vec::new();
     for (row_idx, row) in rows.iter().enumerate() {
-        let ctx = EvalCtx { layout, row: row.cells(), params, agg_values: None };
+        let ctx = EvalCtx::new(layout, row.cells(), params);
         let mut key_cells = Vec::with_capacity(group_by.len());
         for gexpr in group_by {
             let mut cursor = 0;
@@ -140,15 +152,31 @@ enum SumAcc {
     Dec(Decimal),
 }
 
-fn eval_single_agg(
+pub(super) fn eval_single_agg(
     rows: &[EvalRow],
     indices: &[usize],
     call: &AggCall,
     layout: &[ColInfo],
     params: &[DataType],
 ) -> Result<DataType, OxidbError> {
+    let passes_filter = |idx: usize| -> Result<bool, OxidbError> {
+        let Some(cond) = &call.filter else {
+            return Ok(true);
+        };
+        let ctx = EvalCtx::new(layout, rows[idx].cells(), params);
+        super::eval::eval_predicate(cond, &ctx)
+    };
     if call.kind == AggKind::Count && call.arg.is_none() {
-        return Ok(DataType::Integer(indices.len() as i64));
+        if call.filter.is_none() {
+            return Ok(DataType::Integer(indices.len() as i64));
+        }
+        let mut cnt = 0i64;
+        for &idx in indices {
+            if passes_filter(idx)? {
+                cnt += 1;
+            }
+        }
+        return Ok(DataType::Integer(cnt));
     }
     let Some(arg_expr) = call.arg.as_ref() else {
         return Err(OxidbError::SqlParsing("Aggregate requires an argument".into()));
@@ -157,9 +185,14 @@ fn eval_single_agg(
     let mut count = 0i64;
     let mut sum = SumAcc::Empty;
     let mut extreme: Option<DataType> = None;
+    let mut joined: Vec<String> = Vec::new();
+    let mut delim_str = ",".to_owned();
 
     for &idx in indices {
-        let ctx = EvalCtx { layout, row: rows[idx].cells(), params, agg_values: None };
+        if !passes_filter(idx)? {
+            continue;
+        }
+        let ctx = EvalCtx::new(layout, rows[idx].cells(), params);
         let mut cursor = 0;
         let val = eval_expr(arg_expr, &ctx, &mut cursor)?;
         if matches!(val, DataType::Null) {
@@ -171,6 +204,16 @@ fn eval_single_agg(
         count += 1;
         match call.kind {
             AggKind::Count => {}
+            AggKind::StringAgg => {
+                if let Some(d_expr) = &call.delim {
+                    let mut dc = 0;
+                    let dv = eval_expr(d_expr, &ctx, &mut dc)?;
+                    if !matches!(dv, DataType::Null) {
+                        delim_str = format_data_type_text(&dv);
+                    }
+                }
+                joined.push(format_data_type_text(&val));
+            }
             AggKind::Sum | AggKind::Avg => {
                 sum = match (sum, val) {
                     (SumAcc::Empty, DataType::Integer(i)) => SumAcc::Int(i128::from(i)),
@@ -246,5 +289,12 @@ fn eval_single_agg(
             }
         },
         AggKind::Min | AggKind::Max => Ok(extreme.unwrap_or(DataType::Null)),
+        AggKind::StringAgg => {
+            if joined.is_empty() {
+                Ok(DataType::Null)
+            } else {
+                Ok(DataType::String(joined.join(&delim_str)))
+            }
+        }
     }
 }

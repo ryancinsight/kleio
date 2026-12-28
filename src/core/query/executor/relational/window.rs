@@ -1,0 +1,315 @@
+//! Window function evaluation (`OVER (PARTITION BY ... ORDER BY ...)`):
+//! `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`,
+//! and aggregate windows (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `STRING_AGG`).
+
+use super::agg::{eval_single_agg, AggCall};
+use super::ast::{EvalRow, OrderItem, ScalarExpr, WindowFunc, WindowSpec};
+use super::eval::{eval_expr, values_order, ColInfo, EvalCtx};
+use crate::core::common::OxidbError;
+use crate::core::types::DataType;
+use std::collections::HashMap;
+
+#[derive(Debug, Clone)]
+pub(super) struct WindowCall {
+    pub(super) func: WindowFunc,
+    pub(super) over: WindowSpec,
+}
+
+pub(super) fn collect_window_calls(expr: &ScalarExpr, out: &mut Vec<WindowCall>) {
+    match expr {
+        ScalarExpr::Window { func, over } => {
+            out.push(WindowCall { func: (**func).clone(), over: over.clone() });
+        }
+        ScalarExpr::Unary { expr, .. }
+        | ScalarExpr::IsNull { expr, .. }
+        | ScalarExpr::IsBool { expr, .. }
+        | ScalarExpr::Cast { expr, .. } => collect_window_calls(expr, out),
+        ScalarExpr::Binary { left, right, .. }
+        | ScalarExpr::IsDistinctFrom { left, right, .. }
+        | ScalarExpr::NullIf(left, right) => {
+            collect_window_calls(left, out);
+            collect_window_calls(right, out);
+        }
+        ScalarExpr::Between { expr, low, high, .. } => {
+            collect_window_calls(expr, out);
+            collect_window_calls(low, out);
+            collect_window_calls(high, out);
+        }
+        ScalarExpr::InList { expr, list, .. } => {
+            collect_window_calls(expr, out);
+            for item in list {
+                collect_window_calls(item, out);
+            }
+        }
+        ScalarExpr::Like { expr, pattern, .. } => {
+            collect_window_calls(expr, out);
+            collect_window_calls(pattern, out);
+        }
+        ScalarExpr::Case { operand, when_then, else_expr } => {
+            if let Some(op) = operand {
+                collect_window_calls(op, out);
+            }
+            for (w, t) in when_then {
+                collect_window_calls(w, out);
+                collect_window_calls(t, out);
+            }
+            if let Some(e) = else_expr {
+                collect_window_calls(e, out);
+            }
+        }
+        ScalarExpr::Coalesce(args) | ScalarExpr::Func { args, .. } => {
+            for arg in args {
+                collect_window_calls(arg, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Evaluate all `calls` across `rows`, returning `[row_idx][call_idx]`.
+pub(super) fn eval_windows(
+    rows: &[EvalRow],
+    layout: &[ColInfo],
+    params: &[DataType],
+    calls: &[WindowCall],
+) -> Result<Vec<Vec<DataType>>, OxidbError> {
+    let mut matrix = vec![vec![DataType::Null; calls.len()]; rows.len()];
+    if rows.is_empty() || calls.is_empty() {
+        return Ok(matrix);
+    }
+    for (call_idx, call) in calls.iter().enumerate() {
+        let partitions = partition_indices(rows, layout, params, &call.over.partition_by)?;
+        for mut part in partitions {
+            let order_keys = if call.over.order_by.is_empty() {
+                None
+            } else {
+                let mut keys: Vec<(usize, Vec<DataType>)> = Vec::with_capacity(part.len());
+                for &ri in &part {
+                    let ctx = EvalCtx::new(layout, rows[ri].cells(), params);
+                    let mut kv = Vec::with_capacity(call.over.order_by.len());
+                    for item in &call.over.order_by {
+                        let mut c = 0;
+                        kv.push(eval_expr(&item.expr, &ctx, &mut c)?);
+                    }
+                    keys.push((ri, kv));
+                }
+                sort_partition(&mut keys, &call.over.order_by)?;
+                part = keys.iter().map(|(ri, _)| *ri).collect();
+                Some(keys)
+            };
+            let pctx = PartitionCtx {
+                rows,
+                layout,
+                params,
+                part: &part,
+                order_keys: order_keys.as_deref(),
+            };
+            compute_partition(&mut matrix, call_idx, &pctx, &call.func)?;
+        }
+    }
+    Ok(matrix)
+}
+
+fn partition_indices(
+    rows: &[EvalRow],
+    layout: &[ColInfo],
+    params: &[DataType],
+    partition_by: &[ScalarExpr],
+) -> Result<Vec<Vec<usize>>, OxidbError> {
+    if partition_by.is_empty() {
+        return Ok(vec![(0..rows.len()).collect()]);
+    }
+    let mut map: HashMap<EvalRow, usize> = HashMap::new();
+    let mut parts: Vec<Vec<usize>> = Vec::new();
+    for (ri, row) in rows.iter().enumerate() {
+        let ctx = EvalCtx::new(layout, row.cells(), params);
+        let mut cells = Vec::with_capacity(partition_by.len());
+        for expr in partition_by {
+            let mut c = 0;
+            cells.push(eval_expr(expr, &ctx, &mut c)?);
+        }
+        let key = EvalRow::new(cells);
+        if let Some(&pid) = map.get(&key) {
+            parts[pid].push(ri);
+        } else {
+            let pid = parts.len();
+            map.insert(key, pid);
+            parts.push(vec![ri]);
+        }
+    }
+    Ok(parts)
+}
+
+fn sort_partition(
+    keys: &mut [(usize, Vec<DataType>)],
+    order_by: &[OrderItem],
+) -> Result<(), OxidbError> {
+    let mut sort_err: Option<OxidbError> = None;
+    keys.sort_by(|a, b| {
+        if sort_err.is_some() {
+            return std::cmp::Ordering::Equal;
+        }
+        for (i, item) in order_by.iter().enumerate() {
+            let ord = match cmp_order_val(&a.1[i], &b.1[i], item.descending, item.nulls) {
+                Ok(o) => o,
+                Err(e) => {
+                    sort_err = Some(e);
+                    return std::cmp::Ordering::Equal;
+                }
+            };
+            if !ord.is_eq() {
+                return ord;
+            }
+        }
+        a.0.cmp(&b.0)
+    });
+    match sort_err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+fn cmp_order_val(
+    a: &DataType,
+    b: &DataType,
+    desc: bool,
+    nulls: Option<super::ast::NullsOrder>,
+) -> Result<std::cmp::Ordering, OxidbError> {
+    use super::ast::NullsOrder;
+    use std::cmp::Ordering;
+    let nulls_first = matches!(nulls, Some(NullsOrder::First)) || (nulls.is_none() && desc);
+    match (a, b) {
+        (DataType::Null, DataType::Null) => Ok(Ordering::Equal),
+        (DataType::Null, _) => Ok(if nulls_first { Ordering::Less } else { Ordering::Greater }),
+        (_, DataType::Null) => Ok(if nulls_first { Ordering::Greater } else { Ordering::Less }),
+        _ => {
+            let o = values_order(a, b, "ORDER BY")?;
+            Ok(if desc { o.reverse() } else { o })
+        }
+    }
+}
+
+struct PartitionCtx<'a> {
+    rows: &'a [EvalRow],
+    layout: &'a [ColInfo],
+    params: &'a [DataType],
+    part: &'a [usize],
+    order_keys: Option<&'a [(usize, Vec<DataType>)]>,
+}
+
+fn peers(keys: &[(usize, Vec<DataType>)], i: usize, j: usize) -> bool {
+    keys[i].1 == keys[j].1
+}
+
+fn compute_partition(
+    matrix: &mut [Vec<DataType>],
+    call_idx: usize,
+    pctx: &PartitionCtx<'_>,
+    func: &WindowFunc,
+) -> Result<(), OxidbError> {
+    let PartitionCtx { rows, layout, params, part, order_keys } = *pctx;
+    let n = part.len();
+    match func {
+        WindowFunc::RowNumber => {
+            for (pos, &ri) in part.iter().enumerate() {
+                matrix[ri][call_idx] = DataType::Integer(pos as i64 + 1);
+            }
+        }
+        WindowFunc::Rank => {
+            let mut rank = 1i64;
+            for (pos, &ri) in part.iter().enumerate() {
+                if pos > 0 && order_keys.is_some_and(|ks| !peers(ks, pos - 1, pos)) {
+                    rank = pos as i64 + 1;
+                }
+                matrix[ri][call_idx] = DataType::Integer(rank);
+            }
+        }
+        WindowFunc::DenseRank => {
+            let mut dense = 1i64;
+            for (pos, &ri) in part.iter().enumerate() {
+                if pos > 0 && order_keys.is_some_and(|ks| !peers(ks, pos - 1, pos)) {
+                    dense += 1;
+                }
+                matrix[ri][call_idx] = DataType::Integer(dense);
+            }
+        }
+        WindowFunc::Lag { expr, offset, default } => {
+            for (pos, &ri) in part.iter().enumerate() {
+                let target = pos as isize - *offset as isize;
+                matrix[ri][call_idx] = eval_neighbor(pctx, ri, target, expr, default.as_deref())?;
+            }
+        }
+        WindowFunc::Lead { expr, offset, default } => {
+            for (pos, &ri) in part.iter().enumerate() {
+                let target = pos as isize + *offset as isize;
+                matrix[ri][call_idx] = eval_neighbor(pctx, ri, target, expr, default.as_deref())?;
+            }
+        }
+        WindowFunc::FirstValue(expr) => {
+            let ctx = EvalCtx::new(layout, rows[part[0]].cells(), params);
+            let mut c = 0;
+            let val = eval_expr(expr, &ctx, &mut c)?;
+            for &ri in part {
+                matrix[ri][call_idx] = val.clone();
+            }
+        }
+        WindowFunc::LastValue(expr) => {
+            let ctx = EvalCtx::new(layout, rows[part[n - 1]].cells(), params);
+            let mut c = 0;
+            let val = eval_expr(expr, &ctx, &mut c)?;
+            for &ri in part {
+                matrix[ri][call_idx] = val.clone();
+            }
+        }
+        WindowFunc::Agg { kind, distinct, arg, delim, filter } => {
+            let call = AggCall {
+                kind: *kind,
+                distinct: *distinct,
+                arg: arg.as_deref().cloned(),
+                delim: delim.as_deref().cloned(),
+                filter: filter.as_deref().cloned(),
+            };
+            if let Some(ks) = order_keys {
+                let mut pos = 0;
+                while pos < n {
+                    let mut end = pos + 1;
+                    while end < n && peers(ks, pos, end) {
+                        end += 1;
+                    }
+                    let val = eval_single_agg(rows, &part[..end], &call, layout, params)?;
+                    for &ri in &part[pos..end] {
+                        matrix[ri][call_idx] = val.clone();
+                    }
+                    pos = end;
+                }
+            } else {
+                let val = eval_single_agg(rows, part, &call, layout, params)?;
+                for &ri in part {
+                    matrix[ri][call_idx] = val.clone();
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn eval_neighbor(
+    pctx: &PartitionCtx<'_>,
+    cur_ri: usize,
+    target: isize,
+    expr: &ScalarExpr,
+    default: Option<&ScalarExpr>,
+) -> Result<DataType, OxidbError> {
+    if target >= 0 && (target as usize) < pctx.part.len() {
+        let ctx =
+            EvalCtx::new(pctx.layout, pctx.rows[pctx.part[target as usize]].cells(), pctx.params);
+        let mut c = 0;
+        eval_expr(expr, &ctx, &mut c)
+    } else if let Some(def) = default {
+        let ctx = EvalCtx::new(pctx.layout, pctx.rows[cur_ri].cells(), pctx.params);
+        let mut c = 0;
+        eval_expr(def, &ctx, &mut c)
+    } else {
+        Ok(DataType::Null)
+    }
+}

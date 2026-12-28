@@ -181,5 +181,12 @@ fn tok_to_sql(tok: &Tok) -> String {
         Tok::Ge => ">=".into(),
         Tok::Concat => "||".into(),
         Tok::DoubleColon => "::".into(),
+        Tok::Arrow => "->".into(),
+        Tok::ArrowText => "->>".into(),
+        Tok::JsonContains => "@>".into(),
+        Tok::RegexMatch => "~".into(),
+        Tok::RegexNotMatch => "!~".into(),
+        Tok::RegexIMatch => "~*".into(),
+        Tok::RegexNotIMatch => "!~*".into(),
     }
 }

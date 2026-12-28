@@ -36,6 +36,7 @@ pub mod transaction_handlers;
 pub mod types;
 pub mod update_execution;
 pub mod utils;
+pub(crate) mod views;
 
 // Re-export main types and structures
 pub use executor::QueryExecutor;

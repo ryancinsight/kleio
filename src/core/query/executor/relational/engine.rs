@@ -1,28 +1,37 @@
-//! Relational query execution: CTEs, joins, filtering, grouping, set operations,
-//! DISTINCT, ORDER BY, OFFSET, and LIMIT.
+//! Relational query execution: CTEs, views, INFORMATION_SCHEMA, subqueries,
+//! joins, filtering, grouping, windowing, set operations, DISTINCT, ORDER BY, LIMIT/OFFSET.
 
 use super::agg::expr_has_agg;
 use super::ast::{
     CteDef, EvalRow, ExtQuery, OrderItem, QueryBody, ScalarExpr, SelectItem, SelectStmt, SetOpKind,
     SourceKind, TableSource,
 };
+use super::catalog::{
+    load_catalog_metadata, load_catalog_metadata_from_rows, load_view_meta,
+    load_view_meta_from_rows, CatalogMetadata,
+};
 use super::eval::{eval_predicate, ColInfo, EvalCtx};
+use super::expr_parser::Cursor;
 use super::join::execute_join;
+use super::lexer::{tokenize, Tok};
 use super::post_ops::{apply_offset_limit, apply_set_op, sort_rows};
 use super::project::{project_flat, project_grouped};
 use super::scan::{scan_base_table_from_rows, scan_table_with_hint, RowSource};
+use super::subquery::{expr_has_subquery, OuterScope};
 use crate::core::common::OxidbError;
+use crate::core::query::executor::views::{materialize_information_schema, ViewMeta};
 use crate::core::storage::engine::traits::KeyValueStore;
 use crate::core::types::DataType;
 use moirai_parallel::ParallelSlice;
 use std::collections::{HashMap, HashSet};
 
 const MAX_RECURSIVE_ITERS: usize = 1000;
+const MAX_VIEW_DEPTH: usize = 16;
 
 /// Materialized intermediate relation.
 #[derive(Debug, Clone)]
 pub(crate) struct TableData {
-    pub(super) layout: Vec<ColInfo>,
+    pub(crate) layout: Vec<ColInfo>,
     pub(crate) rows: Vec<EvalRow>,
 }
 
@@ -49,6 +58,20 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> ScanBackend<'_, S> {
             Self::Rows { raw, sql_parity_profile } => {
                 scan_base_table_from_rows(raw, *sql_parity_profile, table_name)
             }
+        }
+    }
+
+    fn catalog_metadata(&self) -> Result<CatalogMetadata, OxidbError> {
+        match self {
+            Self::Store(source) => load_catalog_metadata(source),
+            Self::Rows { raw, .. } => load_catalog_metadata_from_rows(raw),
+        }
+    }
+
+    fn view_meta(&self, name: &str) -> Result<Option<ViewMeta>, OxidbError> {
+        match self {
+            Self::Store(source) => load_view_meta(source, name),
+            Self::Rows { raw, .. } => load_view_meta_from_rows(raw, name),
         }
     }
 }
@@ -86,7 +109,7 @@ pub(super) fn execute_query_on_source<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
     params: &[DataType],
     outer_ctes: &HashMap<String, TableData>,
 ) -> Result<TableData, OxidbError> {
-    execute_query_with_backend(&ScanBackend::Store(source), query, params, outer_ctes)
+    execute_query_with_backend(&ScanBackend::Store(source), query, params, outer_ctes, None, 0)
 }
 
 pub(crate) fn execute_query_on_rows(
@@ -98,7 +121,7 @@ pub(crate) fn execute_query_on_rows(
 ) -> Result<TableData, OxidbError> {
     let backend: ScanBackend<'_, crate::core::storage::engine::SimpleFileKvStore> =
         ScanBackend::Rows { raw, sql_parity_profile };
-    execute_query_with_backend(&backend, query, params, outer_ctes)
+    execute_query_with_backend(&backend, query, params, outer_ctes, None, 0)
 }
 
 fn execute_query_with_backend<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
@@ -106,16 +129,20 @@ fn execute_query_with_backend<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
     query: &ExtQuery,
     params: &[DataType],
     outer_ctes: &HashMap<String, TableData>,
+    outer: Option<&OuterScope<'_>>,
+    view_depth: usize,
 ) -> Result<TableData, OxidbError> {
     let mut ctes = outer_ctes.clone();
     for cte in &query.ctes {
-        let data = eval_cte(backend, cte, query.recursive, params, &ctes)?;
+        let data = eval_cte(backend, cte, query.recursive, params, &ctes, outer, view_depth)?;
         ctes.insert(cte.name.to_ascii_lowercase(), data);
     }
     let mut result = match &query.body {
-        QueryBody::Select(stmt) => execute_select(backend, stmt, params, &ctes, &query.order_by)?,
+        QueryBody::Select(stmt) => {
+            execute_select(backend, stmt, params, &ctes, &query.order_by, outer, view_depth)?
+        }
         QueryBody::SetOp { .. } => {
-            let mut res = execute_body(backend, &query.body, params, &ctes)?;
+            let mut res = execute_body(backend, &query.body, params, &ctes, outer, view_depth)?;
             if !query.order_by.is_empty() {
                 sort_rows(&mut res, &query.order_by, params)?;
             }
@@ -132,6 +159,8 @@ fn eval_cte<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
     recursive: bool,
     params: &[DataType],
     ctes: &HashMap<String, TableData>,
+    outer: Option<&OuterScope<'_>>,
+    view_depth: usize,
 ) -> Result<TableData, OxidbError> {
     if recursive {
         if let QueryBody::SetOp {
@@ -140,14 +169,8 @@ fn eval_cte<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
             right,
         } = &cte.query.body
         {
-            let mut base = execute_body(backend, left, params, ctes)?;
-            if !cte.column_aliases.is_empty() {
-                rename_layout(&mut base, &cte.column_aliases, &cte.name)?;
-            } else {
-                for c in &mut base.layout {
-                    c.table = Some(cte.name.clone());
-                }
-            }
+            let mut base = execute_body(backend, left, params, ctes, outer, view_depth)?;
+            rename_or_tag(&mut base, &cte.column_aliases, &cte.name)?;
             let mut working = base.clone();
             let mut all_rows = base.rows;
             let mut seen: HashSet<EvalRow> = if *kind == SetOpKind::Union {
@@ -165,7 +188,7 @@ fn eval_cte<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
                 }
                 let mut inner_ctes = ctes.clone();
                 inner_ctes.insert(cte.name.to_ascii_lowercase(), working);
-                let step = execute_body(backend, right, params, &inner_ctes)?;
+                let step = execute_body(backend, right, params, &inner_ctes, outer, view_depth)?;
                 let mut next_rows = Vec::new();
                 for row in step.rows {
                     if *kind == SetOpKind::Union && !seen.insert(row.clone()) {
@@ -189,25 +212,26 @@ fn eval_cte<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
             return Ok(data);
         }
     }
-    let mut data = execute_query_with_backend(backend, &cte.query, params, ctes)?;
-    if !cte.column_aliases.is_empty() {
-        rename_layout(&mut data, &cte.column_aliases, &cte.name)?;
-    } else {
-        for c in &mut data.layout {
-            c.table = Some(cte.name.clone());
-        }
-    }
+    let mut data =
+        execute_query_with_backend(backend, &cte.query, params, ctes, outer, view_depth)?;
+    rename_or_tag(&mut data, &cte.column_aliases, &cte.name)?;
     Ok(data)
 }
 
-fn rename_layout(
+fn rename_or_tag(
     data: &mut TableData,
     aliases: &[String],
     table_name: &str,
 ) -> Result<(), OxidbError> {
+    if aliases.is_empty() {
+        for c in &mut data.layout {
+            c.table = Some(table_name.to_owned());
+        }
+        return Ok(());
+    }
     if aliases.len() != data.layout.len() {
         return Err(OxidbError::SqlParsing(format!(
-            "CTE '{table_name}' specifies {} column aliases, got {}",
+            "'{table_name}' specifies {} column aliases, got {}",
             aliases.len(),
             data.layout.len()
         )));
@@ -224,12 +248,16 @@ fn execute_body<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
     body: &QueryBody,
     params: &[DataType],
     ctes: &HashMap<String, TableData>,
+    outer: Option<&OuterScope<'_>>,
+    view_depth: usize,
 ) -> Result<TableData, OxidbError> {
     match body {
-        QueryBody::Select(stmt) => execute_select(backend, stmt, params, ctes, &[]),
+        QueryBody::Select(stmt) => {
+            execute_select(backend, stmt, params, ctes, &[], outer, view_depth)
+        }
         QueryBody::SetOp { kind, left, right } => {
-            let lhs = execute_body(backend, left, params, ctes)?;
-            let rhs = execute_body(backend, right, params, ctes)?;
+            let lhs = execute_body(backend, left, params, ctes, outer, view_depth)?;
+            let rhs = execute_body(backend, right, params, ctes, outer, view_depth)?;
             apply_set_op(*kind, lhs, rhs)
         }
     }
@@ -241,30 +269,58 @@ fn execute_select<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
     params: &[DataType],
     ctes: &HashMap<String, TableData>,
     outer_order_by: &[OrderItem],
+    outer: Option<&OuterScope<'_>>,
+    view_depth: usize,
 ) -> Result<TableData, OxidbError> {
-    let filter_hint = if stmt.joins.is_empty() { stmt.where_clause.as_ref() } else { None };
+    let filter_hint = if stmt.joins.is_empty()
+        && stmt.where_clause.as_ref().is_some_and(|w| !expr_has_subquery(w))
+    {
+        stmt.where_clause.as_ref()
+    } else {
+        None
+    };
     let mut current = match &stmt.from {
         None => TableData { layout: Vec::new(), rows: vec![EvalRow::new(Vec::new())] },
-        Some(src) => load_source(backend, src, filter_hint, params, ctes)?,
+        Some(src) => load_source(backend, src, filter_hint, params, ctes, outer, view_depth)?,
     };
     for join in &stmt.joins {
-        let right = load_source(backend, &join.source, None, params, ctes)?;
+        let right = load_source(backend, &join.source, None, params, ctes, outer, view_depth)?;
         current = execute_join(join.kind, current, right, join.on.as_ref(), params)?;
     }
+
+    let runner = |sub: &ExtQuery, sub_outer: Option<&OuterScope<'_>>| {
+        execute_query_with_backend(backend, sub, params, ctes, sub_outer, view_depth)
+    };
+
     if let Some(cond) = &stmt.where_clause {
-        let layout = &current.layout;
-        let flags: Vec<Result<bool, OxidbError>> = current.rows.par().map_collect(|row| {
-            let ctx = EvalCtx { layout, row: row.cells(), params, agg_values: None };
-            eval_predicate(cond, &ctx)
-        });
-        let mut kept = Vec::new();
-        for (row, matched) in current.rows.into_iter().zip(flags) {
-            if matched? {
-                kept.push(row);
+        if expr_has_subquery(cond) {
+            let mut kept = Vec::new();
+            for row in current.rows {
+                let mut ctx = EvalCtx::new(&current.layout, row.cells(), params);
+                ctx.outer = outer;
+                ctx.subquery_runner = Some(&runner);
+                if eval_predicate(cond, &ctx)? {
+                    kept.push(row);
+                }
             }
+            current.rows = kept;
+        } else {
+            let layout = &current.layout;
+            let flags: Vec<Result<bool, OxidbError>> = current.rows.par().map_collect(|row| {
+                let mut ctx = EvalCtx::new(layout, row.cells(), params);
+                ctx.outer = outer;
+                eval_predicate(cond, &ctx)
+            });
+            let mut kept = Vec::new();
+            for (row, matched) in current.rows.into_iter().zip(flags) {
+                if matched? {
+                    kept.push(row);
+                }
+            }
+            current.rows = kept;
         }
-        current.rows = kept;
     }
+
     let effective_order = if outer_order_by.is_empty() { &stmt.order_by } else { outer_order_by };
     let has_agg = !stmt.group_by.is_empty()
         || stmt.having.is_some()
@@ -275,13 +331,22 @@ fn execute_select<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
         || effective_order.iter().any(|o| expr_has_agg(&o.expr));
 
     let mut out = if has_agg {
-        project_grouped(&current, stmt, params, if stmt.distinct { &[] } else { effective_order })?
+        project_grouped(
+            &current,
+            stmt,
+            params,
+            if stmt.distinct { &[] } else { effective_order },
+            outer,
+            Some(&runner),
+        )?
     } else {
         project_flat(
             &current,
             &stmt.items,
             params,
             if stmt.distinct { &[] } else { effective_order },
+            outer,
+            Some(&runner),
         )?
     };
     if stmt.distinct {
@@ -301,14 +366,49 @@ fn load_source<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
     filter_hint: Option<&ScalarExpr>,
     params: &[DataType],
     ctes: &HashMap<String, TableData>,
+    outer: Option<&OuterScope<'_>>,
+    view_depth: usize,
 ) -> Result<TableData, OxidbError> {
     let mut data = match &source.kind {
-        SourceKind::Subquery(sub) => execute_query_with_backend(backend, sub, params, ctes)?,
+        SourceKind::Subquery(sub) => {
+            execute_query_with_backend(backend, sub, params, ctes, outer, view_depth)?
+        }
         SourceKind::Table(name) => {
-            if let Some(cte) = ctes.get(&name.to_ascii_lowercase()) {
+            if name.to_ascii_lowercase().starts_with("information_schema.") {
+                let (schemas, views) = backend.catalog_metadata()?;
+                materialize_information_schema(name, &schemas, &views)
+                    .ok_or_else(|| OxidbError::TableNotFound(name.clone()))?
+            } else if let Some(cte) = ctes.get(&name.to_ascii_lowercase()) {
                 cte.clone()
             } else {
-                backend.scan_table(name, filter_hint, params)?
+                match backend.scan_table(name, filter_hint, params) {
+                    Ok(tbl) => tbl,
+                    Err(OxidbError::TableNotFound(_)) => {
+                        let Some(view) = backend.view_meta(name)? else {
+                            return Err(OxidbError::TableNotFound(name.clone()));
+                        };
+                        if view_depth >= MAX_VIEW_DEPTH {
+                            return Err(OxidbError::Execution(
+                                "Maximum view nesting depth exceeded (possible cycle)".into(),
+                            ));
+                        }
+                        let vtokens = tokenize(&view.query_sql)?;
+                        let mut vcursor = Cursor::new(&vtokens);
+                        let vquery = vcursor.parse_query()?;
+                        let _ = vcursor.eat_tok(&Tok::Semicolon);
+                        let mut vdata = execute_query_with_backend(
+                            backend,
+                            &vquery,
+                            params,
+                            ctes,
+                            outer,
+                            view_depth + 1,
+                        )?;
+                        rename_or_tag(&mut vdata, &view.columns, &view.name)?;
+                        vdata
+                    }
+                    Err(err) => return Err(err),
+                }
             }
         }
     };

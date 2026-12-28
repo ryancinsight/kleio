@@ -108,7 +108,7 @@ pub(super) fn try_parity_insert<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync
                 row_vals.push(DataType::Null);
             } else {
                 let expr = cursor.parse_expr()?;
-                let ctx = EvalCtx { layout: &[], row: &[], params: &dt_params, agg_values: None };
+                let ctx = EvalCtx::new(&[], &[], &dt_params);
                 let mut c = 0;
                 row_vals.push(eval_expr(&expr, &ctx, &mut c)?);
             }
