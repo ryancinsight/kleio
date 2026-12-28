@@ -50,7 +50,11 @@ impl RecoveryManager {
         self.buffer_pool = Some(pool);
     }
 
-    /// Creates a new recovery manager with the specified WAL reader.
+    /// Creates a new recovery manager with the specified WAL reader and replay path.
+    ///
+    /// Both `wal_reader` and `wal_file_path` must refer to the same canonical WAL file;
+    /// [`Self::recover`] fails closed before any analysis, redo, or undo mutation if
+    /// their identities diverge.
     pub fn new<P: AsRef<Path>>(wal_reader: WalReader, wal_file_path: P) -> Self {
         Self { buffer_pool: None, wal_reader, wal_file_path: wal_file_path.as_ref().to_path_buf() }
     }
@@ -61,21 +65,45 @@ impl RecoveryManager {
         Ok(Self::new(wal_reader, wal_file_path))
     }
 
+    fn resolve_authoritative_wal_path(&self) -> Result<std::path::PathBuf, RecoveryError> {
+        let reader_path = self.wal_reader.wal_file_path();
+        let replay_path = self.wal_file_path.as_path();
+        match (std::fs::canonicalize(reader_path), std::fs::canonicalize(replay_path)) {
+            (Ok(canon_reader), Ok(canon_replay)) if canon_reader == canon_replay => {
+                Ok(canon_reader)
+            }
+            (Ok(canon_reader), Ok(canon_replay)) => Err(RecoveryError::WalError(format!(
+                "Inconsistent WAL paths: reader targets '{}' while replay targets '{}'",
+                canon_reader.display(),
+                canon_replay.display()
+            ))),
+            _ if reader_path == replay_path => Ok(replay_path.to_path_buf()),
+            _ => Err(RecoveryError::WalError(format!(
+                "Inconsistent WAL paths: reader targets '{}' while replay targets '{}'",
+                reader_path.display(),
+                replay_path.display()
+            ))),
+        }
+    }
+
     /// Performs the complete ARIES recovery process.
     ///
-    /// This method executes all three phases of recovery:
+    /// Verifies that the configured reader and replay path resolve to a single
+    /// canonical WAL identity before running any recovery phase:
     /// 1. Analysis phase to build transaction and dirty page tables
     /// 2. Redo phase to restore the database state
     /// 3. Undo phase to roll back uncommitted transactions
     pub async fn recover(&mut self) -> Result<(), RecoveryError> {
+        let authoritative_path = self.resolve_authoritative_wal_path()?;
+
         // Phase 1: Analysis
         let analysis_result = self.run_analysis_phase().await?;
 
         // Phase 2: Redo
-        self.run_redo_phase(&analysis_result)?;
+        self.run_redo_phase(&analysis_result, &authoritative_path)?;
 
         // Phase 3: Undo
-        self.run_undo_phase(&analysis_result)?;
+        self.run_undo_phase(&analysis_result, &authoritative_path)?;
 
         Ok(())
     }
@@ -87,21 +115,29 @@ impl RecoveryManager {
     }
 
     /// Runs the Redo phase of recovery.
-    fn run_redo_phase(&mut self, analysis_result: &AnalysisResult) -> Result<(), RecoveryError> {
+    fn run_redo_phase(
+        &mut self,
+        analysis_result: &AnalysisResult,
+        wal_path: &Path,
+    ) -> Result<(), RecoveryError> {
         let mut redo_phase = RedoPhase::new(analysis_result.dirty_page_table.clone());
         if let Some(pool) = &self.buffer_pool {
             redo_phase.set_buffer_pool(pool.clone());
         }
-        redo_phase.redo(&self.wal_file_path)
+        redo_phase.redo(wal_path)
     }
 
     /// Runs the Undo phase of recovery.
-    fn run_undo_phase(&mut self, analysis_result: &AnalysisResult) -> Result<(), RecoveryError> {
+    fn run_undo_phase(
+        &mut self,
+        analysis_result: &AnalysisResult,
+        wal_path: &Path,
+    ) -> Result<(), RecoveryError> {
         let mut undo_phase = UndoPhase::new(analysis_result.transaction_table.clone());
         if let Some(pool) = &self.buffer_pool {
             undo_phase.set_buffer_pool(pool.clone());
         }
-        undo_phase.undo(&self.wal_file_path)
+        undo_phase.undo(wal_path)
     }
 }
 
@@ -227,5 +263,116 @@ mod tests {
             assert_eq!(TablePage::get_record(&actual.data, SlotId(0)).unwrap().unwrap(), b"winner");
             assert_eq!(TablePage::get_record(&actual.data, SlotId(1)).unwrap(), None);
         }
+    }
+
+    #[tokio::test]
+    async fn mismatched_wal_identities_fail_closed_without_mutation() {
+        use crate::core::common::types::{ids::SlotId, TransactionId};
+        use crate::core::storage::engine::heap::table_page::TablePage;
+        use crate::core::storage::engine::{DiskManager, Page, PageType, PAGE_SIZE};
+        use crate::core::wal::{
+            log_record::LogRecord,
+            writer::{WalWriter, WalWriterConfig},
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        let wal_a = root.path().join("wal_a.log");
+        let wal_b = root.path().join("wal_b.log");
+        std::fs::write(&wal_a, []).unwrap();
+
+        let mut disk = DiskManager::open(root.path().join("pages")).unwrap();
+        let page_id = disk.allocate_page().unwrap();
+        let mut page = Page::new(page_id, PageType::Data);
+        TablePage::init(&mut page.data).unwrap();
+        let initial_bytes = page.serialize().unwrap();
+        disk.write_page(page_id, &initial_bytes).unwrap();
+        let disk = Arc::new(Mutex::new(disk));
+
+        let tx = TransactionId(1);
+        let mut writer = WalWriter::new(wal_b.clone(), WalWriterConfig::default());
+        for rec in [
+            LogRecord::BeginTransaction { lsn: 1, tx_id: tx },
+            LogRecord::InsertRecord {
+                lsn: 2,
+                tx_id: tx,
+                page_id,
+                slot_id: SlotId(0),
+                record_data: b"committed".to_vec(),
+                prev_lsn: 1,
+            },
+            LogRecord::CommitTransaction { lsn: 3, tx_id: tx, prev_lsn: 2 },
+        ] {
+            writer.add_record(&rec).unwrap();
+        }
+        writer.flush().unwrap();
+        drop(writer);
+
+        let wal_a_before = std::fs::read(&wal_a).unwrap();
+        let wal_b_before = std::fs::read(&wal_b).unwrap();
+
+        let pool = Arc::new(Mutex::new(BufferPoolManager::new(1, disk.clone())));
+        let mut manager = RecoveryManager::new(WalReader::with_defaults(&wal_a), &wal_b);
+        manager.set_buffer_pool(pool);
+        let err = manager.recover().await.expect_err("mismatched WALs must fail closed");
+        assert!(matches!(err, RecoveryError::WalError(_)), "unexpected error: {err:?}");
+
+        assert_eq!(std::fs::read(&wal_a).unwrap(), wal_a_before);
+        assert_eq!(std::fs::read(&wal_b).unwrap(), wal_b_before);
+        let mut disk_bytes = [0; PAGE_SIZE];
+        disk.lock().unwrap().read_page(page_id, &mut disk_bytes).unwrap();
+        assert_eq!(disk_bytes.as_slice(), initial_bytes.as_slice());
+    }
+
+    #[tokio::test]
+    async fn canonical_wal_path_alias_replays_committed_insert() {
+        use crate::core::common::types::{ids::SlotId, TransactionId};
+        use crate::core::storage::engine::heap::table_page::TablePage;
+        use crate::core::storage::engine::{DiskManager, Page, PageType, PAGE_SIZE};
+        use crate::core::wal::{
+            log_record::LogRecord,
+            writer::{WalWriter, WalWriterConfig},
+        };
+
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir(root.path().join("sub")).unwrap();
+        let wal_b = root.path().join("wal_b.log");
+        let alias = root.path().join("sub").join("..").join("wal_b.log");
+
+        let mut disk = DiskManager::open(root.path().join("pages")).unwrap();
+        let page_id = disk.allocate_page().unwrap();
+        let mut page = Page::new(page_id, PageType::Data);
+        TablePage::init(&mut page.data).unwrap();
+        disk.write_page(page_id, &page.serialize().unwrap()).unwrap();
+        let disk = Arc::new(Mutex::new(disk));
+
+        let tx = TransactionId(1);
+        let mut writer = WalWriter::new(wal_b.clone(), WalWriterConfig::default());
+        for rec in [
+            LogRecord::BeginTransaction { lsn: 1, tx_id: tx },
+            LogRecord::InsertRecord {
+                lsn: 2,
+                tx_id: tx,
+                page_id,
+                slot_id: SlotId(0),
+                record_data: b"committed".to_vec(),
+                prev_lsn: 1,
+            },
+            LogRecord::CommitTransaction { lsn: 3, tx_id: tx, prev_lsn: 2 },
+        ] {
+            writer.add_record(&rec).unwrap();
+        }
+        writer.flush().unwrap();
+        drop(writer);
+
+        let pool = Arc::new(Mutex::new(BufferPoolManager::new(1, disk.clone())));
+        let mut manager = RecoveryManager::new(WalReader::with_defaults(&wal_b), &alias);
+        manager.set_buffer_pool(pool.clone());
+        manager.recover().await.unwrap();
+        pool.lock().unwrap().flush_all_pages().unwrap();
+
+        let mut disk_bytes = [0; PAGE_SIZE];
+        disk.lock().unwrap().read_page(page_id, &mut disk_bytes).unwrap();
+        let actual = Page::deserialize(&disk_bytes).unwrap();
+        assert_eq!(TablePage::get_record(&actual.data, SlotId(0)).unwrap().unwrap(), b"committed");
     }
 }

@@ -241,6 +241,12 @@ impl WalReader {
         Self::new(wal_file_path, WalReaderConfig::default())
     }
 
+    /// Return the configured WAL file path for this reader.
+    #[must_use]
+    pub fn wal_file_path(&self) -> &Path {
+        &self.wal_file_path
+    }
+
     /// Create an iterator over all records in the WAL file
     pub fn iter_records(&self) -> Result<WalRecordIterator, WalReaderError> {
         WalRecordIterator::new(&self.wal_file_path, self.config)
