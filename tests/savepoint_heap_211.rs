@@ -90,7 +90,11 @@ fn savepoint_heap() {
         let marker = measure(|| {
             db.execute("SAVEPOINT measure").unwrap();
         });
-        assert_eq!(marker, (1, 7, 7, 7));
+        // The comparison runs this same probe against the pre-inline control.
+        // The candidate-only test in savepoint_cost_205 requires zero requests.
+        assert!(matches!(marker, (0, 0, 0, 0) | (1, 7, 7, 7)));
+        let (calls, bytes, peak, net) = marker;
+        eprintln!("marker delta={delta} calls={calls} bytes={bytes} peak={peak} net={net}");
         for _ in 0..delta {
             db.execute("UPDATE cost SET v=1 WHERE id=1").unwrap();
         }

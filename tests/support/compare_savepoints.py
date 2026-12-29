@@ -85,10 +85,10 @@ def heap(executable):
     run.check_returncode()
     rows = {}
     for line in run.stdout.splitlines():
-        match = re.search(r"(heap delta|frame size)=(\d+)", line)
+        match = re.search(r"(marker delta|heap delta|frame size)=(\d+)", line)
         if match:
             rows[match.groups()] = {k: int(v) for k, v in re.findall(r"(\w+)=(-?\d+)", line)}
-    expected = {("heap delta", str(d)) for d in SIZES}
+    expected = {(label, str(d)) for label in ("marker delta", "heap delta") for d in SIZES}
     expected.update(("frame size", str(size)) for size in (0, 48, 65536))
     if set(rows) != expected:
         raise RuntimeError("incomplete heap results")
@@ -101,6 +101,8 @@ def compare_heap(control, candidate):
     shutil.copyfile(candidate / test, control / test)
     base, new = [heap(build(root, name)) for root in (control, candidate)]
     for case, row in base.items():
+        if case[0] == "marker delta" and any(new[case][k] for k in ("calls", "bytes", "peak", "net")):
+            raise RuntimeError(f"{case} expected an allocation-free marker: {new[case]}")
         for key in ("calls", "bytes", "peak", "net"):
             if new[case][key] > row[key]:
                 raise RuntimeError(f"{case} {key} increased: {row[key]} -> {new[case][key]}")

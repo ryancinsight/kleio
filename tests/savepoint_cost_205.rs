@@ -80,7 +80,7 @@ fn delta_cost() {
 }
 
 #[test]
-fn warmed_plain_marker_only_allocates_its_name() {
+fn warmed_plain_marker_allocates_only_for_long_names() {
     let dir = tempfile::tempdir().unwrap();
     let mut db = Connection::open_sql_transactional(dir.path()).unwrap();
     db.begin_transaction().unwrap();
@@ -88,6 +88,17 @@ fn warmed_plain_marker_only_allocates_its_name() {
     db.execute("RELEASE warm").unwrap();
     // Spare stack capacity and no sequence metadata in this fixture.
     let (_, calls, bytes) = sample(&mut db, "SAVEPOINT sample_42");
-    assert_eq!((calls, bytes), (1, "sample_42".len()));
+    assert_eq!((calls, bytes), (0, 0));
+    let name = "long_name_".repeat(8);
+    let (_, calls, bytes) = sample(&mut db, &format!("SAVEPOINT {name}"));
+    assert_eq!((calls, bytes), (1, name.len()));
+    db.execute(&format!("ROLLBACK TO {}", name.to_ascii_uppercase())).unwrap();
+    db.execute(&format!("RELEASE {name}")).unwrap();
+    for quoted in ["\"odd Æ\"".to_owned(), format!("\"{name} Æ\"")] {
+        db.execute(&format!("SAVEPOINT {quoted}")).unwrap();
+        db.execute(&format!("ROLLBACK TO SAVEPOINT {quoted}")).unwrap();
+        db.execute(&format!("RELEASE {quoted}")).unwrap();
+    }
+    db.execute("ROLLBACK TO SAMPLE_42").unwrap();
     db.rollback().unwrap();
 }

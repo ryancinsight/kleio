@@ -9,10 +9,41 @@ use crate::core::storage::engine::traits::KeyValueStore;
 use crate::core::transaction::Transaction;
 use std::collections::{HashMap, HashSet};
 
+// Keep short names inside the space previously occupied by a String.
+// Compare the original bytes, preserving ASCII-only case folding even
+// for quoted identifiers containing multibyte characters.
+const INLINE_BYTES: usize = std::mem::size_of::<String>() - 2;
+
+#[derive(Debug, Clone)]
+enum SavepointName {
+    Inline { len: u8, bytes: [u8; INLINE_BYTES] },
+    Heap(Box<str>),
+}
+
+impl SavepointName {
+    fn new(name: impl AsRef<str> + Into<Box<str>>) -> Self {
+        let src = name.as_ref().as_bytes();
+        if src.len() > INLINE_BYTES {
+            return Self::Heap(name.into());
+        }
+        let mut bytes = [0; INLINE_BYTES];
+        bytes[..src.len()].copy_from_slice(src);
+        Self::Inline { len: src.len() as u8, bytes }
+    }
+
+    fn matches(&self, name: &str) -> bool {
+        let saved = match self {
+            Self::Inline { len, bytes } => &bytes[..usize::from(*len)],
+            Self::Heap(text) => text.as_bytes(),
+        };
+        saved.eq_ignore_ascii_case(name.as_bytes())
+    }
+}
+
 /// Captured delta marker for one savepoint.
 #[derive(Debug, Clone)]
 pub(crate) struct SavepointState {
-    pub(super) name: String,
+    name: SavepointName,
     pub(super) undo_pos: usize,
     pub(super) auto_increment: HashMap<String, i64>,
 }
@@ -76,10 +107,21 @@ enum TxControl {
 /// comments, optional clauses, compound input and parse errors.
 fn plain_name<'a>(sql: &'a str, prefix: &str) -> Option<&'a str> {
     let (keyword, rest) = sql.split_at_checked(prefix.len())?;
-    if !keyword.eq_ignore_ascii_case(prefix) || !rest.starts_with(char::is_whitespace) {
+    if !keyword.eq_ignore_ascii_case(prefix) {
         return None;
     }
-    let rest = rest.trim();
+    // A single space followed by a word is the common case. Trim
+    // additional whitespace only when present.
+    let rest = match rest.strip_prefix(' ') {
+        Some(word) if word.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) => word,
+        _ if rest.starts_with(char::is_whitespace) => rest.trim_start(),
+        _ => return None,
+    };
+    let rest = if rest.as_bytes().last().is_some_and(u8::is_ascii_alphanumeric) {
+        rest
+    } else {
+        rest.trim_end()
+    };
     let name = rest.strip_suffix(';').map_or(rest, str::trim_end);
     let (first, tail) = name.as_bytes().split_first()?;
     if (*first == b'_' || first.is_ascii_alphabetic())
@@ -158,7 +200,7 @@ pub(crate) fn try_execute_tx_control<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send +
         if executor.tx_aborted {
             return Err(aborted_tx_error());
         }
-        create_savepoint(executor, name.to_owned())?;
+        create_savepoint(executor, SavepointName::new(name))?;
         return Ok(true);
     }
     if let Some(name) = simple_rollback(sql) {
@@ -169,7 +211,7 @@ pub(crate) fn try_execute_tx_control<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send +
         Some(TxControl::PlainRollback) => return Ok(false),
         Some(TxControl::RollbackTo(name)) => rollback_to_savepoint(executor, &name)?,
         _ if executor.tx_aborted => return Err(aborted_tx_error()),
-        Some(TxControl::Savepoint(name)) => create_savepoint(executor, name)?,
+        Some(TxControl::Savepoint(name)) => create_savepoint(executor, SavepointName::new(name))?,
         Some(TxControl::Release(name)) => release_savepoint(executor, &name)?,
         None => return Ok(false),
     }
@@ -188,7 +230,7 @@ fn active_explicit_tx<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static
 
 fn create_savepoint<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
     executor: &mut QueryExecutor<S>,
-    name: String,
+    name: SavepointName,
 ) -> Result<(), OxidbError> {
     let _ = active_explicit_tx(executor)?;
     let undo_pos = executor.savepoint_undo.len();
@@ -202,8 +244,7 @@ fn release_savepoint<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>
     name: &str,
 ) -> Result<(), OxidbError> {
     let _ = active_explicit_tx(executor)?;
-    let Some(pos) = executor.savepoints.iter().rposition(|sp| sp.name.eq_ignore_ascii_case(name))
-    else {
+    let Some(pos) = executor.savepoints.iter().rposition(|sp| sp.name.matches(name)) else {
         return Err(OxidbError::Transaction(format!("Savepoint '{name}' does not exist")));
     };
     executor.savepoints.truncate(pos);
@@ -218,8 +259,7 @@ fn rollback_to_savepoint<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'sta
     name: &str,
 ) -> Result<(), OxidbError> {
     let tx = active_explicit_tx(executor)?.clone_for_store();
-    let Some(pos) = executor.savepoints.iter().rposition(|sp| sp.name.eq_ignore_ascii_case(name))
-    else {
+    let Some(pos) = executor.savepoints.iter().rposition(|sp| sp.name.matches(name)) else {
         return Err(OxidbError::Transaction(format!("Savepoint '{name}' does not exist")));
     };
     let undo_pos = executor.savepoints[pos].undo_pos;
@@ -262,6 +302,25 @@ fn rollback_to_savepoint<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'sta
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn marker_name_preserves_boundaries_and_case_rules() {
+        assert!(std::mem::size_of::<SavepointName>() <= std::mem::size_of::<String>());
+        for len in [0, 1, INLINE_BYTES, INLINE_BYTES + 1, 1024] {
+            let text = "A".repeat(len);
+            for name in [SavepointName::new(&*text), SavepointName::new(text.clone())] {
+                assert_eq!(matches!(name, SavepointName::Inline { .. }), len <= INLINE_BYTES);
+                assert!(name.matches(&text.to_ascii_lowercase()));
+                assert!(!name.matches(&format!("{text}x")));
+            }
+        }
+        for len in [1, INLINE_BYTES] {
+            let prefix = "a".repeat(len);
+            let name = SavepointName::new(format!("{prefix}Æ"));
+            assert!(name.matches(&format!("{}Æ", prefix.to_ascii_uppercase())));
+            assert!(!name.matches(&format!("{prefix}æ")));
+        }
+    }
 
     #[test]
     fn simple_rollback_matches_lexer_and_preserves_optional_keyword() {
