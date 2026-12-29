@@ -3,6 +3,7 @@
 //! secondary indexes for `v4` and legacy profiles.
 
 mod alter_table;
+mod create_as;
 mod ddl_ops;
 mod ddl_parser;
 mod ddl_types;

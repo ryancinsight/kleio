@@ -10,6 +10,27 @@ pub(super) fn eval_arith(op: BinOp, lhs: DataType, rhs: DataType) -> Result<Data
         return Ok(DataType::Null);
     }
     match (op, &lhs, &rhs) {
+        (BinOp::Add, DataType::Interval(_), DataType::Date(_) | DataType::Timestamp(_) | DataType::TimestampTz(_)) => eval_arith(op, rhs, lhs),
+        (BinOp::Add | BinOp::Sub, DataType::Date(_) | DataType::Timestamp(_) | DataType::TimestampTz(_), DataType::Interval(delta)) => {
+            use crate::core::common::types::{SqlTimestamp, SqlTimestampTz};
+            let us = match &lhs {
+                DataType::Date(d) => i64::from(d.days_since_epoch()) * 86_400_000_000,
+                DataType::Timestamp(t) => t.micros_since_epoch(),
+                DataType::TimestampTz(t) => t.utc_micros(),
+                _ => unreachable!(),
+            };
+            delta.shift_micros(us, op == BinOp::Add).and_then(|value| {
+                if matches!(lhs,DataType::TimestampTz(_)) {
+                    SqlTimestampTz::checked_utc(value).map(DataType::TimestampTz)
+                } else {
+                    SqlTimestamp::checked_micros(value).map(DataType::Timestamp)
+                }
+            }).ok_or_else(|| OxidbError::Execution("Timestamp overflow".into()))
+        }
+        (BinOp::Sub, DataType::Date(_), DataType::Integer(n)) => {
+            let neg = n.checked_neg().ok_or_else(|| OxidbError::Execution("DATE subtraction overflow".into()))?;
+            eval_arith(BinOp::Add,lhs,DataType::Integer(neg))
+        }
         (BinOp::Add, DataType::Date(d), DataType::Integer(days)) => {
             let delta = i32::try_from(*days)
                 .map_err(|_| OxidbError::Execution("DATE addition overflow".into()))?;

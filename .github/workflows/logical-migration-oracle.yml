@@ -12,6 +12,8 @@ on:
       - "tests/fixtures/logical-migration/v1/**"
       - "tests/fixtures/savepoint-205/**"
       - "tests/fixtures/window209/**"
+      - "tests/fixtures/sql196/**"
+      - "tests/sql_frontend_196*.rs"
       - "tests/fixtures/frames196/**"
       - "tests/window_frames_196*.rs"
       - "tests/window_209*.rs"
@@ -26,6 +28,8 @@ on:
       - "tests/fixtures/logical-migration/v1/**"
       - "tests/fixtures/savepoint-205/**"
       - "tests/fixtures/window209/**"
+      - "tests/fixtures/sql196/**"
+      - "tests/sql_frontend_196*.rs"
       - "tests/fixtures/frames196/**"
       - "tests/window_frames_196*.rs"
       - "tests/window_209*.rs"
@@ -49,7 +53,7 @@ jobs:
           git rev-parse HEAD
           python3 tests/fixtures/frames196/check.py
           cargo test --locked --release -p kleio-db --lib frame_tests::
-          cargo test --locked --release -p kleio-db --test window_frames_196
+          cargo test --locked --release -p kleio-db --test window_frames_196 --test sql_frontend_196
           cargo test --locked --release -p kleio-db --test window_209 --test sql_wave2_parity_196
           cargo test --locked --release -p kleio-db --test window_209_cost -- --ignored --nocapture --test-threads=1
           cargo test --locked --release -p kleio-db --test window_frames_196_cost -- --ignored --nocapture --test-threads=1
@@ -119,9 +123,14 @@ jobs:
             "${client[@]}" < "$window_fixture/queries.sql" | tr '\t' ' ' > window209.txt
           fi
           diff -u "$window_fixture/expected.txt" window209.txt
+          wave=../../sql196
           frames=../../frames196
           if [[ "$VENDOR" == postgresql ]]; then
             query=("${client[@]}" -A -t -F ' ' -P null=NULL)
+            sed 's/GROUP BY id WITH ROLLUP/GROUP BY ROLLUP (id)/' "$wave/shared.sql" | "${query[@]}" > wave.txt
+            "${query[@]}" < "$wave/postgres.sql" > wave-pg.txt
+            diff -u "$wave/postgres.txt" wave-pg.txt
+            wc -l wave-pg.txt
             "${query[@]}" < "$frames/setup.sql"
             "${query[@]}" < "$frames/shared.sql" > shared.txt
             "${query[@]}" < "$frames/postgres.sql" > postgres.txt
@@ -129,6 +138,7 @@ jobs:
             "${query[@]}" < "$frames/temporal.sql" > temporal.txt
             diff -u "$frames/temporal.txt" temporal.txt
           else
+            "${client[@]}" < "$wave/shared.sql" | tr '\t' ' ' > wave.txt
             "${client[@]}" < "$frames/setup.sql"
             "${client[@]}" < "$frames/shared.sql" | tr '\t' ' ' > shared.txt
             if printf 'SELECT COUNT(*) OVER (ORDER BY id GROUPS CURRENT ROW) FROM f196;\n' | "${client[@]}" 2> groups.err; then
@@ -137,6 +147,8 @@ jobs:
             fi
             grep -E 'ERROR (1064|1235)' groups.err
           fi
+          diff -u "$wave/shared.txt" wave.txt
+          wc -l wave.txt
           diff -u "$frames/shared.txt" shared.txt
           wc -l shared.txt
           if [[ "$VENDOR" == postgresql ]]; then wc -l postgres.txt; fi

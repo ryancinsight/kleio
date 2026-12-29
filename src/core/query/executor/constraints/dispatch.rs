@@ -40,6 +40,9 @@ pub(crate) fn try_execute_ddl<
     }
     run_with_auto_tx(executor, |exec| {
         match stmt {
+            DdlStmt::CreateAs {name,if_not_exists,query} => {
+                super::create_as::create_as(exec,name,if_not_exists,&query)?;
+            }
             DdlStmt::CreateTable { name, if_not_exists, columns, constraints } => {
                 exec_create_table(exec, name, if_not_exists, columns, constraints)?;
             }

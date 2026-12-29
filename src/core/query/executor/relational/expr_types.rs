@@ -26,6 +26,7 @@ impl<'a> Cursor<'a> {
             return Ok(ScalarExpr::Window { func: Box::new(func), over });
         }
         if let Some(kind) = match upper {
+            "ARRAY_AGG" => Some(AggKind::ArrayAgg),
             "COUNT" => Some(AggKind::Count),
             "SUM" => Some(AggKind::Sum),
             "AVG" => Some(AggKind::Avg),

@@ -66,6 +66,7 @@ pub(super) struct SelectStmt {
     pub(super) joins: Vec<JoinSpec>,
     pub(super) where_clause: Option<ScalarExpr>,
     pub(super) group_by: Vec<ScalarExpr>,
+    pub(super) grouping_sets: Option<Box<[u64]>>,
     pub(super) having: Option<ScalarExpr>,
     pub(super) order_by: Vec<OrderItem>,
     pub(super) limit: Option<ScalarExpr>,
@@ -91,6 +92,9 @@ pub(super) struct JoinSpec {
     pub(super) kind: JoinKind,
     pub(super) source: TableSource,
     pub(super) on: Option<ScalarExpr>,
+    // Empty list means NATURAL, resolved from the visible input schemas.
+    pub(super) using: Option<Box<[String]>>,
+    pub(super) lateral: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -152,6 +156,7 @@ pub(crate) enum AggKind {
     Min,
     Max,
     StringAgg,
+    ArrayAgg,
 }
 
 /// Window partition, ordering and optional explicit frame.

@@ -11,6 +11,11 @@ use crate::core::types::schema::ColumnDef;
 
 #[derive(Debug)]
 pub(super) enum DdlStmt {
+    CreateAs {
+        name: String,
+        if_not_exists: bool,
+        query: Box<crate::core::query::executor::relational::ast::ExtQuery>,
+    },
     CreateTable {
         name: String,
         if_not_exists: bool,
@@ -38,12 +43,20 @@ pub(super) enum DdlStmt {
 
 #[derive(Debug)]
 pub(super) enum AlterAction {
+    Change {column: String, change: ColumnChange},
     AddColumn(ColumnDef),
     DropColumn { name: String, if_exists: bool },
     RenameColumn { old: String, new: String },
     RenameTable(String),
     AddConstraint(TableConstraint),
     DropConstraint { name: String, if_exists: bool },
+}
+
+#[derive(Debug)]
+pub(super) enum ColumnChange {
+    Nullable(bool),
+    Default(Option<String>),
+    Type(crate::core::common::types::ColumnType),
 }
 
 pub(super) fn parse_ddl(tokens: &[Lexeme]) -> Result<Option<DdlStmt>, OxidbError> {
@@ -121,6 +134,11 @@ impl Cursor<'_> {
             false
         };
         let name = self.expect_ident()?;
+        if self.eat_kw("AS") {
+            let query = Box::new(self.parse_query()?);
+            self.finish()?;
+            return Ok(DdlStmt::CreateAs { name, if_not_exists, query });
+        }
         self.expect_tok(&Tok::LParen, "'('")?;
         let mut columns = Vec::new();
         let mut constraints = Vec::new();
@@ -164,7 +182,34 @@ impl Cursor<'_> {
 
     fn parse_alter_table(&mut self) -> Result<DdlStmt, OxidbError> {
         let name = self.expect_ident()?;
-        let action = if self.eat_kw("ADD") {
+        let action = if self.eat_kw("ALTER") {
+            let _ = self.eat_kw("COLUMN");
+            let column = self.expect_ident()?;
+            let change = if self.is_kw("TYPE") || self.peek_at(1).is_some_and(|t| t.is_kw("DATA")) {
+                if self.eat_kw("SET") {
+                    self.expect_kw("DATA")?;
+                }
+                self.expect_kw("TYPE")?;
+                let (kind, seq, _) = self.parse_column_type()?;
+                if seq.is_some() {
+                    return Err(OxidbError::SqlParsing("Cannot convert to SERIAL".into()));
+                }
+                ColumnChange::Type(kind)
+            } else {
+                let set = self.eat_kw("SET");
+                if !set {
+                    self.expect_kw("DROP")?;
+                }
+                if self.eat_kw("DEFAULT") {
+                    ColumnChange::Default(if set {Some(self.capture_default_expr()?)} else {None})
+                } else {
+                    self.expect_kw("NOT")?;
+                    self.expect_kw("NULL")?;
+                    ColumnChange::Nullable(!set)
+                }
+            };
+            AlterAction::Change {column, change}
+        } else if self.eat_kw("ADD") {
             if self.is_kw("CONSTRAINT")
                 || self.is_kw("PRIMARY")
                 || self.is_kw("UNIQUE")

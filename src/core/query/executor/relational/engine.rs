@@ -284,8 +284,16 @@ fn execute_select<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
         Some(src) => load_source(backend, src, filter_hint, params, ctes, outer, view_depth)?,
     };
     for join in &stmt.joins {
-        let right = load_source(backend, &join.source, None, params, ctes, outer, view_depth)?;
-        current = execute_join(join.kind, current, right, join.on.as_ref(), params)?;
+        let load = |scope: Option<&OuterScope<'_>>| {
+            load_source(backend, &join.source, None, params, ctes, scope, view_depth)
+        };
+        current = if join.lateral {
+            super::join_keys::lateral(current, join, params, load)?
+        } else if let Some(keys) = &join.using {
+            super::join_keys::using(current, load(outer)?, join.kind, keys)?
+        } else {
+            execute_join(join.kind, current, load(outer)?, join.on.as_ref(), params)?
+        };
     }
 
     let runner = |sub: &ExtQuery, sub_outer: Option<&OuterScope<'_>>| {
@@ -322,7 +330,7 @@ fn execute_select<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
     }
 
     let effective_order = if outer_order_by.is_empty() { &stmt.order_by } else { outer_order_by };
-    let has_agg = !stmt.group_by.is_empty()
+    let has_agg = stmt.grouping_sets.is_some() || !stmt.group_by.is_empty()
         || stmt.having.is_some()
         || stmt
             .items

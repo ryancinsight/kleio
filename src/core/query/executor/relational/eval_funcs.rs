@@ -271,6 +271,33 @@ pub(super) fn eval_func(name: &str, args: Vec<DataType>) -> Result<DataType, Oxi
             expect_arity(name, &args, 0)?;
             super::eval_ext::eval_current_date()
         }
+        "DATE_PART" => {
+            let fraction = if let [DataType::String(field), operand] = args.as_slice() {
+                let instant = match operand {
+                    DataType::Timestamp(t) => t.micros_since_epoch(),
+                    DataType::TimestampTz(t) => t.utc_micros(),
+                    DataType::Time(t) => t.micros_since_midnight(),
+                    _ => 0,
+                };
+                if field.eq_ignore_ascii_case("second") || field.eq_ignore_ascii_case("epoch") {
+                    instant.rem_euclid(1_000_000) as f64 / 1_000_000.0
+                } else {0.0}
+            } else {0.0};
+            match super::eval_ext::eval_extract(args)? {
+                DataType::Integer(v) => Ok(DataType::Float(OrderedFloat(v as f64 + fraction))),
+                value => Ok(value),
+            }
+        }
+        "SIMILAR TO" => {
+            expect_arity(name,&args,2)?;
+            if args.iter().any(|a| matches!(a,DataType::Null)) {
+                return Ok(DataType::Null);
+            }
+            let [DataType::String(text),DataType::String(pattern)] = args.as_slice() else {
+                return Err(OxidbError::Type("SIMILAR TO requires text".into()));
+            };
+            super::regex::similar(text,pattern).map(DataType::Boolean)
+        }
         "EXTRACT" => super::eval_ext::eval_extract(args),
         "DATE_TRUNC" => super::eval_ext::eval_date_trunc(args),
         "JSONB_EXTRACT_PATH" => super::eval_ext::eval_json_extract_path(args, false),

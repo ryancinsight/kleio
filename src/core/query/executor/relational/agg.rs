@@ -201,6 +201,7 @@ pub(super) fn eval_single_agg(
     let mut count = 0i64;
     let mut sum = SumAcc::Empty;
     let mut extreme: Option<DataType> = None;
+    let mut array = Vec::new();
     let mut joined: Vec<String> = Vec::new();
     let mut delim_str = None;
 
@@ -211,7 +212,7 @@ pub(super) fn eval_single_agg(
         let ctx = EvalCtx::new(layout, rows[idx].cells(), params);
         let mut cursor = 0;
         let val = eval_expr(arg_expr, &ctx, &mut cursor)?;
-        if matches!(val, DataType::Null) {
+        if call.kind != AggKind::ArrayAgg && matches!(val, DataType::Null) {
             continue;
         }
         if call.distinct && !seen.insert(val.clone()) {
@@ -220,6 +221,15 @@ pub(super) fn eval_single_agg(
         count += 1;
         match call.kind {
             AggKind::Count => {}
+            AggKind::ArrayAgg => array.push(match val {
+                DataType::Integer(v) => v.into(),
+                DataType::Boolean(v) => v.into(),
+                DataType::String(v) => v.into(),
+                DataType::Float(v) if v.0.is_finite() => v.0.into(),
+                DataType::JsonBlob(v) => v.0,
+                DataType::Null => serde_json::Value::Null,
+                _ => serde_json::Value::String(format_data_type_text(&val)),
+            }),
             AggKind::StringAgg => {
                 if let Some(d_expr) = &call.delim {
                     let mut dc = 0;
@@ -281,6 +291,8 @@ pub(super) fn eval_single_agg(
     }
 
     match call.kind {
+        AggKind::ArrayAgg if array.is_empty() => Ok(DataType::Null),
+        AggKind::ArrayAgg => Ok(DataType::JsonBlob(crate::core::types::JsonValue(serde_json::Value::Array(array)))),
         AggKind::Count => Ok(DataType::Integer(count)),
         AggKind::Sum => match sum {
             SumAcc::Empty => Ok(DataType::Null),

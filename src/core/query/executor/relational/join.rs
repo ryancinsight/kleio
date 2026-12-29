@@ -9,7 +9,7 @@ use crate::core::types::DataType;
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-enum CanonicalJoinKey {
+pub(super) enum CanonicalJoinKey {
     Int(i128),
     Dec(i128, u8),
     Float(u64),
@@ -39,7 +39,7 @@ fn canonicalize_decimal(d: Decimal) -> CanonicalJoinKey {
     }
 }
 
-fn canonicalize_value(val: &DataType) -> Option<CanonicalJoinKey> {
+pub(super) fn canonicalize_value(val: &DataType) -> Option<CanonicalJoinKey> {
     match val {
         DataType::Null => None,
         DataType::Integer(i) => Some(CanonicalJoinKey::Int(i128::from(*i))),
