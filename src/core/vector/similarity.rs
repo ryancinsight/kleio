@@ -148,7 +148,7 @@ pub fn batch_similarity<V: AsRef<[f32]> + Sync>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use approx::assert_relative_eq; // For floating point comparisons
+    use eunomia::assert_relative_eq; // For floating point comparisons
 
     #[test]
     fn test_dot_product_success() {

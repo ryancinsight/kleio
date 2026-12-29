@@ -95,7 +95,7 @@ mod tests {
     use super::*;
     use crate::core::rag::document::Embedding; // Ensure Embedding is in scope
     use crate::core::rag::embedder::{EmbeddingModel, MockEmbeddingModel}; // For generating embeddings
-    use approx::assert_relative_eq;
+    use eunomia::assert_relative_eq;
 
     async fn setup_retriever() -> InMemoryRetriever {
         let model = MockEmbeddingModel { dimension: 2, fixed_embedding_value: None };

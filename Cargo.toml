@@ -47,7 +47,7 @@ tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread"] }
 
 [dev-dependencies]
 anyhow = "1.0.105"
-approx = "0.7.2"
+eunomia = { version = "0.13.18", default-features = false }
 chrono = { version = "0.4.46", features = ["serde"] }
 regex = "1.13.2"
 
