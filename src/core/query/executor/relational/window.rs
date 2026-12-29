@@ -7,7 +7,19 @@ use super::ast::{EvalRow, OrderItem, ScalarExpr, WindowFunc, WindowSpec};
 use super::eval::{eval_expr, resolve_column_index, values_order, ColInfo, EvalCtx};
 use crate::core::common::OxidbError;
 use crate::core::types::DataType;
+use std::borrow::Cow;
 use std::collections::HashMap;
+
+type OrderKey<'a> = (usize, Cow<'a, [DataType]>);
+
+fn column_slot(expr: &ScalarExpr, layout: &[ColInfo]) -> Result<Option<usize>, OxidbError> {
+    match expr {
+        ScalarExpr::Column { table, name } => {
+            Ok(Some(resolve_column_index(layout, table.as_deref(), name)?))
+        }
+        _ => Ok(None),
+    }
+}
 
 #[derive(Debug, Clone)]
 pub(super) struct WindowCall {
@@ -79,22 +91,34 @@ pub(super) fn eval_windows(
     }
     for (call_idx, call) in calls.iter().enumerate() {
         let partitions = partition_indices(rows, layout, params, &call.over.partition_by)?;
+        // Borrow the common single-column key from immutable input rows.
+        let slot = match call.over.order_by.as_slice() {
+            [item] => column_slot(&item.expr, layout)?,
+            _ => None,
+        };
         for mut part in partitions {
             let order_keys = if call.over.order_by.is_empty() {
                 None
             } else {
-                let mut keys: Vec<(usize, Vec<DataType>)> = Vec::with_capacity(part.len());
+                let mut keys: Vec<OrderKey<'_>> = Vec::with_capacity(part.len());
                 for &ri in &part {
-                    let ctx = EvalCtx::new(layout, rows[ri].cells(), params);
+                    let row = rows[ri].cells();
+                    if let Some(cell) = slot.and_then(|idx| row.get(idx)) {
+                        keys.push((ri, Cow::Borrowed(std::slice::from_ref(cell))));
+                        continue;
+                    }
+                    let ctx = EvalCtx::new(layout, row, params);
                     let mut kv = Vec::with_capacity(call.over.order_by.len());
                     for item in &call.over.order_by {
                         let mut c = 0;
                         kv.push(eval_expr(&item.expr, &ctx, &mut c)?);
                     }
-                    keys.push((ri, kv));
+                    keys.push((ri, Cow::Owned(kv)));
                 }
                 sort_partition(&mut keys, &call.over.order_by)?;
-                part = keys.iter().map(|(ri, _)| *ri).collect();
+                for (index, (ri, _)) in part.iter_mut().zip(&keys) {
+                    *index = *ri;
+                }
                 Some(keys)
             };
             let pctx = PartitionCtx {
@@ -140,10 +164,7 @@ fn partition_indices(
     Ok(parts)
 }
 
-fn sort_partition(
-    keys: &mut [(usize, Vec<DataType>)],
-    order_by: &[OrderItem],
-) -> Result<(), OxidbError> {
+fn sort_partition(keys: &mut [OrderKey<'_>], order_by: &[OrderItem]) -> Result<(), OxidbError> {
     let mut sort_err: Option<OxidbError> = None;
     keys.sort_by(|a, b| {
         if sort_err.is_some() {
@@ -194,10 +215,10 @@ struct PartitionCtx<'a> {
     layout: &'a [ColInfo],
     params: &'a [DataType],
     part: &'a [usize],
-    order_keys: Option<&'a [(usize, Vec<DataType>)]>,
+    order_keys: Option<&'a [OrderKey<'a>]>,
 }
 
-fn peers(keys: &[(usize, Vec<DataType>)], i: usize, j: usize) -> bool {
+fn peers(keys: &[OrderKey<'_>], i: usize, j: usize) -> bool {
     keys[i].1 == keys[j].1
 }
 
@@ -282,12 +303,7 @@ fn compute_partition(
         }
         WindowFunc::LastValue(expr) => {
             // A plain column has the same slot for every peer group in this partition.
-            let column = match expr.as_ref() {
-                ScalarExpr::Column { table, name } => {
-                    Some(resolve_column_index(layout, table.as_deref(), name)?)
-                }
-                _ => None,
-            };
+            let column = column_slot(expr, layout)?;
             fill_default_frames(matrix, call_idx, pctx, |end| {
                 let row = rows[part[end - 1]].cells();
                 if let Some(idx) = column {
@@ -343,7 +359,7 @@ mod frame_tests {
     #[test]
     fn endpoints_follow_sorted_positions_and_scatter_to_original_rows() {
         let part = [2_usize, 0, 3, 1];
-        let keys = part.map(|ri| (ri, vec![DataType::Integer((ri % 2) as i64)]));
+        let keys = part.map(|ri| (ri, Cow::Owned(vec![DataType::Integer((ri % 2) as i64)])));
         let mut ctx = PartitionCtx {
             rows: &[],
             layout: &[],
