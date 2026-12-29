@@ -28,6 +28,9 @@ pub struct ForeignKeySpec {
     pub on_delete: ReferentialAction,
     #[serde(default)]
     pub on_update: ReferentialAction,
+    /// Check NO ACTION against the final snapshot before the commit record.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub initially_deferred: bool,
 }
 
 /// Table-level constraint stored in `Schema::constraints`.

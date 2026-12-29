@@ -4,7 +4,7 @@
 use super::ast::{EvalRow, ExtQuery};
 use super::engine::execute_query_on_source;
 use super::expr_parser::Cursor;
-use super::lexer::{tokenize, Tok};
+use super::lexer::tokenize;
 use super::scan::RowSource;
 use crate::core::common::types::Value;
 use crate::core::common::OxidbError;
@@ -32,11 +32,7 @@ pub(crate) fn execute_select_on_snapshot<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
         ));
     }
     let mut cursor = Cursor::new(&tokens);
-    let query: ExtQuery = cursor.parse_query()?;
-    let _ = cursor.eat_tok(&Tok::Semicolon);
-    if cursor.pos != tokens.len() {
-        return Err(OxidbError::SqlParsing("Unexpected trailing tokens in SELECT query".into()));
-    }
+
     let source = RowSource {
         store,
         snapshot_id: 0,
@@ -44,7 +40,14 @@ pub(crate) fn execute_select_on_snapshot<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
         index_manager: None,
         sql_parity_profile,
         index_cache_valid: false,
+        temporary: None,
     };
+    let lookup = |key: &Vec<u8>| source.load_visible_value(key);
+    if sql_parity_profile {
+        cursor.lookup = Some(&lookup);
+    }
+    let query: ExtQuery = cursor.parse_query()?;
+    cursor.finish()?;
     let dt_params: Vec<DataType> =
         params.iter().map(ValueConverter::convert_value_to_datatype).collect();
     let table = execute_query_on_source(&source, &query, &dt_params, &HashMap::new())?;

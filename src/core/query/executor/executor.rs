@@ -43,8 +43,11 @@ pub struct QueryExecutor<S: KeyValueStore<Vec<u8>, Vec<u8>>> {
     pub(crate) decimal_profile: bool,
     pub(crate) decimal_catalog_mode: bool,
     pub(crate) sql_parity_profile: bool,
+    pub(super) temporary: super::temporary::Tables,
+    pub(super) prepared: HashMap<String, super::relational::Prepared>,
     pub(crate) aborted_tx_mode: bool,
     pub(crate) tx_aborted: bool,
+    pub(super) deferred_check: std::sync::atomic::AtomicBool,
     pub(crate) savepoints: Vec<super::savepoints::SavepointState>,
     pub(crate) savepoint_undo: Vec<(Vec<u8>, Option<Vec<u8>>)>,
     pub(crate) index_cache_valid: bool,
@@ -113,11 +116,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         sql_parity_profile: bool,
     ) -> Result<Self, OxidbError> {
         let recovered = if !physical_authority && store.supports_physical_decisions() {
-            let committed = transaction_manager
-                .get_committed_tx_ids_snapshot()
-                .into_iter()
-                .map(|id| id.0)
-                .collect();
+            let committed = transaction_manager.committed_tx_ids().iter().map(|id| id.0).collect();
             match super::legacy_indexes::recover(&store, index_base_path.clone(), &committed) {
                 Ok(indexes) => indexes,
                 Err(error) => {
@@ -152,8 +151,11 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
             decimal_profile,
             decimal_catalog_mode,
             sql_parity_profile,
+            temporary: Default::default(),
+            prepared: HashMap::new(),
             aborted_tx_mode: sql_parity_profile,
             tx_aborted: false,
+            deferred_check: std::sync::atomic::AtomicBool::new(false),
             savepoints: Vec::new(),
             savepoint_undo: Vec::new(),
             index_cache_valid: true,
@@ -177,12 +179,8 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
 
     /// Load auto-increment state from storage
     fn load_auto_increment_state(&mut self) -> Result<(), OxidbError> {
-        let committed: std::collections::HashSet<u64> = self
-            .transaction_manager
-            .get_committed_tx_ids_snapshot()
-            .into_iter()
-            .map(|id| id.0)
-            .collect();
+        let committed: std::collections::HashSet<u64> =
+            self.transaction_manager.committed_tx_ids().iter().map(|id| id.0).collect();
         let rows = self
             .store
             .read()
@@ -339,12 +337,8 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         })?;
 
         // Use committed transaction set for visibility
-        let committed_tx_ids: std::collections::HashSet<u64> = self
-            .transaction_manager
-            .get_committed_tx_ids_snapshot()
-            .into_iter()
-            .map(|id| id.0)
-            .collect();
+        let committed_tx_ids: std::collections::HashSet<u64> =
+            self.transaction_manager.committed_tx_ids().iter().map(|id| id.0).collect();
         let snapshot =
             self.transaction_manager.current_active_transaction_id().map_or(0, |id| id.0);
         store.get(key, snapshot, &committed_tx_ids)
@@ -374,12 +368,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         use super::profile_rows::{collect_profile_schemas_flags, decode_profile_row};
         use crate::core::common::serialization::serialize_data_type;
         use crate::core::types::DataType;
-        let committed = self
-            .transaction_manager
-            .get_committed_tx_ids_snapshot()
-            .into_iter()
-            .map(|id| id.0)
-            .collect();
+        let committed = self.transaction_manager.committed_tx_ids().iter().map(|id| id.0).collect();
         let rows = self
             .store
             .read()
@@ -593,12 +582,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
         }
         let snapshot =
             self.transaction_manager.current_active_transaction_id().map_or(0, |id| id.0);
-        let committed = self
-            .transaction_manager
-            .get_committed_tx_ids_snapshot()
-            .into_iter()
-            .map(|id| id.0)
-            .collect();
+        let committed = self.transaction_manager.committed_tx_ids().iter().map(|id| id.0).collect();
         let prefix = format!("{table_name}_pk_");
         let store =
             self.store.read().map_err(|e| OxidbError::LockTimeout(format!("store read: {e}")))?;

@@ -223,6 +223,13 @@ fn split_datetime(text: &str) -> Result<(&str, &str), String> {
 }
 
 impl SqlTimestamp {
+    pub(crate) fn checked_micros(us: i128) -> Option<Self> {
+        let us = i64::try_from(us).ok()?;
+        let days = i32::try_from(us.div_euclid(MICROS_PER_DAY)).ok()?;
+        let year = civil_from_days(days).0;
+        (1..=9999).contains(&year).then_some(Self(us))
+    }
+
     pub fn parse(text: &str) -> Result<Self, String> {
         let trimmed = text.trim();
         let (date_str, time_str) = split_datetime(trimmed)?;
@@ -283,6 +290,10 @@ fn parse_tz_offset_micros(offset: &str) -> Result<i64, String> {
 }
 
 impl SqlTimestampTz {
+    pub(crate) fn checked_utc(us: i128) -> Option<Self> {
+        SqlTimestamp::checked_micros(us).map(|t| Self(t.0))
+    }
+
     pub fn parse(text: &str) -> Result<Self, String> {
         let trimmed = text.trim();
         let (date_str, rest) = split_datetime(trimmed)?;

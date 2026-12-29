@@ -7,5 +7,7 @@ mod dispatch;
 mod insert;
 mod mutate;
 mod parser;
+mod temporary;
+pub(crate) mod trigger;
 
 pub(crate) use dispatch::try_execute_extended_dml;

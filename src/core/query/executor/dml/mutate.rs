@@ -62,6 +62,9 @@ pub(super) fn exec_update<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'st
         check_unique_secondary_indexes(executor, &stmt.table, &new_row, Some(&old_key))?;
         let new_key = encode_row_key(&stmt.table, &schema, &new_row)?;
         if new_key != old_key {
+            if executor.get(&new_key)?.is_some() {
+                return Err(OxidbError::ConstraintViolation("Duplicate primary key".into()));
+            }
             delete_raw_key(executor, &old_key)?;
         }
         put_raw_key(executor, new_key.clone(), encode_row_map(new_row.clone())?)?;

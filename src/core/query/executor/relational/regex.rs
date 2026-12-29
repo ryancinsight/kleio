@@ -18,7 +18,34 @@ pub(super) fn regex_match(
     };
     let p_str = if case_insensitive { pattern.to_lowercase() } else { pattern.to_owned() };
     let pat: Vec<char> = p_str.chars().collect();
-    let ast = parse_regex_alt(&pat, &mut 0)?;
+    let mut depth = 0usize;
+    let mut escaped = false;
+    let mut class = false;
+    for &ch in &pat {
+        if escaped {
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else if class {
+            class = ch != ']';
+        } else if ch == '[' {
+            class = true;
+        } else if ch == '(' {
+            depth += 1;
+            if depth > 64 {
+                return Err(OxidbError::SqlParsing("Regex nesting limit exceeded".into()));
+            }
+        } else if ch == ')' {
+            depth = depth
+                .checked_sub(1)
+                .ok_or_else(|| OxidbError::SqlParsing("Unmatched regex delimiter".into()))?;
+        }
+    }
+    let mut cursor = 0;
+    let ast = parse_regex_alt(&pat, &mut cursor)?;
+    if cursor != pat.len() {
+        return Err(OxidbError::SqlParsing("Unmatched regex delimiter".into()));
+    }
     let mut steps = 0usize;
     for start in 0..=t.len() {
         if match_seq(&ast, &t, start, &mut steps)? {
@@ -253,4 +280,41 @@ fn match_ends(
         }
     }
     Ok(())
+}
+
+/// SQL wildcards, literal dot and whole-string matching.
+pub(super) fn similar(text: &str, pattern: &str) -> Result<bool, OxidbError> {
+    let mut translated = String::from("^(");
+    let mut class = false;
+    let mut chars = pattern.chars();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => {
+                let literal = chars
+                    .next()
+                    .ok_or_else(|| OxidbError::SqlParsing("Trailing SIMILAR escape".into()))?;
+                if !literal.is_alphanumeric() {
+                    translated.push('\\');
+                }
+                translated.push(literal);
+            }
+            '[' => {
+                class = true;
+                translated.push(ch);
+            }
+            ']' => {
+                class = false;
+                translated.push(ch);
+            }
+            '%' if !class => translated.push_str(".*"),
+            '_' if !class => translated.push('.'),
+            '.' | '^' | '$' if !class => {
+                translated.push('\\');
+                translated.push(ch);
+            }
+            _ => translated.push(ch),
+        }
+    }
+    translated.push_str(")$");
+    regex_match(text, &translated, false)
 }

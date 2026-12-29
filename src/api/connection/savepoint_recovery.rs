@@ -93,7 +93,8 @@ fn exhaust(successes: u64) {
     assert_eq!(db.executor.savepoint_undo.len(), 4 - successes as usize);
     assert_eq!(db.executor.get_auto_increment("probe.id"), 99);
     // Inspect the active writer underneath the public aborted-state gate.
-    let internal = try_execute_extended_select(&db.executor, SCAN, &[]).unwrap().unwrap();
+    let tokens = crate::core::query::executor::relational::lexer::tokenize(SCAN).unwrap();
+    let internal = try_execute_extended_select(&db.executor, &tokens, &[]).unwrap().unwrap();
     let partial: &[(i64, &str)] = match successes {
         0 => &[(1, "second"), (3, "temp")],
         1 => &[(1, "second")],

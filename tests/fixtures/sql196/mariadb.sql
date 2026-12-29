@@ -1,0 +1,9 @@
+CREATE FUNCTION addone(x INTEGER) RETURNS INTEGER DETERMINISTIC RETURN x + 1;
+SELECT addone(id) FROM teams ORDER BY id;
+DROP FUNCTION addone;
+CREATE TABLE tracking (item INTEGER, val INTEGER);
+CREATE TRIGGER collectscore AFTER INSERT ON detail FOR EACH ROW INSERT INTO tracking (item,val) VALUES (NEW.item,NEW.score);
+INSERT INTO detail VALUES (14,2,30),(15,1,NULL);
+SELECT item,val FROM tracking ORDER BY item;
+DROP TRIGGER collectscore;
+DELETE FROM detail WHERE item>=14;

@@ -17,26 +17,23 @@ fn index_meta_key(name: &str) -> Vec<u8> {
 pub(super) fn list_indexes<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
     executor: &super::super::QueryExecutor<S>,
 ) -> Result<Vec<IndexMeta>, OxidbError> {
-    let committed: HashSet<u64> = executor
-        .transaction_manager
-        .get_committed_tx_ids_snapshot()
-        .into_iter()
-        .map(|id| id.0)
-        .collect();
-    let snap = executor.transaction_manager.current_active_transaction_id().map_or(0, |id| id.0);
-    let raw = executor
-        .store
-        .read()
-        .map_err(|e| OxidbError::LockTimeout(format!("store read: {e}")))?
-        .scan_visible(snap, &committed)?;
     let mut out = Vec::new();
-    for (k, bytes) in raw {
-        if k.starts_with(INDEX_PREFIX.as_bytes()) {
-            let meta: IndexMeta = serde_json::from_slice(&bytes).map_err(OxidbError::Json)?;
-            out.push(meta);
+    super::validate::visit_visible(executor, |key, bytes| {
+        if key.starts_with(INDEX_PREFIX.as_bytes()) {
+            out.push(serde_json::from_slice(bytes).map_err(OxidbError::Json)?);
         }
-    }
+        Ok(())
+    })?;
     Ok(out)
+}
+
+pub(crate) fn table_indexes<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
+    executor: &super::super::QueryExecutor<S>,
+    table: &str,
+) -> Result<Vec<IndexMeta>, OxidbError> {
+    let mut metas = list_indexes(executor)?;
+    metas.retain(|m| m.table.eq_ignore_ascii_case(table));
+    Ok(metas)
 }
 
 pub(super) fn create_secondary_index<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
@@ -146,16 +143,22 @@ pub(crate) fn check_unique_secondary_indexes<
     row: &HashMap<Vec<u8>, DataType>,
     exclude_key: Option<&[u8]>,
 ) -> Result<(), OxidbError> {
-    let metas: Vec<IndexMeta> = list_indexes(executor)?
-        .into_iter()
-        .filter(|m| m.unique && m.table.eq_ignore_ascii_case(table))
-        .collect();
-    if metas.is_empty() {
-        return Ok(());
-    }
+    let metas = table_indexes(executor, table)?;
+    check_unique_with_indexes(executor, table, row, exclude_key, &metas)
+}
+
+pub(crate) fn check_unique_with_indexes<
+    S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static,
+>(
+    executor: &super::super::QueryExecutor<S>,
+    table: &str,
+    row: &HashMap<Vec<u8>, DataType>,
+    exclude_key: Option<&[u8]>,
+    metas: &[IndexMeta],
+) -> Result<(), OxidbError> {
     type TableRows = Vec<(Vec<u8>, HashMap<Vec<u8>, DataType>)>;
     let mut fallback_rows: Option<TableRows> = None;
-    for meta in metas {
+    for meta in metas.iter().filter(|m| m.unique) {
         let Some(target) = encode_index_tuple(&meta.columns, row)? else {
             continue;
         };
@@ -221,10 +224,18 @@ pub(crate) fn insert_row_into_table_indexes<
     row_key: &[u8],
     row: &HashMap<Vec<u8>, DataType>,
 ) -> Result<(), OxidbError> {
-    let metas: Vec<IndexMeta> = list_indexes(executor)?
-        .into_iter()
-        .filter(|m| m.table.eq_ignore_ascii_case(table))
-        .collect();
+    let metas = table_indexes(executor, table)?;
+    insert_with_indexes(executor, table, schema, row_key, row, &metas)
+}
+
+pub(crate) fn insert_with_indexes<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
+    executor: &mut super::super::QueryExecutor<S>,
+    table: &str,
+    schema: &Schema,
+    row_key: &[u8],
+    row: &HashMap<Vec<u8>, DataType>,
+    metas: &[IndexMeta],
+) -> Result<(), OxidbError> {
     let mgr = executor
         .index_manager
         .write()

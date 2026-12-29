@@ -9,7 +9,7 @@ from statistics import median
 import subprocess
 import sys
 
-CASES = ("unique", "ties", "unordered", "prefix")
+CASES = ("unique", "ties", "unordered", "prefix", "point", "group", "join")
 SIZES = (1024, 8192)
 
 

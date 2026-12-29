@@ -1,14 +1,17 @@
 //! Extended `INSERT` execution: `INSERT ... SELECT`, `ON CONFLICT`,
 //! `ON DUPLICATE KEY UPDATE`, `RETURNING`, sequences, defaults, and constraints.
 
+use super::super::constraints::indexes::{
+    check_unique_with_indexes, insert_with_indexes, table_indexes,
+};
 use super::super::constraints::{
     check_unique_secondary_indexes, delete_raw_key, encode_row_key, encode_row_map,
-    enforce_fk_on_update, eval_default_expr, insert_row_into_table_indexes, next_seq, observe_seq,
-    put_raw_key, scan_table_maps, update_row_in_table_indexes, validate_row_constraints,
+    enforce_fk_on_update, eval_default_expr, next_seq, observe_seq, put_raw_key, scan_table_maps,
+    update_row_in_table_indexes, validate_row_constraints,
 };
 use super::super::relational::ast::ScalarExpr;
 use super::super::relational::eval::{eval_expr, eval_predicate, ColInfo, EvalCtx};
-use super::super::relational::execute_query_on_rows;
+use super::super::relational::execute_query;
 use super::mutate::project_returning;
 use super::parser::{ConflictAction, InsertSource, InsertStmt, ValueSlot};
 use crate::core::common::OxidbError;
@@ -16,27 +19,56 @@ use crate::core::query::executor::{ExecutionResult, QueryExecutor};
 use crate::core::storage::engine::traits::KeyValueStore;
 use crate::core::types::constraints::{SequenceSpec, TableConstraint};
 use crate::core::types::{DataType, Schema};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 pub(super) fn exec_insert<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
     executor: &mut QueryExecutor<S>,
     stmt: InsertStmt,
     params: &[DataType],
 ) -> Result<ExecutionResult, OxidbError> {
+    let projection = if executor.sql_parity_profile {
+        super::trigger::load(executor, &stmt.table)?
+    } else {
+        None
+    };
+    let rows = materialize_source(executor, &stmt.source, params)?;
+    let (result, projected) = insert_rows(executor, &stmt, params, rows, projection.as_ref())?;
+    if let Some(mapping) = projection {
+        if !projected.is_empty() {
+            insert_rows(executor, &mapping.statement(), &[], projected, None)?;
+        }
+    }
+    Ok(result)
+}
+
+type InsertResult = (ExecutionResult, Vec<Vec<DataType>>);
+fn insert_rows<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
+    executor: &mut QueryExecutor<S>,
+    stmt: &InsertStmt,
+    params: &[DataType],
+    rows_in: Vec<Vec<DataType>>,
+    projection: Option<&super::trigger::Projection>,
+) -> Result<InsertResult, OxidbError> {
     let schema = executor
         .get_table_schema(&stmt.table)?
         .ok_or_else(|| OxidbError::TableNotFound(stmt.table.clone()))?;
-    let rows_in = materialize_source(executor, &stmt.source, params)?;
+    let indexes = table_indexes(executor, &stmt.table)?;
+    let mut projected = Vec::new();
     let mut returned = Vec::new();
     let mut affected = 0usize;
 
-    for row_vals in rows_in {
+    for (i, row_vals) in rows_in.into_iter().enumerate() {
+        let defaults = match &stmt.source {
+            InsertSource::Values(batch) => batch.get(i).map_or(&[][..], Vec::as_slice),
+            InsertSource::Select(_) => &[],
+        };
         let mut candidate = build_candidate_row(
             executor,
             &stmt.table,
             &schema,
             stmt.columns.as_deref(),
             row_vals,
+            defaults,
             stmt.overriding_system,
         )?;
         // Check conflict if ON CONFLICT / ON DUPLICATE KEY specified.
@@ -75,7 +107,7 @@ pub(super) fn exec_insert<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'st
             }
         }
         validate_row_constraints(executor, &stmt.table, &schema, &mut candidate, None)?;
-        check_unique_secondary_indexes(executor, &stmt.table, &candidate, None)?;
+        check_unique_with_indexes(executor, &stmt.table, &candidate, None, &indexes)?;
         let key = encode_row_key(&stmt.table, &schema, &candidate)?;
         if executor.get(&key)?.is_some() {
             return Err(OxidbError::ConstraintViolation(format!(
@@ -84,20 +116,24 @@ pub(super) fn exec_insert<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'st
             )));
         }
         put_raw_key(executor, key.clone(), encode_row_map(candidate.clone())?)?;
-        insert_row_into_table_indexes(executor, &stmt.table, &schema, &key, &candidate)?;
+        insert_with_indexes(executor, &stmt.table, &schema, &key, &candidate, &indexes)?;
+        if let Some(mapping) = projection {
+            projected.push(mapping.project(&candidate)?);
+        }
         affected += 1;
         if !stmt.returning.is_empty() {
             returned.push(candidate);
         }
     }
-    if stmt.returning.is_empty() {
-        Ok(ExecutionResult::Updated { count: affected })
+    let result = if stmt.returning.is_empty() {
+        ExecutionResult::Updated { count: affected }
     } else {
-        project_returning(&stmt.table, &schema, &returned, &stmt.returning, params)
-    }
+        project_returning(&stmt.table, &schema, &returned, &stmt.returning, params)?
+    };
+    Ok((result, projected))
 }
 
-fn materialize_source<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
+pub(super) fn materialize_source<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
     executor: &QueryExecutor<S>,
     source: &InsertSource,
     params: &[DataType],
@@ -122,60 +158,45 @@ fn materialize_source<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static
             Ok(out)
         }
         InsertSource::Select(query) => {
-            let committed: HashSet<u64> = executor
-                .transaction_manager
-                .get_committed_tx_ids_snapshot()
-                .into_iter()
-                .map(|id| id.0)
-                .collect();
-            let snap =
-                executor.transaction_manager.current_active_transaction_id().map_or(0, |id| id.0);
-            let raw = executor
-                .store
-                .read()
-                .map_err(|e| OxidbError::LockTimeout(format!("store read: {e}")))?
-                .scan_visible(snap, &committed)?;
-            let table = execute_query_on_rows(
-                &raw,
-                executor.sql_parity_profile,
-                query,
-                params,
-                &HashMap::new(),
-            )?;
-            Ok(table.rows.into_iter().map(|r| r.cells().to_vec()).collect())
+            let table = execute_query(executor, query, params, &HashMap::new())?;
+            Ok(table.rows.into_iter().map(|r| r.into_boxed().into_vec()).collect())
         }
     }
 }
 
-fn build_candidate_row<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
+pub(super) fn build_candidate_row<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
     executor: &mut QueryExecutor<S>,
     table: &str,
     schema: &Schema,
     col_names: Option<&[String]>,
     vals: Vec<DataType>,
+    defaults: &[ValueSlot],
     overriding_system: bool,
 ) -> Result<HashMap<Vec<u8>, DataType>, OxidbError> {
-    let mut row_map = HashMap::new();
-    let mut explicit = HashSet::new();
-    if let Some(names) = col_names {
-        if names.len() != vals.len() {
-            return Err(OxidbError::Execution("INSERT column/value count mismatch".into()));
-        }
-        for (n, v) in names.iter().zip(vals) {
-            explicit.insert(n.to_ascii_lowercase());
-            row_map.insert(n.as_bytes().to_vec(), v);
-        }
-    } else {
-        if vals.len() != schema.columns.len() {
-            return Err(OxidbError::Execution("INSERT column/value count mismatch".into()));
-        }
-        for (c, v) in schema.columns.iter().zip(vals) {
-            explicit.insert(c.name.to_ascii_lowercase());
-            row_map.insert(c.name.as_bytes().to_vec(), v);
+    let mut row_map = HashMap::with_capacity(schema.columns.len());
+    if col_names.map_or(schema.columns.len(), <[String]>::len) != vals.len() {
+        return Err(OxidbError::Execution("INSERT column/value count mismatch".into()));
+    }
+    for (i, v) in vals.into_iter().enumerate() {
+        let col = if let Some(names) = col_names {
+            let name = &names[i];
+            if names[..i].iter().any(|s| s.eq_ignore_ascii_case(name)) {
+                return Err(OxidbError::SqlParsing(format!("Repeated column '{name}'")));
+            }
+            schema.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name)).ok_or_else(|| {
+                OxidbError::InvalidInput {
+                    message: format!("Unknown column '{name}' in '{table}'"),
+                }
+            })?
+        } else {
+            &schema.columns[i]
+        };
+        if !matches!(defaults.get(i), Some(ValueSlot::Default)) {
+            row_map.insert(col.name.as_bytes().to_vec(), v);
         }
     }
     for col in &schema.columns {
-        let supplied = explicit.contains(&col.name.to_ascii_lowercase());
+        let supplied = row_map.contains_key(col.name.as_bytes());
         let cur = row_map.get(col.name.as_bytes()).cloned().unwrap_or(DataType::Null);
         if let Some(seq) = col.sequence {
             if supplied && !matches!(cur, DataType::Null) {
@@ -195,7 +216,7 @@ fn build_candidate_row<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'stati
         } else if col.is_auto_increment && matches!(cur, DataType::Null) {
             let next = next_seq(executor, table, &col.name)?;
             row_map.insert(col.name.as_bytes().to_vec(), DataType::Integer(next));
-        } else if (!supplied || matches!(cur, DataType::Null)) && col.default_expr.is_some() {
+        } else if !supplied {
             if let Some(def_sql) = &col.default_expr {
                 row_map.insert(col.name.as_bytes().to_vec(), eval_default_expr(def_sql)?);
             }

@@ -74,7 +74,13 @@ pub(super) fn project_flat(
         let mut cells = Vec::with_capacity(out_layout.len());
         for (item, (ws, we)) in items.iter().zip(&win_ranges) {
             match item {
-                SelectItem::Wildcard => cells.extend_from_slice(row.cells()),
+                SelectItem::Wildcard => {
+                    for (c, value) in data.layout.iter().zip(row.cells()) {
+                        if !c.qualified_only {
+                            cells.push(value.clone());
+                        }
+                    }
+                }
                 SelectItem::QualifiedWildcard(tbl) => {
                     for (i, c) in data.layout.iter().enumerate() {
                         if c.table.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(tbl)) {
@@ -121,7 +127,6 @@ pub(super) fn project_grouped(
     outer: Option<&OuterScope<'_>>,
     subquery_runner: Option<&SubqueryRunner<'_>>,
 ) -> Result<TableData, OxidbError> {
-    let groups = partition_groups(&data.rows, &stmt.group_by, &data.layout, params)?;
     let mut calls: Vec<AggCall> = Vec::new();
     let mut item_ranges: Vec<(usize, usize)> = Vec::with_capacity(stmt.items.len());
     for item in &stmt.items {
@@ -142,50 +147,80 @@ pub(super) fn project_grouped(
     let out_layout = build_output_layout(&data.layout, &stmt.items)?;
     let mut out_rows = Vec::new();
     let mut sort_keys = Vec::new();
-    for (rep, indices) in &groups {
-        let agg_vals = eval_group_aggs(&data.rows, indices, &calls, &data.layout, params)?;
-        if let Some(having) = &stmt.having {
-            let mut ctx = EvalCtx::new(&data.layout, rep.cells(), params);
-            ctx.agg_values = Some(&agg_vals[having_start..order_start]);
-            ctx.outer = outer;
-            ctx.subquery_runner = subquery_runner;
-            if !eval_predicate(having, &ctx)? {
-                continue;
+    for &mask in stmt.grouping_sets.as_deref().unwrap_or(&[0]) {
+        let mut selected = Vec::new();
+        let mut membership = Vec::new();
+        let group_by = if stmt.grouping_sets.is_some() {
+            for (i, expr) in stmt.group_by.iter().enumerate() {
+                let absent = mask & (1u64 << i) == 0;
+                membership.push((super::grouping::slot(expr, &data.layout)?, absent));
+                if !absent {
+                    selected.push(expr.clone());
+                }
             }
-        }
-        let mut cells = Vec::with_capacity(out_layout.len());
-        for (item, (s, e)) in stmt.items.iter().zip(&item_ranges) {
-            match item {
-                SelectItem::Wildcard => cells.extend_from_slice(rep.cells()),
-                SelectItem::QualifiedWildcard(tbl) => {
-                    for (i, c) in data.layout.iter().enumerate() {
-                        if c.table.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(tbl)) {
-                            cells.push(rep.cells()[i].clone());
+            &selected
+        } else {
+            &stmt.group_by
+        };
+        let groups = partition_groups(&data.rows, group_by, &data.layout, params)?;
+        for (mut rep, indices) in groups {
+            for &(slot, absent) in &membership {
+                if absent {
+                    rep.0[slot] = DataType::Null;
+                }
+            }
+            let agg_vals = eval_group_aggs(&data.rows, &indices, &calls, &data.layout, params)?;
+            if let Some(having) = &stmt.having {
+                let mut ctx = EvalCtx::new(&data.layout, rep.cells(), params);
+                ctx.grouping = Some(&membership);
+                ctx.agg_values = Some(&agg_vals[having_start..order_start]);
+                ctx.outer = outer;
+                ctx.subquery_runner = subquery_runner;
+                if !eval_predicate(having, &ctx)? {
+                    continue;
+                }
+            }
+            let mut cells = Vec::with_capacity(out_layout.len());
+            for (item, (s, e)) in stmt.items.iter().zip(&item_ranges) {
+                match item {
+                    SelectItem::Wildcard => {
+                        for (c, value) in data.layout.iter().zip(rep.cells()) {
+                            if !c.qualified_only {
+                                cells.push(value.clone());
+                            }
                         }
                     }
-                }
-                SelectItem::Expr { expr, .. } => {
-                    let mut ctx = EvalCtx::new(&data.layout, rep.cells(), params);
-                    ctx.agg_values = Some(&agg_vals[*s..*e]);
-                    ctx.outer = outer;
-                    ctx.subquery_runner = subquery_runner;
-                    let mut cursor = 0;
-                    cells.push(eval_expr(expr, &ctx, &mut cursor)?);
+                    SelectItem::QualifiedWildcard(tbl) => {
+                        for (i, c) in data.layout.iter().enumerate() {
+                            if c.table.as_deref().is_some_and(|t| t.eq_ignore_ascii_case(tbl)) {
+                                cells.push(rep.cells()[i].clone());
+                            }
+                        }
+                    }
+                    SelectItem::Expr { expr, .. } => {
+                        let mut ctx = EvalCtx::new(&data.layout, rep.cells(), params);
+                        ctx.grouping = Some(&membership);
+                        ctx.agg_values = Some(&agg_vals[*s..*e]);
+                        ctx.outer = outer;
+                        ctx.subquery_runner = subquery_runner;
+                        let mut cursor = 0;
+                        cells.push(eval_expr(expr, &ctx, &mut cursor)?);
+                    }
                 }
             }
+            if !order_by.is_empty() {
+                sort_keys.push(eval_order_keys(
+                    &out_layout,
+                    &cells,
+                    &data.layout,
+                    rep.cells(),
+                    params,
+                    Some(&agg_vals[order_start..]),
+                    order_by,
+                )?);
+            }
+            out_rows.push(EvalRow::new(cells));
         }
-        if !order_by.is_empty() {
-            sort_keys.push(eval_order_keys(
-                &out_layout,
-                &cells,
-                &data.layout,
-                rep.cells(),
-                params,
-                Some(&agg_vals[order_start..]),
-                order_by,
-            )?);
-        }
-        out_rows.push(EvalRow::new(cells));
     }
     if !order_by.is_empty() {
         sort_rows_with_keys(&mut out_rows, sort_keys, order_by)?;
@@ -200,7 +235,9 @@ fn build_output_layout(
     let mut out = Vec::new();
     for item in items {
         match item {
-            SelectItem::Wildcard => out.extend(layout.iter().cloned()),
+            SelectItem::Wildcard => {
+                out.extend(layout.iter().filter(|c| !c.qualified_only).cloned())
+            }
             SelectItem::QualifiedWildcard(tbl) => {
                 let matched: Vec<_> = layout
                     .iter()
@@ -212,7 +249,10 @@ fn build_output_layout(
                         message: format!("Unknown table or alias '{tbl}' in '{tbl}.*'"),
                     });
                 }
-                out.extend(matched);
+                out.extend(matched.into_iter().map(|mut c| {
+                    c.qualified_only = false;
+                    c
+                }));
             }
             SelectItem::Expr { expr, alias } => {
                 let name = alias.clone().unwrap_or_else(|| match expr {

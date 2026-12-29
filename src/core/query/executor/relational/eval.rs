@@ -19,11 +19,12 @@ pub(crate) type SubqueryRunner<'a> =
 pub(crate) struct ColInfo {
     pub(super) table: Option<String>,
     pub(super) name: String,
+    pub(super) qualified_only: bool,
 }
 
 impl ColInfo {
     pub(crate) fn new(table: Option<String>, name: String) -> Self {
-        Self { table, name }
+        Self { table, name, qualified_only: false }
     }
 }
 
@@ -32,6 +33,7 @@ pub(crate) struct EvalCtx<'a> {
     pub(crate) layout: &'a [ColInfo],
     pub(crate) row: &'a [DataType],
     pub(crate) params: &'a [DataType],
+    pub(super) grouping: Option<&'a [(usize, bool)]>,
     pub(crate) agg_values: Option<&'a [DataType]>,
     pub(crate) window_values: Option<&'a [DataType]>,
     pub(crate) outer: Option<&'a OuterScope<'a>>,
@@ -49,6 +51,7 @@ impl<'a> EvalCtx<'a> {
             row,
             params,
             agg_values: None,
+            grouping: None,
             window_values: None,
             outer: None,
             subquery_runner: None,
@@ -65,7 +68,7 @@ pub(super) fn resolve_column_index(
         c.name.eq_ignore_ascii_case(name)
             && match table {
                 Some(t) => c.table.as_deref().is_some_and(|ct| ct.eq_ignore_ascii_case(t)),
-                None => true,
+                None => !c.qualified_only,
             }
     });
     match (matches.next(), matches.next()) {
@@ -292,6 +295,10 @@ pub(crate) fn eval_expr(
                 Ok(a)
             }
         }
+        ScalarExpr::Func { name, args } if name == "GROUPING" => {
+            super::grouping::grouping_value(args, ctx)
+        }
+        ScalarExpr::Routine { definition, args } => definition.apply(args, ctx, agg_cursor),
         ScalarExpr::Func { name, args } => {
             let mut vals = Vec::with_capacity(args.len());
             for arg in args {

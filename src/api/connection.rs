@@ -363,27 +363,98 @@ impl Connection {
         sql: &str,
         params: &[Value],
     ) -> Result<Option<QueryResult>, OxidbError> {
-        use crate::core::query::executor::{constraints, dml, relational, savepoints};
+        use crate::core::query::executor::savepoints;
         if savepoints::try_execute_tx_control(&mut self.executor, sql)? {
             return Ok(Some(QueryResult::Success));
         }
-        if let Some(view_res) =
-            crate::core::query::executor::views::try_execute_view_ddl(&mut self.executor, sql)?
-        {
-            return Ok(Some(Self::execution_result_to_query_result(view_res)));
+        self.dispatch_statement(sql, params)
+    }
+
+    fn dispatch_statement(
+        &mut self,
+        sql: &str,
+        params: &[Value],
+    ) -> Result<Option<QueryResult>, OxidbError> {
+        use crate::core::query::executor::{constraints, dml, relational};
+        if self.executor.physical_authority && !self.executor.sql_parity_profile {
+            return Ok(None);
         }
-        if let Some(ext) = relational::try_execute_extended_select(&self.executor, sql, params)? {
-            return Ok(Some(Self::execution_result_to_query_result(ext)));
+        let tokens = match relational::lexer::tokenize(sql) {
+            Ok(tokens) => tokens,
+            Err(err) if self.executor.sql_parity_profile => return Err(err),
+            Err(_) => return Ok(None),
+        };
+        let Some(first) = tokens.first() else {
+            if self.executor.sql_parity_profile {
+                return Err(OxidbError::SqlParsing("Expected SQL statement".into()));
+            }
+            return Ok(None);
+        };
+        let result = match first.upper.as_str() {
+            "BEGIN" | "START" | "COMMIT" | "VACUUM" if self.executor.sql_parity_profile => {
+                use crate::core::query::commands::Command;
+                let mut cur = crate::core::query::sql::parser::Cursor::new(&tokens);
+                let cmd = if cur.eat_kw("START") {
+                    cur.expect_kw("TRANSACTION")?;
+                    Command::BeginTransaction
+                } else if cur.eat_kw("VACUUM") {
+                    Command::Vacuum
+                } else {
+                    let begin = cur.eat_kw("BEGIN");
+                    if !begin {
+                        cur.expect_kw("COMMIT")?;
+                    }
+                    let _ = cur.eat_kw("WORK") || cur.eat_kw("TRANSACTION");
+                    if begin {
+                        Command::BeginTransaction
+                    } else {
+                        Command::CommitTransaction
+                    }
+                };
+                cur.finish()?;
+                Some(self.executor.execute_command(cmd)?)
+            }
+            "PREPARE" | "EXECUTE" | "DEALLOCATE" | "EXPLAIN"
+                if self.executor.sql_parity_profile =>
+            {
+                Some(relational::execute_control(&mut self.executor, &tokens, params)?)
+            }
+            "SELECT" | "WITH" => {
+                relational::try_execute_extended_select(&self.executor, &tokens, params)?
+            }
+            "INSERT" | "UPDATE" | "DELETE" | "TRUNCATE" => {
+                dml::try_execute_extended_dml(&mut self.executor, &tokens, params)?
+            }
+            "CREATE" | "DROP"
+                if self.executor.sql_parity_profile
+                    && tokens.get(1).is_some_and(|t| t.is_kw("FUNCTION")) =>
+            {
+                Some(relational::routine::define(&mut self.executor, &tokens)?)
+            }
+            "CREATE" | "DROP"
+                if self.executor.sql_parity_profile
+                    && tokens.get(1).is_some_and(|t| t.is_kw("TRIGGER")) =>
+            {
+                Some(dml::trigger::define(&mut self.executor, &tokens)?)
+            }
+            "CREATE" | "ALTER" | "DROP" | "REFRESH" => {
+                if let Some(result) = crate::core::query::executor::views::try_execute_view_ddl(
+                    &mut self.executor,
+                    &tokens,
+                )? {
+                    Some(result)
+                } else {
+                    constraints::try_execute_ddl(&mut self.executor, &tokens)?
+                }
+            }
+            _ => None,
+        };
+        // The v4 SQL grammar owns the complete statement. Never retry a
+        // rejected or unrecognized production through the compatibility AST.
+        if result.is_none() && self.executor.sql_parity_profile {
+            return Err(OxidbError::SqlParsing("Unsupported SQL statement".into()));
         }
-        if let Some(ext_dml) = dml::try_execute_extended_dml(&mut self.executor, sql, params)? {
-            return Ok(Some(Self::execution_result_to_query_result(ext_dml)));
-        }
-        if let Some(ddl) =
-            constraints::try_execute_ddl_or_constrained(&mut self.executor, sql, params)?
-        {
-            return Ok(Some(Self::execution_result_to_query_result(ddl)));
-        }
-        Ok(None)
+        Ok(result.map(Self::execution_result_to_query_result))
     }
 
     pub fn query(&mut self, sql: &str) -> Result<QueryResult, OxidbError> {
@@ -476,22 +547,29 @@ impl Connection {
     /// # }
     /// ```
     pub fn execute(&mut self, sql: &str) -> Result<QueryResult, OxidbError> {
+        use crate::core::query::executor::savepoints;
         let start = self.start_query_timer();
-        let result = match self.dispatch_parity_sql(sql, &[]) {
-            Ok(Some(qr)) => Ok(qr),
-            Ok(None) => {
-                let command = self.parse_command(sql)?;
-                let exec = self.executor.execute_command(command)?;
-                Ok(Self::execution_result_to_query_result(exec))
-            }
+        let result = match savepoints::try_execute_tx_control(&mut self.executor, sql) {
+            Ok(true) => Ok(QueryResult::Success),
+            Ok(false) => self.execute_statement(sql),
             Err(err) => Err(err),
         };
-        crate::core::query::executor::savepoints::mark_aborted_on_error(
-            &mut self.executor,
-            &result,
-        );
-        self.record_query_metrics(sql, start, &result);
+        if result.is_err() {
+            savepoints::mark_aborted_on_error(&mut self.executor, &result);
+        }
+        if start.is_some() {
+            self.record_query_metrics(sql, start, &result);
+        }
         result
+    }
+
+    #[inline(never)]
+    fn execute_statement(&mut self, sql: &str) -> Result<QueryResult, OxidbError> {
+        if let Some(qr) = self.dispatch_statement(sql, &[])? {
+            return Ok(qr);
+        }
+        let command = self.parse_command(sql)?;
+        self.executor.execute_command(command).map(Self::execution_result_to_query_result)
     }
 
     /// Begin a new transaction.
@@ -503,7 +581,7 @@ impl Connection {
     /// - The transaction manager fails to initialize the transaction
     /// - WAL logging fails during transaction start
     pub fn begin_transaction(&mut self) -> Result<(), OxidbError> {
-        let command = parse_query("BEGIN")?;
+        let command = crate::core::query::commands::Command::BeginTransaction;
         self.executor.execute_command(command)?;
         Ok(())
     }
@@ -519,7 +597,7 @@ impl Connection {
     /// - Data persistence to disk fails
     /// - Transaction state consistency cannot be maintained
     pub fn commit(&mut self) -> Result<(), OxidbError> {
-        let command = parse_query("COMMIT")?;
+        let command = crate::core::query::commands::Command::CommitTransaction;
         self.executor.execute_command(command)?;
         Ok(())
     }
@@ -534,7 +612,7 @@ impl Connection {
     /// - WAL recovery encounters corrupted entries
     /// - Lock release fails during rollback cleanup
     pub fn rollback(&mut self) -> Result<(), OxidbError> {
-        let command = parse_query("ROLLBACK")?;
+        let command = crate::core::query::commands::Command::RollbackTransaction;
         self.executor.execute_command(command)?;
         Ok(())
     }

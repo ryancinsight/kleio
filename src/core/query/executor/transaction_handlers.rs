@@ -202,6 +202,12 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
             .transaction_manager
             .current_active_transaction_id()
             .ok_or(OxidbError::NoActiveTransaction)?;
+        if committed && self.deferred_check.load(std::sync::atomic::Ordering::Relaxed) {
+            if let Err(error) = super::constraints::check_deferred(self) {
+                self.finish_physical(false)?;
+                return Err(error);
+            }
+        }
         // The candidate contains only transaction-visible canonical rows.
         // Reject before writing a durable COMMIT, never after acknowledgment.
         let candidate = if committed && self.decimal_catalog_mode {
@@ -227,6 +233,8 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
             .map_err(|e| OxidbError::LockTimeout(format!("store write: {e}")))?
             .log_wal_entry(&marker)?;
         self.transaction_manager.finish_physical_decision(tx, committed)?;
+        self.temporary.finish(committed);
+        self.deferred_check.store(false, std::sync::atomic::Ordering::Relaxed);
         if !committed {
             self.rebuild_primary_indexes()?;
             self.index_cache_valid = true;

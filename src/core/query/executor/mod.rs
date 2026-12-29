@@ -30,6 +30,7 @@ pub(crate) mod profile_rows;
 pub(crate) mod relational;
 pub(crate) mod savepoints;
 pub mod select_execution;
+mod temporary;
 #[cfg(test)]
 pub mod tests;
 pub mod transaction_handlers;

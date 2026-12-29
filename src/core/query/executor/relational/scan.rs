@@ -23,6 +23,7 @@ pub(crate) struct RowSource<'a, S: KeyValueStore<Vec<u8>, Vec<u8>>> {
     pub(crate) index_manager: Option<&'a Arc<RwLock<IndexManager>>>,
     pub(crate) sql_parity_profile: bool,
     pub(crate) index_cache_valid: bool,
+    pub(in crate::core::query::executor) temporary: Option<&'a super::super::temporary::Tables>,
 }
 
 type RawKvRows = Vec<(Vec<u8>, Vec<u8>)>;
@@ -421,35 +422,4 @@ fn extract_const(expr: &ScalarExpr, params: &[DataType]) -> Option<DataType> {
         },
         _ => None,
     }
-}
-
-pub(crate) fn scan_base_table_from_rows(
-    raw: &[(Vec<u8>, Vec<u8>)],
-    sql_parity_profile: bool,
-    table_name: &str,
-) -> Result<TableData, OxidbError> {
-    let schema_key = format!("schema:{table_name}");
-    let schema_bytes = raw
-        .iter()
-        .find(|(k, _)| k.as_slice() == schema_key.as_bytes())
-        .map(|(_, v)| v.as_slice())
-        .ok_or_else(|| OxidbError::TableNotFound(table_name.to_owned()))?;
-    let schema: Schema = serde_json::from_slice(schema_bytes).map_err(OxidbError::Json)?;
-    let pk_cols = schema.primary_key_columns();
-    let prefix = row_prefix(table_name, &pk_cols);
-    let mut rows = Vec::new();
-    for (key, bytes) in raw {
-        if !is_table_row_key(key, &prefix, pk_cols.is_empty()) {
-            continue;
-        }
-        let cells =
-            decode_row_cells(sql_parity_profile, table_name, &schema, &pk_cols, key, bytes)?;
-        rows.push(EvalRow::new(cells));
-    }
-    let layout = schema
-        .columns
-        .iter()
-        .map(|c| ColInfo::new(Some(table_name.to_owned()), c.name.clone()))
-        .collect();
-    Ok(TableData { layout, rows })
 }

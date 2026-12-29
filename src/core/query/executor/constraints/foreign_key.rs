@@ -66,6 +66,9 @@ pub(crate) fn enforce_fk_on_delete<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + S
             continue;
         }
         match fk.on_delete {
+            ReferentialAction::NoAction if fk.initially_deferred => {
+                executor.deferred_check.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             ReferentialAction::Restrict | ReferentialAction::NoAction => {
                 return Err(OxidbError::ConstraintViolation(format!(
                     "FOREIGN KEY RESTRICT: row in {parent_table} is referenced by {child_table}"
@@ -151,6 +154,9 @@ pub(crate) fn enforce_fk_on_update<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + S
             continue;
         }
         match fk.on_update {
+            ReferentialAction::NoAction if fk.initially_deferred => {
+                executor.deferred_check.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             ReferentialAction::Restrict | ReferentialAction::NoAction => {
                 return Err(OxidbError::ConstraintViolation(format!(
                     "FOREIGN KEY RESTRICT: update on {parent_table} breaks reference in {child_table}"
@@ -226,12 +232,8 @@ pub(crate) fn delete_raw_key<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 
         .transaction_manager
         .get_active_transaction()
         .map_or_else(|| Transaction::new(TransactionId(0)), Transaction::clone_for_store);
-    let committed: std::collections::HashSet<u64> = executor
-        .transaction_manager
-        .get_committed_tx_ids_snapshot()
-        .into_iter()
-        .map(|id| id.0)
-        .collect();
+    let committed: std::collections::HashSet<u64> =
+        executor.transaction_manager.committed_tx_ids().iter().map(|id| id.0).collect();
     super::super::savepoints::record_before_image(executor, key)?;
     let lsn = if tx.id.0 == 0 { 0 } else { executor.log_manager.allocate_physical::<false>()? };
     executor

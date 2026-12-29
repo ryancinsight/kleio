@@ -2,7 +2,9 @@
 //! aborted-transaction state using O(1) creation and O(delta) undo compensation
 //! under the active transaction ID (zero WAL format changes).
 
-use super::relational::lexer::{tokenize, Tok};
+use super::relational::lexer::tokenize;
+#[cfg(test)]
+use super::relational::lexer::Tok;
 use super::QueryExecutor;
 use crate::core::common::OxidbError;
 use crate::core::storage::engine::traits::KeyValueStore;
@@ -21,6 +23,7 @@ enum SavepointName {
 }
 
 impl SavepointName {
+    #[inline]
     fn new(name: impl AsRef<str> + Into<Box<str>>) -> Self {
         let src = name.as_ref().as_bytes();
         if src.len() > INLINE_BYTES {
@@ -45,7 +48,7 @@ impl SavepointName {
 pub(crate) struct SavepointState {
     name: SavepointName,
     pub(super) undo_pos: usize,
-    pub(super) auto_increment: HashMap<String, i64>,
+    auto_increment: Option<HashMap<String, i64>>,
 }
 
 /// Construct the canonical PostgreSQL `25P02` error.
@@ -105,6 +108,7 @@ enum TxControl {
 
 /// Accept only a single plain lexer word. The full lexer handles quoting,
 /// comments, optional clauses, compound input and parse errors.
+#[inline]
 fn plain_name<'a>(sql: &'a str, prefix: &str) -> Option<&'a str> {
     let (keyword, rest) = sql.split_at_checked(prefix.len())?;
     if !keyword.eq_ignore_ascii_case(prefix) {
@@ -133,8 +137,14 @@ fn plain_name<'a>(sql: &'a str, prefix: &str) -> Option<&'a str> {
     }
 }
 
+#[inline]
 fn simple_savepoint(sql: &str) -> Option<&str> {
-    plain_name(sql.trim_start(), "SAVEPOINT")
+    let input = if sql.as_bytes().first().is_some_and(u8::is_ascii_alphabetic) {
+        sql
+    } else {
+        sql.trim_start()
+    };
+    plain_name(input, "SAVEPOINT")
 }
 
 fn simple_rollback(sql: &str) -> Option<&str> {
@@ -147,46 +157,32 @@ fn parse_tx_control(sql: &str) -> Result<Option<TxControl>, OxidbError> {
     let Ok(tokens) = tokenize(sql) else {
         return Ok(None);
     };
-    if tokens.is_empty() {
+    let mut cursor = crate::core::query::sql::parser::Cursor::new(&tokens);
+    let command = if cursor.eat_kw("SAVEPOINT") {
+        TxControl::Savepoint(cursor.expect_ident()?)
+    } else if cursor.eat_kw("RELEASE") {
+        let _ = cursor.eat_kw("SAVEPOINT");
+        TxControl::Release(cursor.expect_ident()?)
+    } else if cursor.eat_kw("ROLLBACK") || cursor.eat_kw("ABORT") {
+        let _ = cursor.eat_kw("WORK") || cursor.eat_kw("TRANSACTION");
+        if cursor.eat_kw("TO") {
+            let _ = cursor.eat_kw("SAVEPOINT");
+            TxControl::RollbackTo(cursor.expect_ident()?)
+        } else {
+            TxControl::PlainRollback
+        }
+    } else {
         return Ok(None);
-    }
-    let ident = |idx: usize| -> Result<String, OxidbError> {
-        match tokens.get(idx).map(|l| &l.tok) {
-            Some(Tok::Word(s) | Tok::QuotedIdent(s)) => Ok(s.clone()),
-            _ => Err(OxidbError::SqlParsing("Expected savepoint name".into())),
-        }
     };
-    if tokens[0].is_kw("SAVEPOINT") {
-        let name = ident(1)?;
-        return Ok(Some(TxControl::Savepoint(name)));
-    }
-    if tokens[0].is_kw("RELEASE") {
-        let idx = if tokens.get(1).is_some_and(|l| l.is_kw("SAVEPOINT")) { 2 } else { 1 };
-        let name = ident(idx)?;
-        return Ok(Some(TxControl::Release(name)));
-    }
-    if tokens[0].is_kw("ROLLBACK") || tokens[0].is_kw("ABORT") {
-        let mut idx = 1usize;
-        if tokens.get(idx).is_some_and(|l| l.is_kw("WORK") || l.is_kw("TRANSACTION")) {
-            idx += 1;
-        }
-        if tokens.get(idx).is_some_and(|l| l.is_kw("TO")) {
-            idx += 1;
-            if tokens.get(idx).is_some_and(|l| l.is_kw("SAVEPOINT")) {
-                idx += 1;
-            }
-            let name = ident(idx)?;
-            return Ok(Some(TxControl::RollbackTo(name)));
-        }
-        return Ok(Some(TxControl::PlainRollback));
-    }
-    Ok(None)
+    cursor.finish()?;
+    Ok(Some(command))
 }
 
 /// Intercept savepoint statements and enforce `25P02` aborted-transaction blocking.
 ///
 /// True means the statement completed successfully. False delegates to
-/// the ordinary execution path, including for a full transaction rollback.
+/// the ordinary execution path, including full rollback on older profiles.
+#[inline]
 pub(crate) fn try_execute_tx_control<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
     executor: &mut QueryExecutor<S>,
     sql: &str,
@@ -207,7 +203,30 @@ pub(crate) fn try_execute_tx_control<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send +
         rollback_to_savepoint(executor, name)?;
         return Ok(true);
     }
+    parse_control_statement(executor, sql)
+}
+
+// Keep lexing, general command dispatch and their stack space out of
+// the common marker path.
+#[inline(never)]
+fn parse_control_statement<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
+    executor: &mut QueryExecutor<S>,
+    sql: &str,
+) -> Result<bool, OxidbError> {
+    if !executor.tx_aborted {
+        let word = sql.trim_start().split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("");
+        if !word.is_empty()
+            && !["ROLLBACK", "ABORT", "RELEASE", "SAVEPOINT"]
+                .iter()
+                .any(|w| word.eq_ignore_ascii_case(w))
+        {
+            return Ok(false);
+        }
+    }
     match parse_tx_control(sql)? {
+        Some(TxControl::PlainRollback) if executor.sql_parity_profile => {
+            executor.execute_command(crate::core::query::commands::Command::RollbackTransaction)?;
+        }
         Some(TxControl::PlainRollback) => return Ok(false),
         Some(TxControl::RollbackTo(name)) => rollback_to_savepoint(executor, &name)?,
         _ if executor.tx_aborted => return Err(aborted_tx_error()),
@@ -228,13 +247,17 @@ fn active_explicit_tx<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static
     })
 }
 
+#[inline]
 fn create_savepoint<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
     executor: &mut QueryExecutor<S>,
     name: SavepointName,
 ) -> Result<(), OxidbError> {
     let _ = active_explicit_tx(executor)?;
     let undo_pos = executor.savepoint_undo.len();
-    let auto_increment = executor.auto_increment_state.clone();
+    // Most SQL markers have no in-memory sequence counters. Leave the
+    // snapshot absent in that case, including after rolling back a sequence.
+    let auto_increment =
+        (!executor.auto_increment_state.is_empty()).then(|| executor.auto_increment_state.clone());
     executor.savepoints.push(SavepointState { name, undo_pos, auto_increment });
     Ok(())
 }
@@ -247,6 +270,7 @@ fn release_savepoint<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>
     let Some(pos) = executor.savepoints.iter().rposition(|sp| sp.name.matches(name)) else {
         return Err(OxidbError::Transaction(format!("Savepoint '{name}' does not exist")));
     };
+    executor.temporary.release(pos);
     executor.savepoints.truncate(pos);
     if executor.savepoints.is_empty() {
         executor.savepoint_undo.clear();
@@ -294,7 +318,12 @@ fn rollback_to_savepoint<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'sta
         }
         executor.poisoned = false;
     }
-    executor.auto_increment_state.clone_from(&executor.savepoints[pos].auto_increment);
+    executor.temporary.rollback(pos + 1);
+    if let Some(saved) = &executor.savepoints[pos].auto_increment {
+        executor.auto_increment_state.clone_from(saved);
+    } else if !executor.auto_increment_state.is_empty() {
+        executor.auto_increment_state.clear();
+    }
     executor.tx_aborted = false;
     Ok(())
 }

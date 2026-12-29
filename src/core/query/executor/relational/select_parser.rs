@@ -2,8 +2,8 @@
 //! set operations (`UNION`/`INTERSECT`/`EXCEPT`), `ORDER BY`, `LIMIT`/`OFFSET`.
 
 use super::ast::{
-    CteDef, ExtQuery, JoinKind, JoinSpec, NullsOrder, OrderItem, QueryBody, ScalarExpr, SelectItem,
-    SelectStmt, SetOpKind, SourceKind, TableSource,
+    CteDef, ExtQuery, NullsOrder, OrderItem, QueryBody, ScalarExpr, SelectItem, SelectStmt,
+    SetOpKind, SourceKind, TableSource,
 };
 use super::expr_parser::Cursor;
 use super::lexer::Tok;
@@ -28,6 +28,7 @@ const RESERVED_ALIAS_KWS: &[&str] = &[
     "JOIN",
     "ON",
     "NATURAL",
+    "USING",
     "OUTER",
     "INTO",
     "SET",
@@ -38,6 +39,9 @@ const RESERVED_ALIAS_KWS: &[&str] = &[
 
 impl<'a> Cursor<'a> {
     pub(crate) fn parse_query(&mut self) -> Result<ExtQuery, OxidbError> {
+        self.nested(Self::query_inner)
+    }
+    fn query_inner(&mut self) -> Result<ExtQuery, OxidbError> {
         let mut ctes = Vec::new();
         let mut recursive = false;
         if self.eat_kw("WITH") {
@@ -132,6 +136,7 @@ impl<'a> Cursor<'a> {
                 joins: Vec::new(),
                 where_clause: None,
                 group_by: Vec::new(),
+                grouping_sets: None,
                 having: None,
                 order_by: Vec::new(),
                 limit: None,
@@ -161,16 +166,12 @@ impl<'a> Cursor<'a> {
             (None, Vec::new())
         };
         let where_clause = if self.eat_kw("WHERE") { Some(self.parse_expr()?) } else { None };
-        let mut group_by = Vec::new();
-        if self.eat_kw("GROUP") {
+        let (group_by, grouping_sets) = if self.eat_kw("GROUP") {
             self.expect_kw("BY")?;
-            loop {
-                group_by.push(self.parse_expr()?);
-                if !self.eat_tok(&Tok::Comma) {
-                    break;
-                }
-            }
-        }
+            self.parse_grouping()?
+        } else {
+            (Vec::new(), None)
+        };
         let having = if self.eat_kw("HAVING") { Some(self.parse_expr()?) } else { None };
         // Keep trailing ORDER BY / LIMIT / OFFSET on outer ExtQuery when part of a compound query.
         Ok(SelectStmt {
@@ -180,6 +181,7 @@ impl<'a> Cursor<'a> {
             joins,
             where_clause,
             group_by,
+            grouping_sets,
             having,
             order_by: Vec::new(),
             limit: None,
@@ -216,18 +218,13 @@ impl<'a> Cursor<'a> {
         Ok(items)
     }
 
-    fn parse_table_source(&mut self) -> Result<TableSource, OxidbError> {
+    pub(super) fn parse_table_source(&mut self) -> Result<TableSource, OxidbError> {
         let kind = if self.eat_tok(&Tok::LParen) {
             let sub = self.parse_query()?;
             self.expect_tok(&Tok::RParen, "')'")?;
             SourceKind::Subquery(Box::new(sub))
         } else {
-            let first = self.expect_ident()?;
-            let name = if self.eat_tok(&Tok::Dot) {
-                format!("{first}.{}", self.expect_ident()?)
-            } else {
-                first
-            };
+            let name = self.relation_name()?;
             SourceKind::Table(name)
         };
         let alias = self.parse_optional_alias(false)?;
@@ -265,46 +262,6 @@ impl<'a> Cursor<'a> {
             }
             _ => Ok(None),
         }
-    }
-
-    fn parse_optional_join(&mut self) -> Result<Option<JoinSpec>, OxidbError> {
-        let kind = if self.eat_tok(&Tok::Comma) {
-            let source = self.parse_table_source()?;
-            return Ok(Some(JoinSpec { kind: JoinKind::Cross, source, on: None }));
-        } else if self.eat_kw("CROSS") {
-            self.expect_kw("JOIN")?;
-            JoinKind::Cross
-        } else if self.eat_kw("INNER") {
-            self.expect_kw("JOIN")?;
-            JoinKind::Inner
-        } else if self.eat_kw("LEFT") {
-            let _ = self.eat_kw("OUTER");
-            self.expect_kw("JOIN")?;
-            JoinKind::Left
-        } else if self.eat_kw("RIGHT") {
-            let _ = self.eat_kw("OUTER");
-            self.expect_kw("JOIN")?;
-            JoinKind::Right
-        } else if self.eat_kw("FULL") {
-            let _ = self.eat_kw("OUTER");
-            self.expect_kw("JOIN")?;
-            JoinKind::Full
-        } else if self.eat_kw("JOIN") {
-            JoinKind::Inner
-        } else {
-            return Ok(None);
-        };
-        let source = self.parse_table_source()?;
-        let on = if kind == JoinKind::Cross {
-            if self.is_kw("ON") {
-                return Err(OxidbError::SqlParsing("CROSS JOIN cannot have an ON clause".into()));
-            }
-            None
-        } else {
-            self.expect_kw("ON")?;
-            Some(self.parse_expr()?)
-        };
-        Ok(Some(JoinSpec { kind, source, on }))
     }
 
     pub(super) fn parse_optional_order_by(&mut self) -> Result<Vec<OrderItem>, OxidbError> {

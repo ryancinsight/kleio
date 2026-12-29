@@ -9,6 +9,9 @@ use crate::core::types::{DataType, JsonValue, OrderedFloat, Schema};
 
 fn decode_hex_blob(text: &str) -> Result<Vec<u8>, OxidbError> {
     let trimmed = text.trim();
+    // Accept both SQL-standard hex strings and the escaped prefix emitted
+    // by clients configured for backslash escapes.
+    let trimmed = trimmed.strip_prefix(r"\\x").map_or(trimmed, |_| &trimmed[1..]);
     let hex_body =
         if let Some(rest) = trimmed.strip_prefix("\\x").or_else(|| trimmed.strip_prefix("\\X")) {
             rest
@@ -69,9 +72,16 @@ pub(crate) fn coerce_and_validate(
         (ColumnType::Blob, DataType::String(text)) => {
             decode_hex_blob(&text).map(DataType::RawBytes)
         }
+        // The unified expression parser preserves literal scale. Normalize
+        // exactly at assignment, just as the deferred SQL binder does.
         (ColumnType::Decimal(spec), DataType::Decimal(d)) => {
-            spec.validate(d).map_err(|e| mismatch(e.to_string()))?;
-            Ok(DataType::Decimal(d))
+            spec.rescale_exact(d).map(DataType::Decimal).map_err(|e| mismatch(e.to_string()))
+        }
+        (ColumnType::Decimal(spec), DataType::Integer(i)) => {
+            Decimal::from_coefficient(i128::from(i), 0)
+                .and_then(|d| spec.rescale_exact(d))
+                .map(DataType::Decimal)
+                .map_err(|e| mismatch(e.to_string()))
         }
         (ColumnType::Numeric, DataType::Decimal(d)) => Ok(DataType::Decimal(d)),
         (ColumnType::Numeric, DataType::Integer(i)) => Decimal::from_coefficient(i128::from(i), 0)
