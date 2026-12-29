@@ -1,0 +1,42 @@
+name: Window frame release comparison
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "src/core/query/executor/relational/**"
+      - "tests/fixtures/window209/**"
+      - "tests/window_209.rs"
+      - "tests/window_cost_209.rs"
+      - "tests/support/compare_windows.py"
+      - ".github/workflows/window-cost.yml"
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: control
+          persist-credentials: false
+      - name: Verify the candidate revision and native SQL behavior
+        working-directory: candidate
+        env:
+          EXPECTED: ${{ github.event.pull_request.head.sha }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$EXPECTED"
+          rustup toolchain install
+          cargo test --locked --release --lib relational::
+          cargo test --locked --release --test window_209 --test sql_wave2_parity_196
+      - name: Compare release runtime and allocation attempts
+        run: python3 candidate/tests/support/compare_windows.py control candidate

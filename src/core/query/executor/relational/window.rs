@@ -218,8 +218,20 @@ struct PartitionCtx<'a> {
     order_keys: Option<&'a [OrderKey<'a>]>,
 }
 
-fn peers(keys: &[OrderKey<'_>], i: usize, j: usize) -> bool {
-    keys[i].1 == keys[j].1
+impl PartitionCtx<'_> {
+    // Compare SQL keys only. The row index used to stabilize sorting is not a key.
+    // Direction and null placement affect order but cannot change equality.
+    fn peers(&self, i: usize, j: usize) -> Result<bool, OxidbError> {
+        let Some(keys) = self.order_keys else {
+            return Ok(true);
+        };
+        for (a, b) in keys[i].1.iter().zip(keys[j].1.iter()) {
+            if !cmp_order_val(a, b, false, None)?.is_eq() {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
 }
 
 // The default frame ends at the last peer. Without ORDER BY all rows are peers.
@@ -234,9 +246,9 @@ fn fill_default_frames(
     let mut pos = 0;
     while pos < part.len() {
         let mut end = part.len();
-        if let Some(keys) = pctx.order_keys {
+        if pctx.order_keys.is_some() {
             end = pos + 1;
-            while end < part.len() && peers(keys, pos, end) {
+            while end < part.len() && pctx.peers(pos, end)? {
                 end += 1;
             }
         }
@@ -256,7 +268,7 @@ fn compute_partition(
     pctx: &PartitionCtx<'_>,
     func: &WindowFunc,
 ) -> Result<(), OxidbError> {
-    let PartitionCtx { rows, layout, params, part, order_keys } = *pctx;
+    let PartitionCtx { rows, layout, params, part, .. } = *pctx;
     match func {
         WindowFunc::RowNumber => {
             for (pos, &ri) in part.iter().enumerate() {
@@ -266,7 +278,7 @@ fn compute_partition(
         WindowFunc::Rank => {
             let mut rank = 1i64;
             for (pos, &ri) in part.iter().enumerate() {
-                if pos > 0 && order_keys.is_some_and(|ks| !peers(ks, pos - 1, pos)) {
+                if pos > 0 && !pctx.peers(pos - 1, pos)? {
                     rank = pos as i64 + 1;
                 }
                 matrix[ri][call_idx] = DataType::Integer(rank);
@@ -275,7 +287,7 @@ fn compute_partition(
         WindowFunc::DenseRank => {
             let mut dense = 1i64;
             for (pos, &ri) in part.iter().enumerate() {
-                if pos > 0 && order_keys.is_some_and(|ks| !peers(ks, pos - 1, pos)) {
+                if pos > 0 && !pctx.peers(pos - 1, pos)? {
                     dense += 1;
                 }
                 matrix[ri][call_idx] = DataType::Integer(dense);
@@ -355,6 +367,79 @@ fn eval_neighbor(
 #[cfg(test)]
 mod frame_tests {
     use super::*;
+    use crate::core::types::OrderedFloat;
+
+    #[test]
+    fn evaluates_once_per_peer_group_even_for_owned_results() {
+        use DataType::{Integer, Null, String as Text};
+        let keys = [
+            (0, Cow::Owned(vec![Null])),
+            (1, Cow::Owned(vec![Null])),
+            (2, Cow::Owned(vec![Integer(1)])),
+        ];
+        let mut ctx = PartitionCtx {
+            rows: &[],
+            layout: &[],
+            params: &[],
+            part: &[0, 1, 2],
+            order_keys: Some(&keys),
+        };
+        let mut matrix = vec![vec![Null]; 3];
+        let mut ends = Vec::new();
+        fill_default_frames(&mut matrix, 0, &ctx, |end| {
+            ends.push(end);
+            Ok(Text(end.to_string()))
+        })
+        .unwrap();
+        assert_eq!(ends, [2, 3]);
+        assert_eq!(matrix, ["2", "2", "3"].map(|s| vec![Text(s.into())]));
+
+        ctx.order_keys = None;
+        ends.clear();
+        fill_default_frames(&mut matrix, 0, &ctx, |end| {
+            ends.push(end);
+            Ok(Null)
+        })
+        .unwrap();
+        assert_eq!(ends, [3]);
+        ctx.part = &[];
+        fill_default_frames(&mut matrix, 0, &ctx, |_| panic!("empty partition")).unwrap();
+    }
+
+    #[test]
+    fn frame_tails_use_sorted_positions_and_preserve_unordered_input() {
+        use DataType::{Float, Integer, Null};
+        let rows = [Integer(7), Integer(8), Null, Integer(9)].map(|v| EvalRow::new(vec![v]));
+        let layout = [ColInfo::new(None, "v".into())];
+        let column = ScalarExpr::Column { table: None, name: "v".into() };
+        let func = WindowFunc::LastValue(Box::new(column));
+        let keys = [
+            (1, Cow::Owned(vec![Integer(1)])),
+            (2, Cow::Owned(vec![Float(OrderedFloat(1.0))])),
+            (0, Cow::Owned(vec![Integer(2)])),
+            (3, Cow::Owned(vec![Integer(2)])),
+        ];
+        let mut ctx = PartitionCtx {
+            rows: &rows,
+            layout: &layout,
+            params: &[],
+            part: &[1, 2, 0, 3],
+            order_keys: Some(&keys),
+        };
+        let mut matrix = vec![vec![Null]; 4];
+        compute_partition(&mut matrix, 0, &ctx, &func).unwrap();
+        assert_eq!(matrix, [vec![Integer(9)], vec![Null], vec![Null], vec![Integer(9)]]);
+
+        compute_partition(&mut matrix, 0, &ctx, &WindowFunc::Rank).unwrap();
+        assert_eq!(matrix, [3, 1, 1, 3].map(|r| vec![Integer(r)]));
+        compute_partition(&mut matrix, 0, &ctx, &WindowFunc::DenseRank).unwrap();
+        assert_eq!(matrix, [2, 1, 1, 2].map(|r| vec![Integer(r)]));
+
+        ctx.order_keys = None;
+        ctx.part = &[3, 2, 0, 1];
+        compute_partition(&mut matrix, 0, &ctx, &func).unwrap();
+        assert_eq!(matrix, vec![vec![Integer(8)]; 4]);
+    }
 
     #[test]
     fn endpoints_follow_sorted_positions_and_scatter_to_original_rows() {

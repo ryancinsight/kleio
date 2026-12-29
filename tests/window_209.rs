@@ -39,7 +39,7 @@ fn vendor_fixture_and_empty_input() {
             assert_eq!(row, want, "{sql}");
         }
     }
-    assert_eq!(sizes, [3, 3, 8, 0]);
+    assert_eq!(sizes, [3, 3, 8, 0, 8, 8, 8, 0]);
     assert_eq!(expected.next(), None);
 }
 
