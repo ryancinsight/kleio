@@ -2,9 +2,13 @@
 //! `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`,
 //! and aggregate windows (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `STRING_AGG`).
 
-use super::agg::{eval_single_agg, AggCall};
+mod frames;
+mod moving;
+
+use super::agg::AggCall;
 use super::ast::{EvalRow, OrderItem, ScalarExpr, WindowFunc, WindowSpec};
 use super::eval::{eval_expr, resolve_column_index, values_order, ColInfo, EvalCtx};
+use super::frame::Frame;
 use crate::core::common::OxidbError;
 use crate::core::types::DataType;
 use std::borrow::Cow;
@@ -86,10 +90,14 @@ pub(super) fn eval_windows(
     calls: &[WindowCall],
 ) -> Result<Vec<Vec<DataType>>, OxidbError> {
     let mut matrix = vec![vec![DataType::Null; calls.len()]; rows.len()];
-    if rows.is_empty() || calls.is_empty() {
-        return Ok(matrix);
-    }
     for (call_idx, call) in calls.iter().enumerate() {
+        let frame = match &call.over.frame {
+            Some(spec) => spec.resolve(params)?,
+            None => Frame::default(),
+        };
+        if rows.is_empty() {
+            continue;
+        }
         let partitions = partition_indices(rows, layout, params, &call.over.partition_by)?;
         // Borrow the common single-column key from immutable input rows.
         let slot = match call.over.order_by.as_slice() {
@@ -127,6 +135,7 @@ pub(super) fn eval_windows(
                 params,
                 part: &part,
                 order_keys: order_keys.as_deref(),
+                frame: &frame,
             };
             compute_partition(&mut matrix, call_idx, &pctx, &call.func)?;
         }
@@ -216,6 +225,7 @@ struct PartitionCtx<'a> {
     params: &'a [DataType],
     part: &'a [usize],
     order_keys: Option<&'a [OrderKey<'a>]>,
+    frame: &'a Frame<DataType>,
 }
 
 impl PartitionCtx<'_> {
@@ -232,34 +242,6 @@ impl PartitionCtx<'_> {
         }
         Ok(true)
     }
-}
-
-// The default frame ends at the last peer. Without ORDER BY all rows are peers.
-// Pass the exclusive end so LAST_VALUE can index directly and aggregates can borrow a prefix.
-fn fill_default_frames(
-    matrix: &mut [Vec<DataType>],
-    call_idx: usize,
-    pctx: &PartitionCtx<'_>,
-    mut evaluate: impl FnMut(usize) -> Result<DataType, OxidbError>,
-) -> Result<(), OxidbError> {
-    let part = pctx.part;
-    let mut pos = 0;
-    while pos < part.len() {
-        let mut end = part.len();
-        if pctx.order_keys.is_some() {
-            end = pos + 1;
-            while end < part.len() && pctx.peers(pos, end)? {
-                end += 1;
-            }
-        }
-        let value = evaluate(end)?;
-        for &ri in &part[pos..end - 1] {
-            matrix[ri][call_idx] = value.clone();
-        }
-        matrix[part[end - 1]][call_idx] = value;
-        pos = end;
-    }
-    Ok(())
 }
 
 fn compute_partition(
@@ -305,25 +287,21 @@ fn compute_partition(
                 matrix[ri][call_idx] = eval_neighbor(pctx, ri, target, expr, default.as_deref())?;
             }
         }
-        WindowFunc::FirstValue(expr) => {
-            let ctx = EvalCtx::new(layout, rows[part[0]].cells(), params);
-            let mut c = 0;
-            let val = eval_expr(expr, &ctx, &mut c)?;
-            for &ri in part {
-                matrix[ri][call_idx] = val.clone();
-            }
-        }
-        WindowFunc::LastValue(expr) => {
-            // A plain column has the same slot for every peer group in this partition.
+        WindowFunc::FirstValue(expr) | WindowFunc::LastValue(expr) => {
             let column = column_slot(expr, layout)?;
-            fill_default_frames(matrix, call_idx, pctx, |end| {
-                let row = rows[part[end - 1]].cells();
+            let first = matches!(func, WindowFunc::FirstValue(_));
+            frames::fill_frames(matrix, call_idx, pctx, |view| {
+                let mut indices = view.runs.into_iter().flatten();
+                let endpoint = if first { indices.next() } else { indices.next_back() };
+                let Some(&ri) = endpoint else {
+                    return Ok(DataType::Null);
+                };
+                let row = rows[ri].cells();
                 if let Some(idx) = column {
                     return Ok(row.get(idx).cloned().unwrap_or(DataType::Null));
                 }
                 let ctx = EvalCtx::new(layout, row, params);
-                let mut cursor = 0;
-                eval_expr(expr, &ctx, &mut cursor)
+                eval_expr(expr, &ctx, &mut 0)
             })?;
         }
         WindowFunc::Agg { kind, distinct, arg, delim, filter } => {
@@ -334,9 +312,7 @@ fn compute_partition(
                 delim: delim.as_deref().cloned(),
                 filter: filter.as_deref().cloned(),
             };
-            fill_default_frames(matrix, call_idx, pctx, |end| {
-                eval_single_agg(rows, &part[..end], &call, layout, params)
-            })?;
+            moving::aggregate(matrix, call_idx, pctx, &call)?;
         }
     }
     Ok(())
@@ -383,10 +359,12 @@ mod frame_tests {
             params: &[],
             part: &[0, 1, 2],
             order_keys: Some(&keys),
+            frame: &Frame::default(),
         };
         let mut matrix = vec![vec![Null]; 3];
         let mut ends = Vec::new();
-        fill_default_frames(&mut matrix, 0, &ctx, |end| {
+        frames::fill_frames(&mut matrix, 0, &ctx, |view| {
+            let end = view.span.end;
             ends.push(end);
             Ok(Text(end.to_string()))
         })
@@ -396,14 +374,15 @@ mod frame_tests {
 
         ctx.order_keys = None;
         ends.clear();
-        fill_default_frames(&mut matrix, 0, &ctx, |end| {
+        frames::fill_frames(&mut matrix, 0, &ctx, |view| {
+            let end = view.span.end;
             ends.push(end);
             Ok(Null)
         })
         .unwrap();
         assert_eq!(ends, [3]);
         ctx.part = &[];
-        fill_default_frames(&mut matrix, 0, &ctx, |_| panic!("empty partition")).unwrap();
+        frames::fill_frames(&mut matrix, 0, &ctx, |_| panic!("empty partition")).unwrap();
     }
 
     #[test]
@@ -425,6 +404,7 @@ mod frame_tests {
             params: &[],
             part: &[1, 2, 0, 3],
             order_keys: Some(&keys),
+            frame: &Frame::default(),
         };
         let mut matrix = vec![vec![Null]; 4];
         compute_partition(&mut matrix, 0, &ctx, &func).unwrap();
@@ -451,10 +431,12 @@ mod frame_tests {
             params: &[],
             part: &part,
             order_keys: Some(&keys),
+            frame: &Frame::default(),
         };
         let mut matrix = vec![vec![DataType::Null]; 4];
         let mut ends = Vec::new();
-        fill_default_frames(&mut matrix, 0, &ctx, |end| {
+        frames::fill_frames(&mut matrix, 0, &ctx, |view| {
+            let end = view.span.end;
             ends.push(end);
             Ok(DataType::Integer(part[end - 1] as i64))
         })
@@ -464,7 +446,8 @@ mod frame_tests {
 
         ctx.order_keys = None;
         ends.clear();
-        fill_default_frames(&mut matrix, 0, &ctx, |end| {
+        frames::fill_frames(&mut matrix, 0, &ctx, |view| {
+            let end = view.span.end;
             ends.push(end);
             Ok(DataType::Integer(part[end - 1] as i64))
         })

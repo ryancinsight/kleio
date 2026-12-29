@@ -7,6 +7,8 @@ on:
       - "src/core/query/executor/relational/**"
       - "tests/fixtures/window209/**"
       - "tests/window_209.rs"
+      - "tests/window_frames_196*.rs"
+      - "tests/fixtures/frames196/**"
       - "tests/window_cost_209.rs"
       - "tests/support/compare_windows.py"
       - ".github/workflows/window-cost.yml"

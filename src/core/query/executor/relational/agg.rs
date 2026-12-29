@@ -140,7 +140,7 @@ pub(super) fn eval_group_aggs(
 ) -> Result<Vec<DataType>, OxidbError> {
     let mut results = Vec::with_capacity(calls.len());
     for call in calls {
-        results.push(eval_single_agg(rows, indices, call, layout, params)?);
+        results.push(eval_single_agg(rows, &[indices], call, layout, params)?);
     }
     Ok(results)
 }
@@ -152,9 +152,25 @@ enum SumAcc {
     Dec(Decimal),
 }
 
+pub(super) fn finish_integer(kind: AggKind, sum: i128, count: i64) -> Result<DataType, OxidbError> {
+    if kind == AggKind::Count {
+        return Ok(DataType::Integer(count));
+    }
+    if count == 0 {
+        return Ok(DataType::Null);
+    }
+    if kind == AggKind::Avg {
+        return Ok(DataType::Float(OrderedFloat(sum as f64 / count as f64)));
+    }
+    i64::try_from(sum)
+        .map(DataType::Integer)
+        .or_else(|_| Decimal::from_coefficient(sum, 0).map(DataType::Decimal))
+        .map_err(|e| OxidbError::Execution(e.to_string()))
+}
+
 pub(super) fn eval_single_agg(
     rows: &[EvalRow],
-    indices: &[usize],
+    runs: &[&[usize]],
     call: &AggCall,
     layout: &[ColInfo],
     params: &[DataType],
@@ -168,10 +184,10 @@ pub(super) fn eval_single_agg(
     };
     if call.kind == AggKind::Count && call.arg.is_none() {
         if call.filter.is_none() {
-            return Ok(DataType::Integer(indices.len() as i64));
+            return Ok(DataType::Integer(runs.iter().map(|r| r.len() as i64).sum()));
         }
         let mut cnt = 0i64;
-        for &idx in indices {
+        for &idx in runs.iter().copied().flatten() {
             if passes_filter(idx)? {
                 cnt += 1;
             }
@@ -186,9 +202,9 @@ pub(super) fn eval_single_agg(
     let mut sum = SumAcc::Empty;
     let mut extreme: Option<DataType> = None;
     let mut joined: Vec<String> = Vec::new();
-    let mut delim_str = ",".to_owned();
+    let mut delim_str = None;
 
-    for &idx in indices {
+    for &idx in runs.iter().copied().flatten() {
         if !passes_filter(idx)? {
             continue;
         }
@@ -209,7 +225,7 @@ pub(super) fn eval_single_agg(
                     let mut dc = 0;
                     let dv = eval_expr(d_expr, &ctx, &mut dc)?;
                     if !matches!(dv, DataType::Null) {
-                        delim_str = format_data_type_text(&dv);
+                        delim_str = Some(format_data_type_text(&dv));
                     }
                 }
                 joined.push(format_data_type_text(&val));
@@ -268,16 +284,13 @@ pub(super) fn eval_single_agg(
         AggKind::Count => Ok(DataType::Integer(count)),
         AggKind::Sum => match sum {
             SumAcc::Empty => Ok(DataType::Null),
-            SumAcc::Int(v) => i64::try_from(v)
-                .map(DataType::Integer)
-                .or_else(|_| Decimal::from_coefficient(v, 0).map(DataType::Decimal))
-                .map_err(|e| OxidbError::Execution(e.to_string())),
+            SumAcc::Int(v) => finish_integer(call.kind, v, count),
             SumAcc::Float(f) => Ok(DataType::Float(OrderedFloat(f))),
             SumAcc::Dec(d) => Ok(DataType::Decimal(d)),
         },
         AggKind::Avg => match sum {
             SumAcc::Empty => Ok(DataType::Null),
-            SumAcc::Int(v) => Ok(DataType::Float(OrderedFloat(v as f64 / count as f64))),
+            SumAcc::Int(v) => finish_integer(call.kind, v, count),
             SumAcc::Float(f) => Ok(DataType::Float(OrderedFloat(f / count as f64))),
             SumAcc::Dec(d) => {
                 let denom = Decimal::from_coefficient(i128::from(count), 0)
@@ -293,7 +306,7 @@ pub(super) fn eval_single_agg(
             if joined.is_empty() {
                 Ok(DataType::Null)
             } else {
-                Ok(DataType::String(joined.join(&delim_str)))
+                Ok(DataType::String(joined.join(delim_str.as_deref().unwrap_or(","))))
             }
         }
     }

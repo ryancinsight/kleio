@@ -238,8 +238,9 @@ impl<'a> Cursor<'a> {
             }
         }
         let order_by = self.parse_optional_order_by()?;
+        let frame = self.parse_frame(&order_by)?;
         self.expect_tok(&Tok::RParen, "')'")?;
-        Ok(WindowSpec { partition_by, order_by })
+        Ok(WindowSpec { partition_by: partition_by.into_boxed_slice(), order_by, frame })
     }
 
     fn parse_small_num(&mut self, label: &str) -> Result<u8, OxidbError> {

@@ -15,6 +15,7 @@ mod eval_ext;
 mod eval_funcs;
 pub(crate) mod expr_parser;
 mod expr_types;
+mod frame;
 mod join;
 pub(crate) mod lexer;
 mod post_ops;
