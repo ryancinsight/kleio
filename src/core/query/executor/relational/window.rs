@@ -201,6 +201,34 @@ fn peers(keys: &[(usize, Vec<DataType>)], i: usize, j: usize) -> bool {
     keys[i].1 == keys[j].1
 }
 
+// The default frame ends at the last peer. Without ORDER BY all rows are peers.
+// Pass the exclusive end so LAST_VALUE can index directly and aggregates can borrow a prefix.
+fn fill_default_frames(
+    matrix: &mut [Vec<DataType>],
+    call_idx: usize,
+    pctx: &PartitionCtx<'_>,
+    mut evaluate: impl FnMut(usize) -> Result<DataType, OxidbError>,
+) -> Result<(), OxidbError> {
+    let part = pctx.part;
+    let mut pos = 0;
+    while pos < part.len() {
+        let mut end = part.len();
+        if let Some(keys) = pctx.order_keys {
+            end = pos + 1;
+            while end < part.len() && peers(keys, pos, end) {
+                end += 1;
+            }
+        }
+        let value = evaluate(end)?;
+        for &ri in &part[pos..end - 1] {
+            matrix[ri][call_idx] = value.clone();
+        }
+        matrix[part[end - 1]][call_idx] = value;
+        pos = end;
+    }
+    Ok(())
+}
+
 fn compute_partition(
     matrix: &mut [Vec<DataType>],
     call_idx: usize,
@@ -208,7 +236,6 @@ fn compute_partition(
     func: &WindowFunc,
 ) -> Result<(), OxidbError> {
     let PartitionCtx { rows, layout, params, part, order_keys } = *pctx;
-    let n = part.len();
     match func {
         WindowFunc::RowNumber => {
             for (pos, &ri) in part.iter().enumerate() {
@@ -254,12 +281,11 @@ fn compute_partition(
             }
         }
         WindowFunc::LastValue(expr) => {
-            let ctx = EvalCtx::new(layout, rows[part[n - 1]].cells(), params);
-            let mut c = 0;
-            let val = eval_expr(expr, &ctx, &mut c)?;
-            for &ri in part {
-                matrix[ri][call_idx] = val.clone();
-            }
+            fill_default_frames(matrix, call_idx, pctx, |end| {
+                let ctx = EvalCtx::new(layout, rows[part[end - 1]].cells(), params);
+                let mut cursor = 0;
+                eval_expr(expr, &ctx, &mut cursor)
+            })?;
         }
         WindowFunc::Agg { kind, distinct, arg, delim, filter } => {
             let call = AggCall {
@@ -269,25 +295,9 @@ fn compute_partition(
                 delim: delim.as_deref().cloned(),
                 filter: filter.as_deref().cloned(),
             };
-            if let Some(ks) = order_keys {
-                let mut pos = 0;
-                while pos < n {
-                    let mut end = pos + 1;
-                    while end < n && peers(ks, pos, end) {
-                        end += 1;
-                    }
-                    let val = eval_single_agg(rows, &part[..end], &call, layout, params)?;
-                    for &ri in &part[pos..end] {
-                        matrix[ri][call_idx] = val.clone();
-                    }
-                    pos = end;
-                }
-            } else {
-                let val = eval_single_agg(rows, part, &call, layout, params)?;
-                for &ri in part {
-                    matrix[ri][call_idx] = val.clone();
-                }
-            }
+            fill_default_frames(matrix, call_idx, pctx, |end| {
+                eval_single_agg(rows, &part[..end], &call, layout, params)
+            })?;
         }
     }
     Ok(())
@@ -311,5 +321,43 @@ fn eval_neighbor(
         eval_expr(def, &ctx, &mut c)
     } else {
         Ok(DataType::Null)
+    }
+}
+
+// Use physical positions directly. SQL does not prescribe an order within a tie.
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+
+    #[test]
+    fn endpoints_follow_sorted_positions_and_scatter_to_original_rows() {
+        let part = [2_usize, 0, 3, 1];
+        let keys = part.map(|ri| (ri, vec![DataType::Integer((ri % 2) as i64)]));
+        let mut ctx = PartitionCtx {
+            rows: &[],
+            layout: &[],
+            params: &[],
+            part: &part,
+            order_keys: Some(&keys),
+        };
+        let mut matrix = vec![vec![DataType::Null]; 4];
+        let mut ends = Vec::new();
+        fill_default_frames(&mut matrix, 0, &ctx, |end| {
+            ends.push(end);
+            Ok(DataType::Integer(part[end - 1] as i64))
+        })
+        .unwrap();
+        assert_eq!(ends, [2, 4]);
+        assert_eq!(matrix, [0, 1, 0, 1].map(|id| vec![DataType::Integer(id)]));
+
+        ctx.order_keys = None;
+        ends.clear();
+        fill_default_frames(&mut matrix, 0, &ctx, |end| {
+            ends.push(end);
+            Ok(DataType::Integer(part[end - 1] as i64))
+        })
+        .unwrap();
+        assert_eq!(ends, [4]);
+        assert_eq!(matrix, vec![vec![DataType::Integer(1)]; 4]);
     }
 }
