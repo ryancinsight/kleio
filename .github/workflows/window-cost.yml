@@ -1,6 +1,8 @@
 name: Window frame release comparison
 
 on:
+  push:
+    branches: ["feat/196-explicit-window-frames"]
   pull_request:
     branches: [main]
     paths:
@@ -23,18 +25,18 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.head.sha }}
+          ref: ${{ github.event.pull_request.head.sha || github.sha }}
           path: candidate
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ github.event.pull_request.base.sha }}
+          ref: ${{ github.event.pull_request.base.sha || '888de7d13668596e27d06cac52c48cba6759386f' }}
           path: control
           persist-credentials: false
       - name: Verify the candidate revision and native SQL behavior
         working-directory: candidate
         env:
-          EXPECTED: ${{ github.event.pull_request.head.sha }}
+          EXPECTED: ${{ github.event.pull_request.head.sha || github.sha }}
         run: |
           test "$(git rev-parse HEAD)" = "$EXPECTED"
           rustup toolchain install

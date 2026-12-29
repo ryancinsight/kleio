@@ -98,7 +98,8 @@ impl Edge {
         following: bool,
         upper: bool,
     ) -> Result<usize, OxidbError> {
-        let keys = ctx.order_keys.ok_or_else(|| OxidbError::Execution("Missing RANGE key".into()))?;
+        let keys =
+            ctx.order_keys.ok_or_else(|| OxidbError::Execution("Missing RANGE key".into()))?;
         let current = &keys[peers.start].1[0];
         if matches!(current, DataType::Null) {
             self.row = if upper { peers.end } else { peers.start };
@@ -209,8 +210,8 @@ pub(super) fn fill_frames(
             let hi = right.position(ctx, &peers, pos, group, true)?;
             let span = lo..hi.max(lo);
             let value = evaluate(View::new(ctx, span, &peers, pos))?;
-            let single = (physical && !fixed)
-                || matches!(frame.exclude, Exclude::Current | Exclude::Ties);
+            let single =
+                (physical && !fixed) || matches!(frame.exclude, Exclude::Current | Exclude::Ties);
             let stop = if single { pos + 1 } else { end };
             for &ri in &ctx.part[pos..stop - 1] {
                 matrix[ri][call] = value.clone();
