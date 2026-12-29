@@ -1,6 +1,8 @@
 //! SQL Parser module.
 
 mod core;
+mod cursor;
+pub(crate) use cursor::Cursor;
 mod expression;
 mod predicate;
 mod statement;

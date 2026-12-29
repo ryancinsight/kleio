@@ -1,8 +1,8 @@
 //! DDL statement parser for `CREATE TABLE`, `DROP TABLE`, `ALTER TABLE`,
 //! `CREATE [UNIQUE] INDEX`, and `DROP INDEX` with full PG/MariaDB constraints.
 
-use super::super::relational::lexer::{tokenize, Lexeme, Tok};
-use crate::core::common::types::ColumnType;
+use super::super::relational::lexer::{Lexeme, Tok};
+use crate::core::query::sql::parser::Cursor;
 use crate::core::common::OxidbError;
 use crate::core::types::constraints::{
     ForeignKeySpec, IndexMeta, ReferentialAction, SequenceSpec, TableConstraint,
@@ -46,54 +46,14 @@ pub(super) enum AlterAction {
     DropConstraint { name: String, if_exists: bool },
 }
 
-pub(super) fn parse_ddl(sql: &str) -> Result<Option<DdlStmt>, OxidbError> {
-    let tokens = tokenize(sql)?;
+pub(super) fn parse_ddl(tokens: &[Lexeme]) -> Result<Option<DdlStmt>, OxidbError> {
     if tokens.is_empty() {
         return Ok(None);
     }
-    let mut p = Parser { tokens: &tokens, pos: 0 };
+    let mut p = Cursor::new(tokens);
     if p.eat_kw("CREATE") {
         if p.eat_kw("TABLE") {
-            let is_parity_ddl =
-                tokens.iter().any(|l| {
-                    matches!(
-                        l.upper.as_str(),
-                        "SERIAL"
-                            | "BIGSERIAL"
-                            | "SMALLSERIAL"
-                            | "IDENTITY"
-                            | "DEFAULT"
-                            | "CHECK"
-                            | "REFERENCES"
-                            | "FOREIGN"
-                            | "CONSTRAINT"
-                            | "AUTOINCREMENT"
-                            | "AUTO_INCREMENT"
-                    ) && matches!(l.tok, Tok::Word(_))
-                }) || tokens.windows(2).any(|w| {
-                    w[0].is_kw("PRIMARY")
-                        && w[1].is_kw("KEY")
-                        && !matches!(w[0].tok, Tok::QuotedIdent(_))
-                }) || tokens.windows(2).any(|w| w[0].is_kw("UNIQUE") && w[1].tok == Tok::LParen);
-            if !is_parity_ddl {
-                return Ok(None);
-            }
-            let stmt = p.parse_create_table()?;
-            if let DdlStmt::CreateTable { ref columns, ref constraints, .. } = stmt {
-                let single_int_pk = constraints.is_empty()
-                    && columns.iter().filter(|c| c.is_primary_key).count() == 1
-                    && columns.iter().all(|c| {
-                        c.default_expr.is_none()
-                            && c.check_expr.is_none()
-                            && c.sequence.is_none()
-                            && !c.is_auto_increment
-                            && (!c.is_primary_key || c.data_type == ColumnType::Integer)
-                    });
-                if single_int_pk {
-                    return Ok(None);
-                }
-            }
-            return Ok(Some(stmt));
+            return p.parse_create_table().map(Some);
         }
         let unique = p.eat_kw("UNIQUE");
         if p.eat_kw("INDEX") {
@@ -111,14 +71,14 @@ pub(super) fn parse_ddl(sql: &str) -> Result<Option<DdlStmt>, OxidbError> {
                 let _ = p.eat_kw("RESTRICT");
                 false
             };
-            p.expect_end()?;
+            p.finish()?;
             return Ok(Some(DdlStmt::DropTable { name, if_exists, cascade }));
         }
         if p.eat_kw("INDEX") {
             let if_exists = p.eat_if_exists()?;
             let name = p.expect_ident()?;
             let _ = p.eat_kw("CASCADE") || p.eat_kw("RESTRICT");
-            p.expect_end()?;
+            p.finish()?;
             return Ok(Some(DdlStmt::DropIndex { name, if_exists }));
         }
         return Ok(None);
@@ -129,66 +89,7 @@ pub(super) fn parse_ddl(sql: &str) -> Result<Option<DdlStmt>, OxidbError> {
     Ok(None)
 }
 
-pub(super) struct Parser<'a> {
-    pub(super) tokens: &'a [Lexeme],
-    pub(super) pos: usize,
-}
-
-impl<'a> Parser<'a> {
-    pub(super) fn peek(&self) -> Option<&'a Lexeme> {
-        self.tokens.get(self.pos)
-    }
-
-    pub(super) fn is_kw(&self, kw: &str) -> bool {
-        self.peek().is_some_and(|l| l.is_kw(kw))
-    }
-
-    pub(super) fn eat_kw(&mut self, kw: &str) -> bool {
-        if self.is_kw(kw) {
-            self.pos += 1;
-            true
-        } else {
-            false
-        }
-    }
-
-    pub(super) fn expect_kw(&mut self, kw: &str) -> Result<(), OxidbError> {
-        if self.eat_kw(kw) {
-            Ok(())
-        } else {
-            Err(OxidbError::SqlParsing(format!("Expected keyword {kw}")))
-        }
-    }
-
-    pub(super) fn eat_tok(&mut self, t: &Tok) -> bool {
-        if self.peek().is_some_and(|l| &l.tok == t) {
-            self.pos += 1;
-            true
-        } else {
-            false
-        }
-    }
-
-    pub(super) fn expect_tok(&mut self, t: &Tok, label: &str) -> Result<(), OxidbError> {
-        if self.eat_tok(t) {
-            Ok(())
-        } else {
-            Err(OxidbError::SqlParsing(format!("Expected {label}")))
-        }
-    }
-
-    pub(super) fn expect_ident(&mut self) -> Result<String, OxidbError> {
-        let lex = self
-            .tokens
-            .get(self.pos)
-            .ok_or_else(|| OxidbError::SqlParsing("Expected identifier".into()))?;
-        self.pos += 1;
-        match &lex.tok {
-            Tok::Word(s) | Tok::QuotedIdent(s) => Ok(s.clone()),
-            _ => Err(OxidbError::SqlParsing("Expected identifier".into())),
-        }
-    }
-
+impl Cursor<'_> {
     fn eat_if_exists(&mut self) -> Result<bool, OxidbError> {
         if self.eat_kw("IF") {
             self.expect_kw("EXISTS")?;
@@ -196,14 +97,6 @@ impl<'a> Parser<'a> {
         } else {
             Ok(false)
         }
-    }
-
-    fn expect_end(&mut self) -> Result<(), OxidbError> {
-        let _ = self.eat_tok(&Tok::Semicolon);
-        if self.pos != self.tokens.len() {
-            return Err(OxidbError::SqlParsing("Unexpected trailing tokens in DDL".into()));
-        }
-        Ok(())
     }
 
     fn parse_ident_list(&mut self) -> Result<Vec<String>, OxidbError> {
@@ -249,7 +142,7 @@ impl<'a> Parser<'a> {
             }
         }
         self.expect_tok(&Tok::RParen, "')'")?;
-        self.expect_end()?;
+        self.finish()?;
         Ok(DdlStmt::CreateTable { name, if_not_exists, columns, constraints })
     }
 
@@ -265,7 +158,7 @@ impl<'a> Parser<'a> {
         self.expect_kw("ON")?;
         let table = self.expect_ident()?;
         let columns = self.parse_ident_list()?;
-        self.expect_end()?;
+        self.finish()?;
         Ok(DdlStmt::CreateIndex { meta: IndexMeta { name, table, columns, unique }, if_not_exists })
     }
 
@@ -309,7 +202,7 @@ impl<'a> Parser<'a> {
         } else {
             return Err(OxidbError::SqlParsing("Unsupported ALTER TABLE action".into()));
         };
-        self.expect_end()?;
+        self.finish()?;
         Ok(DdlStmt::AlterTable { name, action })
     }
 

@@ -28,5 +28,5 @@ mod subquery;
 mod window;
 
 pub(crate) use dispatch::try_execute_extended_select;
-pub(crate) use engine::{execute_query_on_rows, TableData};
+pub(crate) use engine::{execute_query, execute_query_on_rows, TableData};
 pub(crate) use snapshot::execute_select_on_snapshot;

@@ -16,6 +16,7 @@ pub(crate) fn eval_default_expr(expr_sql: &str) -> Result<DataType, OxidbError> 
     let tokens = tokenize(expr_sql)?;
     let mut cursor = Cursor::new(&tokens);
     let expr = cursor.parse_expr()?;
+    cursor.finish()?;
     let ctx = EvalCtx::new(&[], &[], &[]);
     let mut c = 0;
     eval_expr(&expr, &ctx, &mut c)
@@ -30,6 +31,7 @@ pub(super) fn eval_check_3vl(
     let tokens = tokenize(expr_sql)?;
     let mut cursor = Cursor::new(&tokens);
     let expr = cursor.parse_expr()?;
+    cursor.finish()?;
     let layout: Vec<ColInfo> =
         schema.columns.iter().map(|c| ColInfo::new(None, c.name.clone())).collect();
     let row: Vec<DataType> = schema
@@ -83,9 +85,20 @@ pub(crate) fn validate_row_constraints<
         }
     }
     // 2. Table-level CHECK + PRIMARY KEY NOT NULL + UNIQUE + FOREIGN KEY
-    let existing = scan_table_maps(executor, table)?;
+    // INSERT already probes the encoded primary key. UPDATE must still
+    // check uniqueness when the key changes.
+    let check = |col: &crate::core::types::schema::ColumnDef| {
+        col.is_unique && (!col.is_primary_key || exclude_key.is_some())
+    };
+    let existing = if schema.columns.iter().any(check)
+        || schema.constraints.iter().any(|c| matches!(c, TableConstraint::Unique { .. }))
+    {
+        scan_table_maps(executor, table)?
+    } else {
+        Vec::new()
+    };
     for col in &schema.columns {
-        if col.is_unique {
+        if check(col) {
             let val = row_map.get(col.name.as_bytes()).cloned().unwrap_or(DataType::Null);
             if !matches!(val, DataType::Null) {
                 for (k, r) in &existing {

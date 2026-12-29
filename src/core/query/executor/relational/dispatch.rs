@@ -3,7 +3,7 @@
 
 use super::engine::execute_query;
 use super::expr_parser::Cursor;
-use super::lexer::{tokenize, Tok};
+use super::lexer::Lexeme;
 use super::select_parser::should_route_to_relational;
 use crate::core::common::types::Value;
 use crate::core::common::OxidbError;
@@ -20,18 +20,13 @@ pub(crate) fn try_execute_extended_select<
     S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static,
 >(
     executor: &QueryExecutor<S>,
-    sql: &str,
+    tokens: &[Lexeme],
     params: &[Value],
 ) -> Result<Option<ExecutionResult>, OxidbError> {
     if executor.physical_authority && !executor.sql_parity_profile {
         return Ok(None);
     }
-    let trimmed = sql.trim();
-    let tokens = match tokenize(trimmed) {
-        Ok(t) => t,
-        Err(_) => return Ok(None),
-    };
-    if !executor.sql_parity_profile && !should_route_to_relational(&tokens) {
+    if !executor.sql_parity_profile && !should_route_to_relational(tokens) {
         return Ok(None);
     }
     if executor.sql_parity_profile
@@ -39,13 +34,9 @@ pub(crate) fn try_execute_extended_select<
     {
         return Ok(None);
     }
-    let mut cursor = Cursor::new(&tokens);
+    let mut cursor = Cursor::new(tokens);
     let query = cursor.parse_query()?;
-    // Allow optional trailing semicolon.
-    let _ = cursor.eat_tok(&Tok::Semicolon);
-    if cursor.pos != tokens.len() {
-        return Err(OxidbError::SqlParsing("Unexpected trailing tokens in SELECT query".into()));
-    }
+    cursor.finish()?;
     let dt_params: Vec<DataType> =
         params.iter().map(ValueConverter::convert_value_to_datatype).collect();
     let table = execute_query(executor, &query, &dt_params, &HashMap::new())?;

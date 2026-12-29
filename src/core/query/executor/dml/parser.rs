@@ -3,7 +3,7 @@
 
 use super::super::relational::ast::{ExtQuery, ScalarExpr};
 use super::super::relational::expr_parser::Cursor;
-use super::super::relational::lexer::{tokenize, Tok};
+use super::super::relational::lexer::{Lexeme, Tok};
 use crate::core::common::OxidbError;
 
 #[derive(Debug)]
@@ -72,10 +72,7 @@ pub(super) enum ReturningItem {
     Expr { expr: ScalarExpr, alias: Option<String> },
 }
 
-pub(super) fn has_extended_dml_features(sql: &str) -> bool {
-    let Ok(tokens) = tokenize(sql) else {
-        return false;
-    };
+pub(super) fn has_extended_dml_features(tokens: &[Lexeme]) -> bool {
     let Some(first) = tokens.first() else {
         return false;
     };
@@ -94,12 +91,11 @@ pub(super) fn has_extended_dml_features(sql: &str) -> bool {
     })
 }
 
-pub(super) fn parse_dml(sql: &str) -> Result<Option<DmlStmt>, OxidbError> {
-    let tokens = tokenize(sql)?;
+pub(super) fn parse_dml(tokens: &[Lexeme]) -> Result<Option<DmlStmt>, OxidbError> {
     if tokens.is_empty() {
         return Ok(None);
     }
-    let mut cursor = Cursor::new(&tokens);
+    let mut cursor = Cursor::new(tokens);
     let stmt = if cursor.eat_kw("TRUNCATE") {
         let _ = cursor.eat_kw("TABLE");
         let table = cursor.expect_ident()?;
@@ -122,17 +118,14 @@ pub(super) fn parse_dml(sql: &str) -> Result<Option<DmlStmt>, OxidbError> {
     } else {
         return Ok(None);
     };
-    let _ = cursor.eat_tok(&Tok::Semicolon);
-    if cursor.pos != tokens.len() {
-        return Err(OxidbError::SqlParsing("Unexpected trailing tokens in DML statement".into()));
-    }
+    cursor.finish()?;
     Ok(Some(stmt))
 }
 
 fn parse_insert(cursor: &mut Cursor<'_>) -> Result<InsertStmt, OxidbError> {
     cursor.expect_kw("INTO")?;
     let table = cursor.expect_ident()?;
-    let columns = if !cursor.is_kw("VALUES")
+    let mut columns = if !cursor.is_kw("VALUES")
         && !cursor.is_kw("SELECT")
         && !cursor.is_kw("WITH")
         && cursor.eat_tok(&Tok::LParen)
@@ -156,7 +149,13 @@ fn parse_insert(cursor: &mut Cursor<'_>) -> Result<InsertStmt, OxidbError> {
     } else {
         false
     };
-    let source = if cursor.eat_kw("VALUES") {
+    let source = if cursor.eat_kw("DEFAULT") {
+        cursor.expect_kw("VALUES")?;
+        if columns.replace(Vec::new()).is_some() {
+            return Err(OxidbError::SqlParsing("Unexpected DEFAULT VALUES column list".into()));
+        }
+        InsertSource::Values(vec![Vec::new()])
+    } else if cursor.eat_kw("VALUES") {
         let mut rows = Vec::new();
         loop {
             cursor.expect_tok(&Tok::LParen, "'('")?;

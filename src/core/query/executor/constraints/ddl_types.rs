@@ -1,12 +1,12 @@
 //! Column-type and constraint-expression parsing helpers for `ddl_parser`.
 
 use super::super::relational::lexer::Tok;
-use super::ddl_parser::Parser;
+use crate::core::query::sql::parser::Cursor;
 use crate::core::common::types::{ColumnType, DecimalType};
 use crate::core::common::OxidbError;
 use crate::core::types::constraints::SequenceSpec;
 
-impl<'a> Parser<'a> {
+impl Cursor<'_> {
     pub(super) fn parse_column_type(
         &mut self,
     ) -> Result<(ColumnType, Option<SequenceSpec>, bool), OxidbError> {
@@ -123,11 +123,10 @@ impl<'a> Parser<'a> {
         let mut depth = 0usize;
         while let Some(lex) = self.peek() {
             if depth == 0
-                && (matches!(lex.tok, Tok::Comma | Tok::RParen)
+                && (matches!(lex.tok, Tok::Comma | Tok::RParen | Tok::Semicolon)
                     || matches!(
                         lex.upper.as_str(),
                         "NOT"
-                            | "NULL"
                             | "PRIMARY"
                             | "UNIQUE"
                             | "CHECK"
@@ -153,7 +152,7 @@ impl<'a> Parser<'a> {
     }
 }
 
-fn tok_to_sql(tok: &Tok) -> String {
+pub(crate) fn tok_to_sql(tok: &Tok) -> String {
     match tok {
         Tok::Word(s) => s.clone(),
         Tok::QuotedIdent(s) => format!("\"{}\"", s.replace('"', "\"\"")),

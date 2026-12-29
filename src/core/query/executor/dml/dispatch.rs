@@ -19,31 +19,16 @@ pub(crate) fn try_execute_extended_dml<
     S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static,
 >(
     executor: &mut QueryExecutor<S>,
-    sql: &str,
+    tokens: &[super::super::relational::lexer::Lexeme],
     params: &[Value],
 ) -> Result<Option<ExecutionResult>, OxidbError> {
     if executor.physical_authority && !executor.sql_parity_profile {
         return Ok(None);
     }
-    let trimmed = sql.trim_start();
-    let upper_prefix = trimmed.get(..8).unwrap_or(trimmed).to_ascii_uppercase();
-    let is_dml = upper_prefix.starts_with("INSERT")
-        || upper_prefix.starts_with("UPDATE")
-        || upper_prefix.starts_with("DELETE")
-        || upper_prefix.starts_with("TRUNCATE");
-    if !is_dml {
+    if !executor.sql_parity_profile && !has_extended_dml_features(tokens) {
         return Ok(None);
     }
-    // On legacy, preserve existing witness tests for plain INSERT/UPDATE/DELETE.
-    // On v4, handle all UPDATE/DELETE/TRUNCATE plus extended INSERTs.
-    let force_v4 = executor.sql_parity_profile
-        && (upper_prefix.starts_with("UPDATE")
-            || upper_prefix.starts_with("DELETE")
-            || upper_prefix.starts_with("TRUNCATE"));
-    if !force_v4 && !has_extended_dml_features(sql) {
-        return Ok(None);
-    }
-    let Some(stmt) = parse_dml(sql)? else {
+    let Some(stmt) = parse_dml(tokens)? else {
         return Ok(None);
     };
     let dt_params: Vec<DataType> =

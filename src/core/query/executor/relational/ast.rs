@@ -11,7 +11,7 @@ impl EvalRow {
         Self(cells.into_boxed_slice())
     }
 
-    pub(super) fn into_boxed(self) -> Box<[crate::core::types::DataType]> {
+    pub(crate) fn into_boxed(self) -> Box<[crate::core::types::DataType]> {
         self.0
     }
 

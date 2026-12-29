@@ -7,14 +7,14 @@ mod ddl_ops;
 mod ddl_parser;
 mod ddl_types;
 mod dispatch;
-mod dml_hooks;
+pub(crate) use ddl_types::tok_to_sql;
 mod foreign_key;
-mod indexes;
+pub(crate) mod indexes;
 mod row_codec;
 mod sequences;
 mod validate;
 
-pub(crate) use dispatch::try_execute_ddl_or_constrained;
+pub(crate) use dispatch::try_execute_ddl;
 pub(crate) use foreign_key::{
     delete_raw_key, enforce_fk_on_delete, enforce_fk_on_update, put_raw_key, referencing_fks,
 };

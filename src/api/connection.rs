@@ -367,23 +367,34 @@ impl Connection {
         if savepoints::try_execute_tx_control(&mut self.executor, sql)? {
             return Ok(Some(QueryResult::Success));
         }
-        if let Some(view_res) =
-            crate::core::query::executor::views::try_execute_view_ddl(&mut self.executor, sql)?
-        {
-            return Ok(Some(Self::execution_result_to_query_result(view_res)));
+        if self.executor.physical_authority && !self.executor.sql_parity_profile {
+            return Ok(None);
         }
-        if let Some(ext) = relational::try_execute_extended_select(&self.executor, sql, params)? {
-            return Ok(Some(Self::execution_result_to_query_result(ext)));
-        }
-        if let Some(ext_dml) = dml::try_execute_extended_dml(&mut self.executor, sql, params)? {
-            return Ok(Some(Self::execution_result_to_query_result(ext_dml)));
-        }
-        if let Some(ddl) =
-            constraints::try_execute_ddl_or_constrained(&mut self.executor, sql, params)?
-        {
-            return Ok(Some(Self::execution_result_to_query_result(ddl)));
-        }
-        Ok(None)
+        let tokens = match relational::lexer::tokenize(sql) {
+            Ok(tokens) => tokens,
+            Err(err) if self.executor.sql_parity_profile => return Err(err),
+            Err(_) => return Ok(None),
+        };
+        let Some(first) = tokens.first() else {
+            return Ok(None);
+        };
+        let result = match first.upper.as_str() {
+            "SELECT" | "WITH" => relational::try_execute_extended_select(&self.executor, &tokens, params)?,
+            "INSERT" | "UPDATE" | "DELETE" | "TRUNCATE" => {
+                dml::try_execute_extended_dml(&mut self.executor, &tokens, params)?
+            }
+            "CREATE" | "ALTER" | "DROP" | "REFRESH" => {
+                if let Some(result) = crate::core::query::executor::views::try_execute_view_ddl(
+                    &mut self.executor, &tokens,
+                )? {
+                    Some(result)
+                } else {
+                    constraints::try_execute_ddl(&mut self.executor, &tokens)?
+                }
+            }
+            _ => None,
+        };
+        Ok(result.map(Self::execution_result_to_query_result))
     }
 
     pub fn query(&mut self, sql: &str) -> Result<QueryResult, OxidbError> {

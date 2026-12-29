@@ -207,6 +207,14 @@ pub(crate) fn try_execute_tx_control<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send +
         rollback_to_savepoint(executor, name)?;
         return Ok(true);
     }
+    if !executor.tx_aborted {
+        let word = sql.trim_start().split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("");
+        if !word.is_empty()
+            && !["ROLLBACK", "ABORT", "RELEASE", "SAVEPOINT"].iter().any(|w| word.eq_ignore_ascii_case(w))
+        {
+            return Ok(false);
+        }
+    }
     match parse_tx_control(sql)? {
         Some(TxControl::PlainRollback) => return Ok(false),
         Some(TxControl::RollbackTo(name)) => rollback_to_savepoint(executor, &name)?,

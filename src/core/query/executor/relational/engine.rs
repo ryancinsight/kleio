@@ -13,7 +13,7 @@ use super::catalog::{
 use super::eval::{eval_predicate, ColInfo, EvalCtx};
 use super::expr_parser::Cursor;
 use super::join::execute_join;
-use super::lexer::{tokenize, Tok};
+use super::lexer::tokenize;
 use super::post_ops::{apply_offset_limit, apply_set_op, sort_rows};
 use super::project::{project_flat, project_grouped};
 use super::scan::{scan_base_table_from_rows, scan_table_with_hint, RowSource};
@@ -36,7 +36,7 @@ pub(crate) struct TableData {
 }
 
 impl TableData {
-    pub(super) fn column_names(&self) -> Vec<String> {
+    pub(crate) fn column_names(&self) -> Vec<String> {
         self.layout.iter().map(|c| c.name.clone()).collect()
     }
 }
@@ -76,7 +76,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> ScanBackend<'_, S> {
     }
 }
 
-pub(super) fn execute_query<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
+pub(crate) fn execute_query<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
     executor: &super::super::QueryExecutor<S>,
     query: &ExtQuery,
     params: &[DataType],
@@ -374,7 +374,7 @@ fn load_source<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
             execute_query_with_backend(backend, sub, params, ctes, outer, view_depth)?
         }
         SourceKind::Table(name) => {
-            if name.to_ascii_lowercase().starts_with("information_schema.") {
+            if name.split_once('.').is_some_and(|(prefix, _)| prefix.eq_ignore_ascii_case("information_schema") || prefix.eq_ignore_ascii_case("pg_catalog")) {
                 let (schemas, views) = backend.catalog_metadata()?;
                 materialize_information_schema(name, &schemas, &views)
                     .ok_or_else(|| OxidbError::TableNotFound(name.clone()))?
@@ -392,18 +392,23 @@ fn load_source<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
                                 "Maximum view nesting depth exceeded (possible cycle)".into(),
                             ));
                         }
-                        let vtokens = tokenize(&view.query_sql)?;
-                        let mut vcursor = Cursor::new(&vtokens);
-                        let vquery = vcursor.parse_query()?;
-                        let _ = vcursor.eat_tok(&Tok::Semicolon);
-                        let mut vdata = execute_query_with_backend(
-                            backend,
-                            &vquery,
-                            params,
-                            ctes,
-                            outer,
-                            view_depth + 1,
-                        )?;
+                        let mut vdata = if let Some(rows) = view.materialized {
+                            let layout = view.columns.iter().map(|n| ColInfo::new(None, n.clone())).collect();
+                            let mut values = Vec::with_capacity(rows.len());
+                            for row in rows {
+                                if row.len() != view.columns.len() {
+                                    return Err(OxidbError::Storage("Invalid materialized view row".into()));
+                                }
+                                values.push(EvalRow(row));
+                            }
+                            TableData { layout, rows: values }
+                        } else {
+                            let vtokens = tokenize(&view.query_sql)?;
+                            let mut vcursor = Cursor::new(&vtokens);
+                            let vquery = vcursor.parse_query()?;
+                            vcursor.finish()?;
+                            execute_query_with_backend(backend, &vquery, params, ctes, outer, view_depth + 1)?
+                        };
                         rename_or_tag(&mut vdata, &view.columns, &view.name)?;
                         vdata
                     }

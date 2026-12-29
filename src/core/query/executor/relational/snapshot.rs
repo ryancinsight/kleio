@@ -4,7 +4,7 @@
 use super::ast::{EvalRow, ExtQuery};
 use super::engine::execute_query_on_source;
 use super::expr_parser::Cursor;
-use super::lexer::{tokenize, Tok};
+use super::lexer::tokenize;
 use super::scan::RowSource;
 use crate::core::common::types::Value;
 use crate::core::common::OxidbError;
@@ -33,10 +33,7 @@ pub(crate) fn execute_select_on_snapshot<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
     }
     let mut cursor = Cursor::new(&tokens);
     let query: ExtQuery = cursor.parse_query()?;
-    let _ = cursor.eat_tok(&Tok::Semicolon);
-    if cursor.pos != tokens.len() {
-        return Err(OxidbError::SqlParsing("Unexpected trailing tokens in SELECT query".into()));
-    }
+    cursor.finish()?;
     let source = RowSource {
         store,
         snapshot_id: 0,
