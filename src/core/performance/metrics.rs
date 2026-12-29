@@ -18,7 +18,12 @@ fn mean_duration(total: Duration, count: u64) -> Duration {
     if count == 0 {
         return Duration::ZERO;
     }
-    duration_from_u128_nanos(total.as_nanos() / u128::from(count))
+    // Most totals fit in u64 nanoseconds. Preserve exact truncation and
+    // the wide path even when cumulative duration exceeds that range.
+    match u64::try_from(total.as_nanos()) {
+        Ok(nanos) => Duration::from_nanos(nanos / count),
+        Err(_) => duration_from_u128_nanos(total.as_nanos() / u128::from(count)),
+    }
 }
 
 fn incremental_mean_duration(prev_avg: Duration, sample: Duration, count: u64) -> Duration {
@@ -139,7 +144,6 @@ impl QueryMetrics {
     /// Preserve the existing prefix categories without allocating an uppercase
     /// copy of the statement or a new key on every measured savepoint.
     fn extract_query_type(&self, query: &str) -> &'static str {
-        const TYPES: [&str; 6] = ["SELECT", "INSERT", "UPDATE", "DELETE", "CREATE", "DROP"];
         let trimmed = query.trim_start();
         // Unicode case conversion can expand a character. Only the first
         // six characters can contribute to any of the recognized prefixes.
@@ -150,12 +154,24 @@ impl QueryMetrics {
             upper = trimmed.chars().take(6).flat_map(char::to_uppercase).collect::<String>();
             &upper
         };
-        TYPES
-            .into_iter()
-            .find(|kind| {
-                prefix.get(..kind.len()).is_some_and(|text| text.eq_ignore_ascii_case(kind))
-            })
-            .unwrap_or("OTHER")
+        // Only DELETE and DROP share an initial. SQL control statements
+        // should not scan the entire category list on every call.
+        let kind = match prefix.as_bytes().first().map(u8::to_ascii_uppercase) {
+            Some(b'S') => "SELECT",
+            Some(b'I') => "INSERT",
+            Some(b'U') => "UPDATE",
+            Some(b'C') => "CREATE",
+            Some(b'D') if prefix.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("DROP")) => {
+                return "DROP"
+            }
+            Some(b'D') => "DELETE",
+            _ => return "OTHER",
+        };
+        if prefix.get(..kind.len()).is_some_and(|s| s.eq_ignore_ascii_case(kind)) {
+            kind
+        } else {
+            "OTHER"
+        }
     }
 }
 
@@ -303,6 +319,19 @@ mod tests {
 
         assert_eq!(metrics.query_metrics.total_queries, 1);
         assert_eq!(metrics.query_metrics.total_rows_affected, 10);
+    }
+
+    #[test]
+    fn mean_duration_matches_wide_division_across_narrow_boundary() {
+        let limit = Duration::from_nanos(u64::MAX);
+        for total in [Duration::ZERO, limit, limit + Duration::from_nanos(1), Duration::MAX] {
+            for count in [1, 3, u64::from(u32::MAX) + 1, u64::MAX] {
+                assert_eq!(
+                    mean_duration(total, count).as_nanos(),
+                    total.as_nanos() / u128::from(count)
+                );
+            }
+        }
     }
 
     #[test]

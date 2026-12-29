@@ -3,7 +3,7 @@
 //! under the active transaction ID (zero WAL format changes).
 
 use super::relational::lexer::{tokenize, Tok};
-use super::{ExecutionResult, QueryExecutor};
+use super::QueryExecutor;
 use crate::core::common::OxidbError;
 use crate::core::storage::engine::traits::KeyValueStore;
 use crate::core::transaction::Transaction;
@@ -72,11 +72,11 @@ enum TxControl {
     PlainRollback,
 }
 
-/// Recognize just SAVEPOINT followed by one unquoted lexer word. Keep
-/// comments, quotes, malformed input and every other command on the lexer.
-fn simple_savepoint(sql: &str) -> Option<&str> {
-    let (keyword, rest) = sql.trim_start().split_at_checked("SAVEPOINT".len())?;
-    if !keyword.eq_ignore_ascii_case("SAVEPOINT") || !rest.starts_with(char::is_whitespace) {
+/// Accept only a single plain lexer word. The full lexer handles quoting,
+/// comments, optional clauses, compound input and parse errors.
+fn plain_name<'a>(sql: &'a str, prefix: &str) -> Option<&'a str> {
+    let (keyword, rest) = sql.split_at_checked(prefix.len())?;
+    if !keyword.eq_ignore_ascii_case(prefix) || !rest.starts_with(char::is_whitespace) {
         return None;
     }
     let rest = rest.trim();
@@ -91,10 +91,17 @@ fn simple_savepoint(sql: &str) -> Option<&str> {
     }
 }
 
+fn simple_savepoint(sql: &str) -> Option<&str> {
+    plain_name(sql.trim_start(), "SAVEPOINT")
+}
+
+fn simple_rollback(sql: &str) -> Option<&str> {
+    // A bare SAVEPOINT here introduces a missing identifier. Leave that
+    // error and ROLLBACK TO SAVEPOINT name to the ordinary parser.
+    plain_name(sql.trim_start(), "ROLLBACK TO").filter(|n| !n.eq_ignore_ascii_case("SAVEPOINT"))
+}
+
 fn parse_tx_control(sql: &str) -> Result<Option<TxControl>, OxidbError> {
-    if let Some(name) = simple_savepoint(sql) {
-        return Ok(Some(TxControl::Savepoint(name.to_owned())));
-    }
     let Ok(tokens) = tokenize(sql) else {
         return Ok(None);
     };
@@ -136,44 +143,37 @@ fn parse_tx_control(sql: &str) -> Result<Option<TxControl>, OxidbError> {
 
 /// Intercept savepoint statements and enforce `25P02` aborted-transaction blocking.
 ///
-/// Returns `Ok(None)` when the SQL should proceed to the normal execution path.
+/// True means the statement completed successfully. False delegates to
+/// the ordinary execution path, including for a full transaction rollback.
 pub(crate) fn try_execute_tx_control<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
     executor: &mut QueryExecutor<S>,
     sql: &str,
-) -> Result<Option<ExecutionResult>, OxidbError> {
-    // This entry point runs before execute_command, even for reads and retries.
+) -> Result<bool, OxidbError> {
     if executor.poisoned {
         return Err(OxidbError::Storage("authority outcome uncertain; reopen".into()));
     }
-    let ctrl = parse_tx_control(sql)?;
-    if executor.tx_aborted {
-        match ctrl {
-            Some(TxControl::PlainRollback) => return Ok(None),
-            Some(TxControl::RollbackTo(name)) => {
-                rollback_to_savepoint(executor, &name)?;
-                return Ok(Some(ExecutionResult::Success));
-            }
-            _ => return Err(aborted_tx_error()),
+    // Avoid building an owned command and a general query result for
+    // common markers. Only rollback is permitted during recovery.
+    if let Some(name) = simple_savepoint(sql) {
+        if executor.tx_aborted {
+            return Err(aborted_tx_error());
         }
+        create_savepoint(executor, name.to_owned())?;
+        return Ok(true);
     }
-    let Some(ctrl) = ctrl else {
-        return Ok(None);
-    };
-    match ctrl {
-        TxControl::PlainRollback => Ok(None),
-        TxControl::Savepoint(name) => {
-            create_savepoint(executor, name)?;
-            Ok(Some(ExecutionResult::Success))
-        }
-        TxControl::Release(name) => {
-            release_savepoint(executor, &name)?;
-            Ok(Some(ExecutionResult::Success))
-        }
-        TxControl::RollbackTo(name) => {
-            rollback_to_savepoint(executor, &name)?;
-            Ok(Some(ExecutionResult::Success))
-        }
+    if let Some(name) = simple_rollback(sql) {
+        rollback_to_savepoint(executor, name)?;
+        return Ok(true);
     }
+    match parse_tx_control(sql)? {
+        Some(TxControl::PlainRollback) => return Ok(false),
+        Some(TxControl::RollbackTo(name)) => rollback_to_savepoint(executor, &name)?,
+        _ if executor.tx_aborted => return Err(aborted_tx_error()),
+        Some(TxControl::Savepoint(name)) => create_savepoint(executor, name)?,
+        Some(TxControl::Release(name)) => release_savepoint(executor, &name)?,
+        None => return Ok(false),
+    }
+    Ok(true)
 }
 
 fn active_explicit_tx<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
@@ -262,6 +262,35 @@ fn rollback_to_savepoint<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'sta
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn simple_rollback_matches_lexer_and_preserves_optional_keyword() {
+        for sql in ["ROLLBACK TO s", " rollback to _x42 ;", "RoLlBaCk To\tAa_2;"] {
+            let name = simple_rollback(sql).unwrap();
+            assert!(
+                matches!(parse_tx_control(sql), Ok(Some(TxControl::RollbackTo(s))) if s == name)
+            );
+        }
+        for sql in [
+            "ROLLBACK",
+            "ROLLBACK TO",
+            "ROLLBACK TOsave",
+            "ROLLBACK TO savepoint;",
+            "ROLLBACK TO SAVEPOINT s",
+            "ROLLBACK TO /*c*/ s",
+            "ROLLBACK TO \"a b\"",
+            "ROLLBACK TO 2",
+            "ROLLBACK TO s; COMMIT",
+            "ROLLBACK TO s--x",
+            "ROLLBACK Tø s",
+        ] {
+            assert_eq!(simple_rollback(sql), None, "{sql}");
+        }
+        assert!(parse_tx_control("ROLLBACK TO SAVEPOINT;").is_err());
+        assert!(
+            matches!(parse_tx_control("ROLLBACK TO SAVEPOINT s"), Ok(Some(TxControl::RollbackTo(s))) if s=="s")
+        );
+    }
 
     #[test]
     fn simple_markers_match_lexer_identifiers() {
