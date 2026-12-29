@@ -317,6 +317,26 @@ impl fmt::Display for SqlTimestampTz {
 }
 
 impl SqlInterval {
+    /// Apply calendar months before days and elapsed microseconds, clipping the
+    /// day to the destination month. Zoned timestamps use Kleio's UTC timeline.
+    pub(crate) fn shift_micros(self, instant: i64, add: bool) -> Option<i128> {
+        let sign = if add { 1_i64 } else { -1 };
+        let mut days = instant.div_euclid(MICROS_PER_DAY);
+        if self.months != 0 {
+            let (year, month, day) = civil_from_days(i32::try_from(days).ok()?);
+            let index = i64::from(year) * 12 + i64::from(month) - 1 + sign * i64::from(self.months);
+            let y = i32::try_from(index.div_euclid(12)).ok()?;
+            let m = index.rem_euclid(12) as u32 + 1;
+            days = i64::from(days_from_civil(y, m, day.min(days_in_month(y, m)))?);
+        }
+        days += sign * i64::from(self.days);
+        Some(
+            i128::from(days) * i128::from(MICROS_PER_DAY)
+                + i128::from(instant.rem_euclid(MICROS_PER_DAY))
+                + i128::from(sign) * i128::from(self.micros),
+        )
+    }
+
     pub fn parse(text: &str) -> Result<Self, String> {
         let trimmed = text.trim();
         if trimmed.is_empty() {

@@ -12,6 +12,8 @@ on:
       - "tests/fixtures/logical-migration/v1/**"
       - "tests/fixtures/savepoint-205/**"
       - "tests/fixtures/window209/**"
+      - "tests/fixtures/frames196/**"
+      - "tests/window_frames_196*.rs"
       - "tests/window_209*.rs"
       - ".github/workflows/logical-migration-oracle.yml"
   pull_request:
@@ -24,6 +26,8 @@ on:
       - "tests/fixtures/logical-migration/v1/**"
       - "tests/fixtures/savepoint-205/**"
       - "tests/fixtures/window209/**"
+      - "tests/fixtures/frames196/**"
+      - "tests/window_frames_196*.rs"
       - "tests/window_209*.rs"
       - ".github/workflows/logical-migration-oracle.yml"
 
@@ -43,9 +47,12 @@ jobs:
       - name: Check default frames and allocation scaling
         run: |
           git rev-parse HEAD
+          python3 tests/fixtures/frames196/check.py
           cargo test --locked --release -p kleio-db --lib frame_tests::
+          cargo test --locked --release -p kleio-db --test window_frames_196
           cargo test --locked --release -p kleio-db --test window_209 --test sql_wave2_parity_196
           cargo test --locked --release -p kleio-db --test window_209_cost -- --ignored --nocapture --test-threads=1
+          cargo test --locked --release -p kleio-db --test window_frames_196_cost -- --ignored --nocapture --test-threads=1
 
   source-oracle:
     name: Typed source snapshot (${{ matrix.vendor }})
@@ -112,6 +119,27 @@ jobs:
             "${client[@]}" < "$window_fixture/queries.sql" | tr '\t' ' ' > window209.txt
           fi
           diff -u "$window_fixture/expected.txt" window209.txt
+          frames=../../frames196
+          if [[ "$VENDOR" == postgresql ]]; then
+            query=("${client[@]}" -A -t -F ' ' -P null=NULL)
+            "${query[@]}" < "$frames/setup.sql"
+            "${query[@]}" < "$frames/shared.sql" > shared.txt
+            "${query[@]}" < "$frames/postgres.sql" > postgres.txt
+            diff -u "$frames/postgres.txt" postgres.txt
+            "${query[@]}" < "$frames/temporal.sql" > temporal.txt
+            diff -u "$frames/temporal.txt" temporal.txt
+          else
+            "${client[@]}" < "$frames/setup.sql"
+            "${client[@]}" < "$frames/shared.sql" | tr '\t' ' ' > shared.txt
+            if printf 'SELECT COUNT(*) OVER (ORDER BY id GROUPS CURRENT ROW) FROM f196;\n' | "${client[@]}" 2> groups.err; then
+              echo 'Revisit MariaDB GROUPS support' >&2
+              exit 1
+            fi
+            grep -E 'ERROR (1064|1235)' groups.err
+          fi
+          diff -u "$frames/shared.txt" shared.txt
+          wc -l shared.txt
+          if [[ "$VENDOR" == postgresql ]]; then wc -l postgres.txt; fi
           if [[ "$VENDOR" == postgresql ]]; then
             fixture=../../savepoint-205
             "${client[@]}" -A -t -F $'\t' < "$fixture/trace.sql" > savepoints.tsv

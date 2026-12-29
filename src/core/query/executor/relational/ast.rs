@@ -154,11 +154,12 @@ pub(crate) enum AggKind {
     StringAgg,
 }
 
-/// Window frame specification (`OVER ( [PARTITION BY ...] [ORDER BY ...] )`).
+/// Window partition, ordering and optional explicit frame.
 #[derive(Debug, Clone)]
 pub(crate) struct WindowSpec {
-    pub(super) partition_by: Vec<ScalarExpr>,
+    pub(super) partition_by: Box<[ScalarExpr]>,
     pub(super) order_by: Vec<OrderItem>,
+    pub(super) frame: Option<Box<super::frame::Frame<ScalarExpr>>>,
 }
 
 /// Window function variants.

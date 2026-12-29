@@ -46,6 +46,7 @@ fn window_cost() {
         }
         for (case, expr) in [
             ("unique", "LAST_VALUE(v) OVER (ORDER BY id)"),
+            ("prefix", "SUM(v) OVER (ORDER BY id)"),
             ("ties", "LAST_VALUE(k) OVER (ORDER BY k DESC)"),
             ("unordered", "LAST_VALUE(42) OVER ()"),
         ] {
@@ -64,6 +65,7 @@ fn window_cost() {
                     let expected = match case {
                         "unique" if legacy => (n - 1) * 3,
                         "unique" => i * 3,
+                        "prefix" => 3 * i * (i + 1) / 2,
                         "ties" if legacy => 0,
                         "ties" => i / 32,
                         _ => 42,

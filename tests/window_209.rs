@@ -80,14 +80,14 @@ fn peers_share_one_terminal_row_and_unordered_windows_span_the_partition() {
 }
 
 #[test]
-fn reject_explicit_frames_and_bad_columns() {
+fn reject_invalid_frames_and_bad_columns() {
     let dir = tempfile::tempdir().unwrap();
     let mut conn = Connection::open_sql_transactional(dir.path().join("invalid")).unwrap();
     setup(&mut conn);
     for unit in ["ROWS", "RANGE", "GROUPS"] {
         for order in ["", "ORDER BY id "] {
             let sql = format!(
-                "SELECT LAST_VALUE(v) OVER ({order}{unit} BETWEEN UNBOUNDED PRECEDING \
+                "SELECT LAST_VALUE(v) OVER ({order}{unit} BETWEEN UNBOUNDED FOLLOWING \
                  AND UNBOUNDED FOLLOWING) FROM t"
             );
             assert!(conn.query(&sql).is_err(), "{sql}");
