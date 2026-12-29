@@ -145,10 +145,13 @@ mod tests {
         }
 
         let mut data = [0; 1024];
-        let mut state = 123456789u32;
-        for byte in &mut data {
-            state = state.wrapping_mul(1664525).wrapping_add(1013904223);
-            *byte = (state >> 24) as u8;
+        let seed = tyche_core::Seed::new(123456789u64);
+        for (idx, byte) in data.iter_mut().enumerate() {
+            let word = tyche_core::Counter::<
+                tyche_core::UserDomain<0x5741_4C30>,
+                tyche_core::SplitMix64,
+            >::word(seed, 0, idx as u64);
+            *byte = (word >> 56) as u8;
         }
         for end in 0..=data.len() {
             let input = &data[..end];

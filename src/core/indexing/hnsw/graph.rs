@@ -1,6 +1,10 @@
-use rand::RngExt;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashMap};
+use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
+use tyche_core::{Counter, Seed, SplitMix64, UserDomain};
+
+const HNSW_LAYER_DOMAIN: u64 = u64::from_le_bytes(*b"klhnsw01");
+static HNSW_LAYER_DRAW: AtomicU64 = AtomicU64::new(0);
 
 use super::error::{HnswError, HnswResult};
 use super::node::{DistanceFunction, HnswNode, NodeId, Vector};
@@ -136,10 +140,17 @@ impl HnswGraph {
         self.nodes.get_mut(&node_id)
     }
 
-    /// Generate random layer for a new node
+    /// Generate random layer for a new node using `tyche-core` open-unit counter draw.
+    ///
+    /// Uses `open_unit::<f64>` so `u` is strictly in `(0, 1)`, avoiding `-0.0.ln()` singularities.
     pub fn random_layer(&self) -> usize {
-        let mut rng = rand::rng();
-        let level = (-rng.random::<f64>().ln() * self.ml).floor() as usize;
+        let draw = HNSW_LAYER_DRAW.fetch_add(1, AtomicOrdering::Relaxed);
+        let u = Counter::<UserDomain<HNSW_LAYER_DOMAIN>, SplitMix64>::open_unit::<f64>(
+            Seed::new(0x4B4C_4549_4F48_4E53),
+            self.next_node_id as u64,
+            draw,
+        );
+        let level = (-u.ln() * self.ml).floor() as usize;
         level.min(16) // Cap at reasonable maximum
     }
 

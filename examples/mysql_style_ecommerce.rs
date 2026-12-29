@@ -281,10 +281,16 @@ fn seed_data(db: &mut Oxidb) -> Result<(), OxidbError> {
         (3, "Jane", "Smith", "+1-555-0102", "1985-08-22", "F"),
     ];
 
-    for (user_id, first_name, last_name, phone, dob, gender) in customers_data {
+    let demo_seed = tyche_core::Seed::new(0x4543_4F4D_4D45_5243);
+    for (idx, (user_id, first_name, last_name, phone, dob, gender)) in
+        customers_data.into_iter().enumerate()
+    {
+        let pts = tyche_core::Counter::<tyche_core::UserDomain<3>, tyche_core::SplitMix64>::word(
+            demo_seed, 1, idx as u64,
+        ) % 1000;
         let sql = format!(
             "INSERT INTO customers (user_id, first_name, last_name, phone, date_of_birth, gender, loyalty_points) VALUES ({}, '{}', '{}', '{}', '{}', '{}', {})",
-            user_id, first_name, last_name, phone, dob, gender, rand::random::<u32>() % 1000
+            user_id, first_name, last_name, phone, dob, gender, pts
         );
         db.execute_query_str(&sql)?;
     }
@@ -389,12 +395,21 @@ fn seed_data(db: &mut Oxidb) -> Result<(), OxidbError> {
         ),
     ];
 
-    for (sku, name, description, short_desc, category_id, price, cost, weight, dimensions, stock) in
-        products_data
+    for (
+        idx,
+        (sku, name, description, short_desc, category_id, price, cost, weight, dimensions, stock),
+    ) in products_data.into_iter().enumerate()
     {
+        let featured =
+            (tyche_core::Counter::<tyche_core::UserDomain<3>, tyche_core::SplitMix64>::word(
+                tyche_core::Seed::new(0x4543_4F4D_4D45_5243),
+                2,
+                idx as u64,
+            ) & 1)
+                == 1;
         let sql = format!(
             "INSERT INTO products (sku, name, description, short_description, category_id, price, cost_price, weight, dimensions, stock_quantity, is_featured) VALUES ('{}', '{}', '{}', '{}', {}, {}, {}, {}, '{}', {}, {})",
-            sku, name, description, short_desc, category_id, price, cost, weight, dimensions, stock, rand::random::<bool>()
+            sku, name, description, short_desc, category_id, price, cost, weight, dimensions, stock, featured
         );
         db.execute_query_str(&sql)?;
     }
@@ -581,8 +596,13 @@ fn demonstrate_order_management(db: &mut Oxidb) -> Result<(), OxidbError> {
     db.execute_query_str("BEGIN TRANSACTION")?;
 
     // Generate order number (UUID simulation)
-    let order_number =
-        format!("ORD-{}-{}", chrono::Utc::now().format("%Y%m%d"), rand::random::<u32>() % 10000);
+    let order_suffix =
+        tyche_core::Counter::<tyche_core::UserDomain<3>, tyche_core::SplitMix64>::word(
+            tyche_core::Seed::new(0x4543_4F4D_4D45_5243),
+            3,
+            0,
+        ) % 10000;
+    let order_number = format!("ORD-{}-{}", chrono::Utc::now().format("%Y%m%d"), order_suffix);
 
     // Calculate totals from cart
     let totals_sql = r#"

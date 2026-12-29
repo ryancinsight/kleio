@@ -252,9 +252,21 @@ fn generate_sample_data(db: &mut Oxidb) -> Result<(), OxidbError> {
     println!("💰 Generating sales events...");
     let regions = ["North", "South", "East", "West", "Central"];
     let channels = ["online", "retail", "mobile", "phone"];
+    let counter = std::cell::Cell::new(0u64);
+    let seed = tyche_core::Seed::new(0x9E37_79B9_7F4A_7C15);
+    let next_u64 = || {
+        let idx = counter.get();
+        counter.set(idx + 1);
+        tyche_core::Counter::<tyche_core::UserDomain<0x4B4C_4549_4F5F_5047>, tyche_core::SplitMix64>::word(seed, 0, idx)
+    };
+    let next_f64 = || {
+        let idx = counter.get();
+        counter.set(idx + 1);
+        tyche_core::Counter::<tyche_core::UserDomain<0x4B4C_4549_4F5F_5047>, tyche_core::SplitMix64>::unit::<f64>(seed, 0, idx)
+    };
 
     for i in 1..=1000 {
-        let date_offset = rand::random::<i64>() % 365;
+        let date_offset = (next_u64() as i64) % 365;
         let event_date = base_date + chrono::Duration::days(date_offset);
         let date_key = event_date.format("%Y%m%d").to_string().parse::<i32>().unwrap();
 
@@ -271,16 +283,16 @@ fn generate_sample_data(db: &mut Oxidb) -> Result<(), OxidbError> {
             )
         "#,
             i,
-            (rand::random::<u32>() % 500) + 1,
-            (rand::random::<u32>() % 100) + 1,
+            ((next_u64() as u32) % 500) + 1,
+            ((next_u64() as u32) % 100) + 1,
             date_key,
-            (rand::random::<u32>() % 5) + 1,
-            (rand::random::<f64>() * 100.0) + 10.0,
-            (rand::random::<f64>() * 500.0) + 50.0,
-            rand::random::<f64>() * 20.0,
-            channels[rand::random_range(0..channels.len())],
-            regions[rand::random_range(0..regions.len())],
-            (rand::random::<u32>() % 10) + 1
+            ((next_u64() as u32) % 5) + 1,
+            (next_f64() * 100.0) + 10.0,
+            (next_f64() * 500.0) + 50.0,
+            next_f64() * 20.0,
+            channels[(next_u64() as usize) % channels.len()],
+            regions[(next_u64() as usize) % regions.len()],
+            ((next_u64() as u32) % 10) + 1
         );
         db.execute_query_str(&sql)?;
     }
@@ -292,7 +304,7 @@ fn generate_sample_data(db: &mut Oxidb) -> Result<(), OxidbError> {
     let channels = ["organic", "paid_search", "social", "email", "referral"];
 
     for _i in 1..=2000 {
-        let transaction_date = base_date + chrono::Duration::days(rand::random::<i64>() % 365);
+        let transaction_date = base_date + chrono::Duration::days((next_u64() as i64) % 365);
 
         let sql = format!(
             r#"
@@ -306,14 +318,14 @@ fn generate_sample_data(db: &mut Oxidb) -> Result<(), OxidbError> {
                 '{}', '{}'
             )
         "#,
-            (rand::random::<u32>() % 500) + 1,
+            ((next_u64() as u32) % 500) + 1,
             transaction_date,
-            (rand::random::<f64>() * 300.0) + 20.0,
-            if rand::random::<bool>() { "purchase" } else { "refund" },
-            if rand::random::<bool>() { "credit_card" } else { "paypal" },
-            rand::random::<bool>(),
-            segments[rand::random_range(0..segments.len())],
-            channels[rand::random_range(0..channels.len())]
+            (next_f64() * 300.0) + 20.0,
+            if (next_u64() & 1) == 0 { "purchase" } else { "refund" },
+            if (next_u64() & 1) == 0 { "credit_card" } else { "paypal" },
+            (next_u64() & 1) == 0,
+            segments[(next_u64() as usize) % segments.len()],
+            channels[(next_u64() as usize) % channels.len()]
         );
         db.execute_query_str(&sql)?;
     }
@@ -327,9 +339,9 @@ fn generate_sample_data(db: &mut Oxidb) -> Result<(), OxidbError> {
 
     for i in 1..=5000 {
         let start_time = base_date.and_hms_opt(0, 0, 0).unwrap()
-            + chrono::Duration::days(rand::random::<i64>() % 365)
-            + chrono::Duration::seconds(rand::random::<i64>() % 86400);
-        let duration = rand::random::<i32>() % 3600 + 30; // 30 seconds to 1 hour
+            + chrono::Duration::days((next_u64() as i64) % 365)
+            + chrono::Duration::seconds((next_u64() as i64) % 86400);
+        let duration = (next_u64() as i32) % 3600 + 30; // 30 seconds to 1 hour
 
         let sql = format!(
             r#"
@@ -344,16 +356,16 @@ fn generate_sample_data(db: &mut Oxidb) -> Result<(), OxidbError> {
             )
         "#,
             i,
-            if rand::random::<bool>() { (rand::random::<u32>() % 1000) + 1 } else { 0 },
+            if (next_u64() & 1) == 0 { ((next_u64() as u32) % 1000) + 1 } else { 0 },
             start_time,
             duration,
-            (rand::random::<u32>() % 20) + 1,
-            rand::random::<bool>(),
-            rand::random::<f64>() < 0.1, // 10% conversion rate
-            if rand::random::<f64>() < 0.1 { rand::random::<f64>() * 200.0 } else { 0.0 },
-            traffic_sources[rand::random_range(0..traffic_sources.len())],
-            devices[rand::random_range(0..devices.len())],
-            countries[rand::random_range(0..countries.len())]
+            ((next_u64() as u32) % 20) + 1,
+            (next_u64() & 1) == 0,
+            next_f64() < 0.1, // 10% conversion rate
+            if next_f64() < 0.1 { next_f64() * 200.0 } else { 0.0 },
+            traffic_sources[(next_u64() as usize) % traffic_sources.len()],
+            devices[(next_u64() as usize) % devices.len()],
+            countries[(next_u64() as usize) % countries.len()]
         );
         db.execute_query_str(&sql)?;
     }

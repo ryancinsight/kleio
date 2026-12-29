@@ -149,9 +149,21 @@ impl VectorFactory {
             });
         }
 
-        use rand::RngExt;
-        let mut rng = rand::rng();
-        let data: Vec<f32> = (0..dimension).map(|_| rng.random_range(-1.0..1.0)).collect();
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use tyche_core::{Counter, Seed, SplitMix64, UserDomain};
+        const VEC_INIT_DOMAIN: u64 = u64::from_le_bytes(*b"klvec001");
+        static VEC_NONCE: AtomicU64 = AtomicU64::new(0);
+
+        let nonce = VEC_NONCE.fetch_add(1, Ordering::Relaxed);
+        let seed = Seed::new(0x4B4C_4549_4F56_4543);
+        let data: Vec<f32> = (0..u64::from(dimension))
+            .map(|draw| {
+                let u = Counter::<UserDomain<VEC_INIT_DOMAIN>, SplitMix64>::unit::<f32>(
+                    seed, nonce, draw,
+                );
+                2.0 * u - 1.0
+            })
+            .collect();
 
         Self::create_normalized_vector(dimension, data)
     }
