@@ -68,3 +68,20 @@ fn owned_put_allocation_measure() {
         }
     }
 }
+
+#[test]
+fn warmed_append_requests_one_exact_frame_per_record() {
+    let dir = tempfile::tempdir().unwrap();
+    let writer = WalWriter::new(&dir.path().join("frames.db"));
+    writer.log_entry(&WalEntry::TransactionRollback { lsn: 1, transaction_id: 1 }).unwrap();
+    for (entry, bytes) in [
+        (WalEntry::Put { lsn: 2, transaction_id: 2, key: vec![1; 15], value: vec![3; 48] }, 100),
+        (WalEntry::Put { lsn: 3, transaction_id: 2, key: vec![], value: vec![0; 65536] }, 65573),
+        (WalEntry::Delete { lsn: 4, transaction_id: 2, key: vec![1; 15] }, 44),
+        (WalEntry::TransactionCommit { lsn: 5, transaction_id: 2 }, 21),
+        (WalEntry::TransactionRollback { lsn: 6, transaction_id: 3 }, 21),
+    ] {
+        let (_, requests) = thread_alloc::measure(|| writer.log_entry(&entry).unwrap());
+        assert_eq!(requests, (1, bytes));
+    }
+}

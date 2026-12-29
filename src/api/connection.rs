@@ -364,8 +364,8 @@ impl Connection {
         params: &[Value],
     ) -> Result<Option<QueryResult>, OxidbError> {
         use crate::core::query::executor::{constraints, dml, relational, savepoints};
-        if let Some(ctrl) = savepoints::try_execute_tx_control(&mut self.executor, sql)? {
-            return Ok(Some(Self::execution_result_to_query_result(ctrl)));
+        if savepoints::try_execute_tx_control(&mut self.executor, sql)? {
+            return Ok(Some(QueryResult::Success));
         }
         if let Some(view_res) =
             crate::core::query::executor::views::try_execute_view_ddl(&mut self.executor, sql)?
