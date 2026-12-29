@@ -4,8 +4,8 @@
 //! to identify bottlenecks and apply optimizations using elite programming practices.
 
 use kleio::{Connection, OxidbError};
-use rand::RngExt;
 use std::time::{Duration, Instant};
+use tyche_core::{Counter, Seed, SplitMix64, UserDomain};
 
 /// Demonstrates performance optimization techniques
 fn main() -> Result<(), OxidbError> {
@@ -94,12 +94,19 @@ fn setup_test_schema(conn: &mut Connection) -> Result<(), OxidbError> {
     )?;
 
     // Insert test data using efficient batch operations
-    let mut rng = rand::rng();
+    let seed = Seed::new(0x5045_5246_4445_4D4F);
+    let mut draw = 0_u64;
 
     // Insert users with vectors for similarity search
     for i in 1..=1000 {
-        let vector_str =
-            (0..128).map(|_| rng.random_range(0.0..1.0).to_string()).collect::<Vec<_>>().join(", ");
+        let vector_str = (0..128)
+            .map(|_| {
+                let u = Counter::<UserDomain<1>, SplitMix64>::unit::<f64>(seed, i as u64, draw);
+                draw += 1;
+                u.to_string()
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
 
         conn.execute(&format!(
             "INSERT INTO users (id, username, email, created_at, profile_vector) 
@@ -114,7 +121,8 @@ fn setup_test_schema(conn: &mut Connection) -> Result<(), OxidbError> {
 
     // Insert posts
     for i in 1..=5000 {
-        let user_id = rng.random_range(1..=1000);
+        let user_id = (Counter::<UserDomain<1>, SplitMix64>::word(seed, 2, draw) % 1000) + 1;
+        draw += 1;
         conn.execute(&format!(
             "INSERT INTO posts (id, user_id, title, content, created_at, tags) 
              VALUES ({}, {}, 'Post {}', 'Content for post {}', {}, 'tag{}')",
@@ -129,8 +137,10 @@ fn setup_test_schema(conn: &mut Connection) -> Result<(), OxidbError> {
 
     // Insert comments
     for i in 1..=10000 {
-        let post_id = rng.random_range(1..=5000);
-        let user_id = rng.random_range(1..=1000);
+        let post_id = (Counter::<UserDomain<1>, SplitMix64>::word(seed, 3, draw) % 5000) + 1;
+        draw += 1;
+        let user_id = (Counter::<UserDomain<1>, SplitMix64>::word(seed, 3, draw) % 1000) + 1;
+        draw += 1;
         conn.execute(&format!(
             "INSERT INTO comments (id, post_id, user_id, content, created_at) 
              VALUES ({}, {}, {}, 'Comment {}', {})",

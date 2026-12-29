@@ -246,10 +246,13 @@ mod integer_locator_compatibility_tests {
             let power = 1_i64 << shift;
             integers.extend([power, power - 1, -power, -power + 1]);
         }
-        let mut state = 0xaac8_7319_fbc3_1d20_u64;
-        for _ in 0..64 {
-            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
-            integers.push(state as i64);
+        let seed = tyche_core::Seed::new(0xaac8_7319_fbc3_1d20_u64);
+        for idx in 0..64_u64 {
+            let word = tyche_core::Counter::<
+                tyche_core::UserDomain<0x4558_4543>,
+                tyche_core::SplitMix64,
+            >::word(seed, 0, idx);
+            integers.push(word as i64);
         }
         for table in names {
             for column in names {

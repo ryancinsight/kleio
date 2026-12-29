@@ -455,7 +455,11 @@ fn run_user_management_scenario() -> Result<(), OxidbError> {
 
     for (email, username, should_succeed) in test_users {
         let user = User {
-            id: rand::random::<u64>() % 10000,
+            id: tyche_core::Counter::<tyche_core::UserDomain<2>, tyche_core::SplitMix64>::word(
+                tyche_core::Seed::new(0x5245_414C_574F_524C),
+                0,
+                username.len() as u64,
+            ) % 10000,
             username: username.to_string(),
             email: email.to_string(),
             created_at: chrono::Utc::now().to_rfc3339(),
