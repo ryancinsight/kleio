@@ -42,8 +42,25 @@ impl DataSerializer<Self> for WalEntry {
     /// - Value (length-prefixed Vec<u8>, only for Put operation)
     /// - CRC32 checksum (4 bytes) of all preceding data in this entry.
     fn serialize<W: Write>(value: &Self, writer: &mut W) -> Result<(), OxidbError> {
-        let mut buffer = Vec::new(); // Buffer to hold data before checksum calculation
-        match value {
+        writer.write_all(&value.encode()?)?;
+        Ok(())
+    }
+}
+
+impl WalEntry {
+    const fn encoded_len(&self) -> usize {
+        match self {
+            WalEntry::Put { key, value, .. } => 37 + key.len() + value.len(),
+            WalEntry::Delete { key, .. } => 29 + key.len(),
+            WalEntry::TransactionCommit { .. } | WalEntry::TransactionRollback { .. } => 21,
+        }
+    }
+
+    // Build the complete checksummed frame once. Serialization and physical
+    // append share the bytes without a second record-sized buffer.
+    fn encode(&self) -> Result<Vec<u8>, OxidbError> {
+        let mut buffer = Vec::with_capacity(self.encoded_len());
+        match self {
             Self::Put { lsn, transaction_id, key, value } => {
                 buffer.push(PUT_OPERATION);
                 buffer.extend_from_slice(&lsn.to_le_bytes());
@@ -72,9 +89,9 @@ impl DataSerializer<Self> for WalEntry {
         // Legacy WAL stores the IEEE (not Castagnoli) CRC in little-endian order.
         let checksum = Crc32::compute_slice(&buffer);
 
-        writer.write_all(&buffer)?;
-        writer.write_all(&checksum.to_le_bytes())?;
-        Ok(())
+        buffer.extend_from_slice(&checksum.to_le_bytes());
+        debug_assert_eq!(buffer.len(), self.encoded_len());
+        Ok(buffer)
     }
 }
 
@@ -552,22 +569,13 @@ impl WalWriter {
         )
     }
 
-    const fn encoded_len(entry: &WalEntry) -> usize {
-        match entry {
-            WalEntry::Put { key, value, .. } => 37 + key.len() + value.len(),
-            WalEntry::Delete { key, .. } => 29 + key.len(),
-            WalEntry::TransactionCommit { .. } | WalEntry::TransactionRollback { .. } => 21,
-        }
-    }
-
     /// Logs a `WalEntry` to the WAL file using a retained append handle.
     ///
     /// Deciding records (transaction 0 autocommit, commit, and rollback) are synced
     /// immediately; data records belonging to a nonzero transaction rely on the
     /// subsequent commit or rollback record's `sync_all`.
     pub fn log_entry(&self, entry: &WalEntry) -> Result<(), OxidbError> {
-        let mut encoded = Vec::with_capacity(Self::encoded_len(entry));
-        <WalEntry as DataSerializer<WalEntry>>::serialize(entry, &mut encoded)?;
+        let encoded = entry.encode()?;
 
         let mut guard = self
             .handle
