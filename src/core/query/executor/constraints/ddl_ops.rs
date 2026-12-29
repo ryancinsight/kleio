@@ -17,7 +17,7 @@ pub(super) fn exec_create_table<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync
     mut columns: Vec<ColumnDef>,
     mut constraints: Vec<TableConstraint>,
 ) -> Result<(), OxidbError> {
-    if executor.get_table_schema(&name)?.is_some() {
+    if executor.temporary.contains(&name) || executor.get_table_schema(&name)?.is_some() {
         if if_not_exists {
             return Ok(());
         }

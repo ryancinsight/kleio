@@ -103,7 +103,20 @@ impl<'a> Cursor<'a> {
                 let b = iter.next().ok_or_else(|| OxidbError::SqlParsing("missing arg".into()))?;
                 Ok(ScalarExpr::NullIf(Box::new(a), Box::new(b)))
             }
-            _ => Ok(ScalarExpr::Func { name: raw.to_ascii_uppercase(), args }),
+            _ => {
+                if let Some(lookup) = self.lookup {
+                    if let Some(bytes) = lookup(&super::routine::key(upper))? {
+                        let definition = super::routine::compile(&bytes)?;
+                        if definition.arity() != args.len() {
+                            return Err(OxidbError::SqlParsing(format!(
+                                "Wrong argument count for {raw}"
+                            )));
+                        }
+                        return Ok(ScalarExpr::Routine { definition: Box::new(definition), args });
+                    }
+                }
+                Ok(ScalarExpr::Func { name: raw.to_ascii_uppercase(), args })
+            }
         }
     }
 

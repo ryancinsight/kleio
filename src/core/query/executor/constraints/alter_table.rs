@@ -93,8 +93,19 @@ pub(super) fn exec_alter_table<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync 
                     }
                     schema.columns[pos].data_type = kind;
                     let mut rows = scan_table_maps(executor, table)?;
-                    for (key, row) in &mut rows {
-                        validate_row_constraints(executor, table, &schema, row, Some(key))?;
+                    // Keys are unchanged. Revalidate values and CHECKs without
+                    // rescanning the primary key set per row.
+                    for (_, row) in &mut rows {
+                        super::validate::validate_row_values(table, &schema, row)?;
+                        for constraint in &schema.constraints {
+                            if let TableConstraint::Check { expr_sql, .. } = constraint {
+                                if !super::validate::eval_check_3vl(expr_sql, &schema, row)? {
+                                    return Err(OxidbError::ConstraintViolation(
+                                        "CHECK failed after ALTER TYPE".into(),
+                                    ));
+                                }
+                            }
+                        }
                     }
                     for (key, row) in rows {
                         put_raw_key(executor, key, encode_row_map(row)?)?;

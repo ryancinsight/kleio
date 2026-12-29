@@ -2,7 +2,11 @@
 use crate::core::common::OxidbError;
 use crate::core::query::executor::relational::lexer::{Lexeme, Tok};
 
+type Lookup<'a> = dyn Fn(&Vec<u8>) -> Result<Option<Vec<u8>>, OxidbError> + 'a;
+
 pub(crate) struct Cursor<'a> {
+    pub(crate) lookup: Option<&'a Lookup<'a>>,
+    nesting: usize,
     pub(crate) tokens: &'a [Lexeme],
     pub(crate) pos: usize,
     pub(crate) next_question_param: usize,
@@ -12,7 +16,28 @@ pub(crate) struct Cursor<'a> {
 
 impl<'a> Cursor<'a> {
     pub(crate) const fn new(tokens: &'a [Lexeme]) -> Self {
-        Self { tokens, pos: 0, next_question_param: 0, saw_question: false, saw_dollar: false }
+        Self {
+            tokens,
+            lookup: None,
+            nesting: 0,
+            pos: 0,
+            next_question_param: 0,
+            saw_question: false,
+            saw_dollar: false,
+        }
+    }
+
+    pub(crate) fn nested<T>(
+        &mut self,
+        parse: impl FnOnce(&mut Self) -> Result<T, OxidbError>,
+    ) -> Result<T, OxidbError> {
+        if self.nesting >= 32 {
+            return Err(OxidbError::SqlParsing("SQL nesting limit exceeded".into()));
+        }
+        self.nesting += 1;
+        let result = parse(self);
+        self.nesting -= 1;
+        result
     }
 
     pub(crate) fn peek(&self) -> Option<&'a Lexeme> {

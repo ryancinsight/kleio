@@ -36,6 +36,45 @@ pub(crate) fn try_execute_ddl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync +
             }
         }
     }
+    let stmt = match stmt {
+        DdlStmt::CreateAs { temporary: true, name, if_not_exists, query } => {
+            let data = super::super::relational::execute_query(
+                executor,
+                &query,
+                &[],
+                &Default::default(),
+            )?;
+            let columns = data
+                .column_names()
+                .into_iter()
+                .enumerate()
+                .map(|(i, col)| {
+                    Ok(crate::core::types::schema::ColumnDef::new(
+                        col,
+                        super::create_as::infer(&data, i)?,
+                        true,
+                    ))
+                })
+                .collect::<Result<Vec<_>, OxidbError>>()?;
+            super::super::temporary::create(executor, name, if_not_exists, columns, data.rows)?;
+            return Ok(Some(ExecutionResult::Success));
+        }
+        DdlStmt::CreateTable { temporary: true, name, if_not_exists, columns, constraints } => {
+            if !constraints.is_empty() {
+                return Err(OxidbError::NotImplemented {
+                    feature: "Temporary table constraints".into(),
+                });
+            }
+            super::super::temporary::create(executor, name, if_not_exists, columns, Vec::new())?;
+            return Ok(Some(ExecutionResult::Success));
+        }
+        DdlStmt::DropTable { ref name, .. } if executor.temporary.contains(name) => {
+            let depth = super::super::temporary::depth(executor);
+            executor.temporary.remove(name, depth);
+            return Ok(Some(ExecutionResult::Success));
+        }
+        stmt => stmt,
+    };
     run_with_auto_tx(executor, |exec| {
         match stmt {
             DdlStmt::CreateSchema { name, optional } => {
@@ -53,16 +92,18 @@ pub(crate) fn try_execute_ddl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync +
                     super::put_raw_key(exec, key, name.into_bytes())?;
                 }
             }
-            DdlStmt::CreateAs { name, if_not_exists, query } => {
+            DdlStmt::CreateAs { name, if_not_exists, query, .. } => {
                 super::create_as::create_as(exec, name, if_not_exists, &query)?;
             }
-            DdlStmt::CreateTable { name, if_not_exists, columns, constraints } => {
+            DdlStmt::CreateTable { name, if_not_exists, columns, constraints, .. } => {
                 exec_create_table(exec, name, if_not_exists, columns, constraints)?;
             }
             DdlStmt::DropTable { name, if_exists, cascade } => {
+                super::super::dml::trigger::ensure_unbound(exec, &name)?;
                 exec_drop_table(exec, &name, if_exists, cascade)?;
             }
             DdlStmt::AlterTable { name, action } => {
+                super::super::dml::trigger::ensure_unbound(exec, &name)?;
                 exec_alter_table(exec, &name, action)?;
             }
             DdlStmt::CreateIndex { meta, if_not_exists } => {

@@ -6,17 +6,14 @@ use super::ast::{
     CteDef, EvalRow, ExtQuery, OrderItem, QueryBody, ScalarExpr, SelectItem, SelectStmt, SetOpKind,
     SourceKind, TableSource,
 };
-use super::catalog::{
-    load_catalog_metadata, load_catalog_metadata_from_rows, load_view_meta,
-    load_view_meta_from_rows, CatalogMetadata,
-};
+use super::catalog::{load_catalog_metadata, load_view_meta, CatalogMetadata};
 use super::eval::{eval_predicate, ColInfo, EvalCtx};
 use super::expr_parser::Cursor;
 use super::join::execute_join;
 use super::lexer::tokenize;
 use super::post_ops::{apply_offset_limit, apply_set_op, sort_rows};
 use super::project::{project_flat, project_grouped};
-use super::scan::{scan_base_table_from_rows, scan_table_with_hint, RowSource};
+use super::scan::{scan_table_with_hint, RowSource};
 use super::subquery::{expr_has_subquery, OuterScope};
 use crate::core::common::OxidbError;
 use crate::core::query::executor::views::{materialize_information_schema, ViewMeta};
@@ -41,38 +38,24 @@ impl TableData {
     }
 }
 
-enum ScanBackend<'a, S: KeyValueStore<Vec<u8>, Vec<u8>>> {
-    Store(&'a RowSource<'a, S>),
-    Rows { raw: &'a [(Vec<u8>, Vec<u8>)], sql_parity_profile: bool },
-}
-
-impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> ScanBackend<'_, S> {
+type ScanBackend<'a, S> = RowSource<'a, S>;
+impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> RowSource<'_, S> {
     fn scan_table(
         &self,
-        table_name: &str,
-        filter_hint: Option<&ScalarExpr>,
+        name: &str,
+        hint: Option<&ScalarExpr>,
         params: &[DataType],
     ) -> Result<TableData, OxidbError> {
-        match self {
-            Self::Store(source) => scan_table_with_hint(source, table_name, filter_hint, params),
-            Self::Rows { raw, sql_parity_profile } => {
-                scan_base_table_from_rows(raw, *sql_parity_profile, table_name)
-            }
+        if let Some(data) = self.temporary.and_then(|tables| tables.get(name)) {
+            return Ok(data.clone());
         }
+        scan_table_with_hint(self, name, hint, params)
     }
-
     fn catalog_metadata(&self) -> Result<CatalogMetadata, OxidbError> {
-        match self {
-            Self::Store(source) => load_catalog_metadata(source),
-            Self::Rows { raw, .. } => load_catalog_metadata_from_rows(raw),
-        }
+        load_catalog_metadata(self)
     }
-
     fn view_meta(&self, name: &str) -> Result<Option<ViewMeta>, OxidbError> {
-        match self {
-            Self::Store(source) => load_view_meta(source, name),
-            Self::Rows { raw, .. } => load_view_meta_from_rows(raw, name),
-        }
+        load_view_meta(self, name)
     }
 }
 
@@ -82,12 +65,8 @@ pub(crate) fn execute_query<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + '
     params: &[DataType],
     outer_ctes: &HashMap<String, TableData>,
 ) -> Result<TableData, OxidbError> {
-    let committed: HashSet<u64> = executor
-        .transaction_manager
-        .get_committed_tx_ids_snapshot()
-        .into_iter()
-        .map(|id| id.0)
-        .collect();
+    let committed: HashSet<u64> =
+        executor.transaction_manager.committed_tx_ids().iter().map(|id| id.0).collect();
     let snapshot_id =
         executor.transaction_manager.current_active_transaction_id().map_or(0, |id| id.0);
     let store =
@@ -99,6 +78,7 @@ pub(crate) fn execute_query<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + '
         index_manager: Some(&executor.index_manager),
         sql_parity_profile: executor.sql_parity_profile,
         index_cache_valid: executor.index_cache_valid,
+        temporary: Some(&executor.temporary),
     };
     execute_query_on_source(&source, query, params, outer_ctes)
 }
@@ -109,19 +89,7 @@ pub(super) fn execute_query_on_source<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
     params: &[DataType],
     outer_ctes: &HashMap<String, TableData>,
 ) -> Result<TableData, OxidbError> {
-    execute_query_with_backend(&ScanBackend::Store(source), query, params, outer_ctes, None, 0)
-}
-
-pub(crate) fn execute_query_on_rows(
-    raw: &[(Vec<u8>, Vec<u8>)],
-    sql_parity_profile: bool,
-    query: &ExtQuery,
-    params: &[DataType],
-    outer_ctes: &HashMap<String, TableData>,
-) -> Result<TableData, OxidbError> {
-    let backend: ScanBackend<'_, crate::core::storage::engine::SimpleFileKvStore> =
-        ScanBackend::Rows { raw, sql_parity_profile };
-    execute_query_with_backend(&backend, query, params, outer_ctes, None, 0)
+    execute_query_with_backend(source, query, params, outer_ctes, None, 0)
 }
 
 fn execute_query_with_backend<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
@@ -307,7 +275,16 @@ fn execute_select<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
     };
 
     if let Some(cond) = &stmt.where_clause {
-        if expr_has_subquery(cond) {
+        if current.rows.len() <= 1 {
+            if let Some(row) = current.rows.first() {
+                let mut ctx = EvalCtx::new(&current.layout, row.cells(), params);
+                ctx.outer = outer;
+                ctx.subquery_runner = Some(&runner);
+                if !eval_predicate(cond, &ctx)? {
+                    current.rows.clear();
+                }
+            }
+        } else if expr_has_subquery(cond) {
             let mut kept = Vec::new();
             for row in current.rows {
                 let mut ctx = EvalCtx::new(&current.layout, row.cells(), params);

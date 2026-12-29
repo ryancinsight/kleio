@@ -2,7 +2,9 @@
 //! aborted-transaction state using O(1) creation and O(delta) undo compensation
 //! under the active transaction ID (zero WAL format changes).
 
-use super::relational::lexer::{tokenize, Tok};
+use super::relational::lexer::tokenize;
+#[cfg(test)]
+use super::relational::lexer::Tok;
 use super::QueryExecutor;
 use crate::core::common::OxidbError;
 use crate::core::storage::engine::traits::KeyValueStore;
@@ -147,40 +149,25 @@ fn parse_tx_control(sql: &str) -> Result<Option<TxControl>, OxidbError> {
     let Ok(tokens) = tokenize(sql) else {
         return Ok(None);
     };
-    if tokens.is_empty() {
+    let mut cursor = crate::core::query::sql::parser::Cursor::new(&tokens);
+    let command = if cursor.eat_kw("SAVEPOINT") {
+        TxControl::Savepoint(cursor.expect_ident()?)
+    } else if cursor.eat_kw("RELEASE") {
+        let _ = cursor.eat_kw("SAVEPOINT");
+        TxControl::Release(cursor.expect_ident()?)
+    } else if cursor.eat_kw("ROLLBACK") || cursor.eat_kw("ABORT") {
+        let _ = cursor.eat_kw("WORK") || cursor.eat_kw("TRANSACTION");
+        if cursor.eat_kw("TO") {
+            let _ = cursor.eat_kw("SAVEPOINT");
+            TxControl::RollbackTo(cursor.expect_ident()?)
+        } else {
+            TxControl::PlainRollback
+        }
+    } else {
         return Ok(None);
-    }
-    let ident = |idx: usize| -> Result<String, OxidbError> {
-        match tokens.get(idx).map(|l| &l.tok) {
-            Some(Tok::Word(s) | Tok::QuotedIdent(s)) => Ok(s.clone()),
-            _ => Err(OxidbError::SqlParsing("Expected savepoint name".into())),
-        }
     };
-    if tokens[0].is_kw("SAVEPOINT") {
-        let name = ident(1)?;
-        return Ok(Some(TxControl::Savepoint(name)));
-    }
-    if tokens[0].is_kw("RELEASE") {
-        let idx = if tokens.get(1).is_some_and(|l| l.is_kw("SAVEPOINT")) { 2 } else { 1 };
-        let name = ident(idx)?;
-        return Ok(Some(TxControl::Release(name)));
-    }
-    if tokens[0].is_kw("ROLLBACK") || tokens[0].is_kw("ABORT") {
-        let mut idx = 1usize;
-        if tokens.get(idx).is_some_and(|l| l.is_kw("WORK") || l.is_kw("TRANSACTION")) {
-            idx += 1;
-        }
-        if tokens.get(idx).is_some_and(|l| l.is_kw("TO")) {
-            idx += 1;
-            if tokens.get(idx).is_some_and(|l| l.is_kw("SAVEPOINT")) {
-                idx += 1;
-            }
-            let name = ident(idx)?;
-            return Ok(Some(TxControl::RollbackTo(name)));
-        }
-        return Ok(Some(TxControl::PlainRollback));
-    }
-    Ok(None)
+    cursor.finish()?;
+    Ok(Some(command))
 }
 
 /// Intercept savepoint statements and enforce `25P02` aborted-transaction blocking.
@@ -257,6 +244,7 @@ fn release_savepoint<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>
     let Some(pos) = executor.savepoints.iter().rposition(|sp| sp.name.matches(name)) else {
         return Err(OxidbError::Transaction(format!("Savepoint '{name}' does not exist")));
     };
+    executor.temporary.release(pos);
     executor.savepoints.truncate(pos);
     if executor.savepoints.is_empty() {
         executor.savepoint_undo.clear();
@@ -304,6 +292,7 @@ fn rollback_to_savepoint<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'sta
         }
         executor.poisoned = false;
     }
+    executor.temporary.rollback(pos + 1);
     executor.auto_increment_state.clone_from(&executor.savepoints[pos].auto_increment);
     executor.tx_aborted = false;
     Ok(())

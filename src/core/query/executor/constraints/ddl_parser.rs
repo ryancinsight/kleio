@@ -16,11 +16,13 @@ pub(super) enum DdlStmt {
         optional: bool,
     },
     CreateAs {
+        temporary: bool,
         name: String,
         if_not_exists: bool,
         query: Box<crate::core::query::executor::relational::ast::ExtQuery>,
     },
     CreateTable {
+        temporary: bool,
         name: String,
         if_not_exists: bool,
         columns: Vec<ColumnDef>,
@@ -79,8 +81,10 @@ pub(super) fn parse_ddl(tokens: &[Lexeme]) -> Result<Option<DdlStmt>, OxidbError
             p.finish()?;
             return Ok(Some(DdlStmt::CreateSchema { name, optional }));
         }
-        if p.eat_kw("TABLE") {
-            return p.parse_create_table().map(Some);
+        let temporary = p.eat_kw("TEMPORARY") || p.eat_kw("TEMP");
+        if temporary || p.is_kw("TABLE") {
+            p.expect_kw("TABLE")?;
+            return p.parse_create_table(temporary).map(Some);
         }
         let unique = p.eat_kw("UNIQUE");
         if p.eat_kw("INDEX") {
@@ -139,7 +143,7 @@ impl Cursor<'_> {
         Ok(out)
     }
 
-    fn parse_create_table(&mut self) -> Result<DdlStmt, OxidbError> {
+    fn parse_create_table(&mut self, temporary: bool) -> Result<DdlStmt, OxidbError> {
         let if_not_exists = if self.eat_kw("IF") {
             self.expect_kw("NOT")?;
             self.expect_kw("EXISTS")?;
@@ -151,7 +155,7 @@ impl Cursor<'_> {
         if self.eat_kw("AS") {
             let query = Box::new(self.parse_query()?);
             self.finish()?;
-            return Ok(DdlStmt::CreateAs { name, if_not_exists, query });
+            return Ok(DdlStmt::CreateAs { temporary, name, if_not_exists, query });
         }
         self.expect_tok(&Tok::LParen, "'('")?;
         let mut columns = Vec::new();
@@ -175,7 +179,7 @@ impl Cursor<'_> {
         }
         self.expect_tok(&Tok::RParen, "')'")?;
         self.finish()?;
-        Ok(DdlStmt::CreateTable { name, if_not_exists, columns, constraints })
+        Ok(DdlStmt::CreateTable { temporary, name, if_not_exists, columns, constraints })
     }
 
     fn parse_create_index(&mut self, unique: bool) -> Result<DdlStmt, OxidbError> {

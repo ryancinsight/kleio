@@ -55,6 +55,7 @@ jobs:
           cargo test --locked --release -p kleio-db --lib frame_tests::
           cargo test --locked --release -p kleio-db --test window_frames_196 --test sql_frontend_196
           cargo test --locked --release -p kleio-db --test window_209 --test sql_wave2_parity_196
+          cargo test --locked --release -p kleio-db --test sql_frontend_196_cost -- --ignored --nocapture --test-threads=1
           cargo test --locked --release -p kleio-db --test window_209_cost -- --ignored --nocapture --test-threads=1
           cargo test --locked --release -p kleio-db --test window_frames_196_cost -- --ignored --nocapture --test-threads=1
 
@@ -139,6 +140,9 @@ jobs:
             diff -u "$frames/temporal.txt" temporal.txt
           else
             "${client[@]}" < "$wave/shared.sql" | tr '\t' ' ' > wave.txt
+            "${client[@]}" < "$wave/mariadb.sql" | tr '\t' ' ' > wave-maria.txt
+            diff -u "$wave/mariadb.txt" wave-maria.txt
+            wc -l wave-maria.txt
             "${client[@]}" < "$frames/setup.sql"
             "${client[@]}" < "$frames/shared.sql" | tr '\t' ' ' > shared.txt
             if printf 'SELECT COUNT(*) OVER (ORDER BY id GROUPS CURRENT ROW) FROM f196;\n' | "${client[@]}" 2> groups.err; then

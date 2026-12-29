@@ -36,6 +36,11 @@ fn vendor_sql() {
     );
     run(
         &mut db,
+        include_str!("fixtures/sql196/mariadb.sql"),
+        include_str!("fixtures/sql196/mariadb.txt"),
+    );
+    run(
+        &mut db,
         include_str!("fixtures/sql196/postgres.sql"),
         include_str!("fixtures/sql196/postgres.txt"),
     );
@@ -157,4 +162,50 @@ fn deferred_foreign_keys_validate_before_durable_commit() {
     run(&mut db, "SELECT id,pid FROM child", "1 5");
     assert!(db.execute("DELETE FROM parent WHERE id=5").is_err());
     run(&mut db, "SELECT id FROM parent", "5");
+}
+
+#[test]
+fn temporary_lifetime_and_nested_undo() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("session");
+    let mut db = Connection::open_sql_transactional(&path).unwrap();
+    db.execute("CREATE TEMP TABLE stage (k INTEGER NOT NULL)").unwrap();
+    db.execute("INSERT INTO stage VALUES (3)").unwrap();
+    assert!(db.execute("INSERT INTO stage VALUES (4),(NULL)").is_err());
+    run(&mut db,"BEGIN; SAVEPOINT s; INSERT INTO stage VALUES (5); SAVEPOINT nested; DROP TABLE stage; RELEASE nested; ROLLBACK TO s; SELECT k FROM stage; COMMIT","3");
+    run(&mut db,"BEGIN; CREATE TEMP TABLE more AS SELECT k FROM stage; DROP TABLE stage; ROLLBACK; SELECT k FROM stage","3");
+    assert!(db.execute("SELECT k FROM more").is_err());
+    drop(db);
+    let mut db = Connection::open_sql_transactional(&path).unwrap();
+    assert!(db.execute("SELECT k FROM stage").is_err());
+}
+
+#[test]
+fn routines_and_triggers_reopen_and_roll_back() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("routines");
+    let mut db = Connection::open_sql_transactional(&path).unwrap();
+    db.execute("CREATE TABLE origin (id INTEGER PRIMARY KEY)").unwrap();
+    db.execute("CREATE TABLE mirror (id INTEGER PRIMARY KEY)").unwrap();
+    db.execute("CREATE TRIGGER copyrow AFTER INSERT ON origin FOR EACH ROW INSERT INTO mirror VALUES (NEW.id)").unwrap();
+    db.execute("CREATE FUNCTION twice(n INTEGER) RETURNS INTEGER LANGUAGE SQL RETURN n * 2")
+        .unwrap();
+    assert!(db
+        .execute(
+            "CREATE FUNCTION wrong() RETURNS INTEGER LANGUAGE SQL AS 'SELECT 2; DROP TABLE origin'"
+        )
+        .is_err());
+    assert!(db.execute("CREATE TRIGGER cycle AFTER INSERT ON mirror FOR EACH ROW INSERT INTO origin VALUES (NEW.id)").is_err());
+    drop(db);
+    let mut db = Connection::open_sql_transactional(&path).unwrap();
+    db.execute("INSERT INTO mirror VALUES (2)").unwrap();
+    assert!(db.execute("INSERT INTO origin VALUES (1),(2)").is_err());
+    run(&mut db, "SELECT COUNT(*) FROM origin; SELECT COUNT(*) FROM mirror", "0\n1");
+    run(&mut db, "INSERT INTO origin VALUES (3); SELECT twice(id) FROM mirror ORDER BY id", "4\n6");
+    run(&mut db,"BEGIN; DROP TRIGGER copyrow; DROP FUNCTION twice; ROLLBACK; INSERT INTO origin VALUES (4); SELECT twice(id) FROM mirror WHERE id=4","8");
+    assert!(db.execute("DROP TABLE mirror").is_err());
+    db.execute("DROP TRIGGER copyrow").unwrap();
+    db.execute("DROP TABLE mirror").unwrap();
+    db.execute("DROP FUNCTION twice").unwrap();
+    assert!(db.execute("SELECT twice(4)").is_err());
 }

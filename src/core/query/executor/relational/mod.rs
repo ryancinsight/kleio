@@ -19,9 +19,11 @@ mod frame;
 mod grouping;
 mod join;
 mod join_keys;
+mod join_parser;
 pub(crate) mod lexer;
 mod post_ops;
 mod prepared;
+pub(crate) mod routine;
 pub(crate) use prepared::{execute_control, Prepared};
 mod project;
 mod regex;
@@ -32,5 +34,5 @@ mod subquery;
 mod window;
 
 pub(crate) use dispatch::try_execute_extended_select;
-pub(crate) use engine::{execute_query, execute_query_on_rows, TableData};
+pub(crate) use engine::{execute_query, TableData};
 pub(crate) use snapshot::execute_select_on_snapshot;

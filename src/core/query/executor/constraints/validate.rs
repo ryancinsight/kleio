@@ -51,15 +51,10 @@ pub(super) fn eval_check_3vl(
     }
 }
 
-/// Validate one row's types, `NOT NULL`, `CHECK` constraints, and `FOREIGN KEY`s.
-pub(crate) fn validate_row_constraints<
-    S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static,
->(
-    executor: &super::super::QueryExecutor<S>,
+pub(super) fn validate_row_values(
     table: &str,
     schema: &Schema,
     row_map: &mut HashMap<Vec<u8>, DataType>,
-    exclude_key: Option<&[u8]>,
 ) -> Result<(), OxidbError> {
     // 1. Coerce types + NOT NULL + column CHECK
     for col in &schema.columns {
@@ -84,6 +79,20 @@ pub(crate) fn validate_row_constraints<
             }
         }
     }
+    Ok(())
+}
+
+/// Validate one row's types, `NOT NULL`, `CHECK` constraints, and `FOREIGN KEY`s.
+pub(crate) fn validate_row_constraints<
+    S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static,
+>(
+    executor: &super::super::QueryExecutor<S>,
+    table: &str,
+    schema: &Schema,
+    row_map: &mut HashMap<Vec<u8>, DataType>,
+    exclude_key: Option<&[u8]>,
+) -> Result<(), OxidbError> {
+    validate_row_values(table, schema, row_map)?;
     // 2. Table-level CHECK + PRIMARY KEY NOT NULL + UNIQUE + FOREIGN KEY
     // INSERT already probes the encoded primary key. UPDATE must still
     // check uniqueness when the key changes.
@@ -199,6 +208,33 @@ fn check_fk_parent_exists<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'st
 
 pub(super) type StoredRow = (Vec<u8>, HashMap<Vec<u8>, DataType>);
 
+/// Visit only borrowed bytes when the backend offers them. A caller keeps
+/// only the keys and decoded fields it actually needs.
+pub(super) fn visit_visible<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
+    executor: &super::super::QueryExecutor<S>,
+    mut collect: impl FnMut(&[u8], &[u8]) -> Result<(), OxidbError>,
+) -> Result<(), OxidbError> {
+    let committed: HashSet<u64> =
+        executor.transaction_manager.committed_tx_ids().iter().map(|id| id.0).collect();
+    let snap = executor.transaction_manager.current_active_transaction_id().map_or(0, |id| id.0);
+    let store =
+        executor.store.read().map_err(|e| OxidbError::LockTimeout(format!("store read: {e}")))?;
+    match store.borrowed_visible_rows(snap, &committed) {
+        Ok(rows) => {
+            for (key, bytes) in rows {
+                collect(key, bytes)?;
+            }
+        }
+        Err(OxidbError::NotImplemented { .. }) => {
+            for (key, bytes) in store.scan_visible(snap, &committed)? {
+                collect(&key, &bytes)?;
+            }
+        }
+        Err(err) => return Err(err),
+    }
+    Ok(())
+}
+
 /// Scan all visible row keys + maps belonging to `table`.
 pub(crate) fn scan_table_maps<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
     executor: &super::super::QueryExecutor<S>,
@@ -209,30 +245,16 @@ pub(crate) fn scan_table_maps<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync +
     };
     let mut schemas = BTreeMap::new();
     schemas.insert(table.to_owned(), (*schema).clone());
-    let committed: HashSet<u64> = executor
-        .transaction_manager
-        .get_committed_tx_ids_snapshot()
-        .into_iter()
-        .map(|id| id.0)
-        .collect();
-    let snap = executor.transaction_manager.current_active_transaction_id().map_or(0, |id| id.0);
-    let raw = executor
-        .store
-        .read()
-        .map_err(|e| OxidbError::LockTimeout(format!("store read: {e}")))?
-        .scan_visible(snap, &committed)?;
     let mut out = Vec::new();
-    for (key, bytes) in raw {
-        if key.starts_with(b"schema:")
-            || key.starts_with(b"sys:seq:")
-            || key.starts_with(b"sys:index:")
+    visit_visible(executor, |key, bytes| {
+        if !key.starts_with(b"sys:")
+            && !key.starts_with(b"schema:")
+            && match_row_table(key, &schemas).is_some()
         {
-            continue;
+            out.push((key.to_vec(), decode_row_map(bytes)?));
         }
-        if match_row_table(&key, &schemas).is_some() {
-            out.push((key, decode_row_map(&bytes)?));
-        }
-    }
+        Ok(())
+    })?;
     Ok(out)
 }
 
@@ -240,27 +262,16 @@ pub(crate) fn scan_table_maps<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync +
 pub(super) fn list_all_schemas<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
     executor: &super::super::QueryExecutor<S>,
 ) -> Result<BTreeMap<String, Schema>, OxidbError> {
-    let committed: HashSet<u64> = executor
-        .transaction_manager
-        .get_committed_tx_ids_snapshot()
-        .into_iter()
-        .map(|id| id.0)
-        .collect();
-    let snap = executor.transaction_manager.current_active_transaction_id().map_or(0, |id| id.0);
-    let raw = executor
-        .store
-        .read()
-        .map_err(|e| OxidbError::LockTimeout(format!("store read: {e}")))?
-        .scan_visible(snap, &committed)?;
     let mut schemas = BTreeMap::new();
-    for (key, bytes) in raw {
+    visit_visible(executor, |key, bytes| {
         if let Some(rest) = key.strip_prefix(b"schema:") {
             let name = std::str::from_utf8(rest)
                 .map_err(|_| OxidbError::Storage("Invalid schema key".into()))?;
-            let schema: Schema = serde_json::from_slice(&bytes).map_err(OxidbError::Json)?;
+            let schema: Schema = serde_json::from_slice(bytes).map_err(OxidbError::Json)?;
             schemas.insert(name.to_owned(), schema);
         }
-    }
+        Ok(())
+    })?;
     Ok(schemas)
 }
 

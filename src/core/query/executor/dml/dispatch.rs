@@ -33,6 +33,11 @@ pub(crate) fn try_execute_extended_dml<
     };
     let dt_params: Vec<DataType> =
         params.iter().map(ValueConverter::convert_value_to_datatype).collect();
+    if let DmlStmt::Insert(ref ins) = stmt {
+        if executor.temporary.contains(&ins.table) {
+            return super::temporary::insert(executor, ins, &dt_params).map(Some);
+        }
+    }
     let needs_tx = executor.transaction_manager.current_active_transaction_id().is_none();
     if needs_tx {
         if executor.physical_authority {

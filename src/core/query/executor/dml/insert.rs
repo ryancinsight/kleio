@@ -11,7 +11,7 @@ use super::super::constraints::{
 };
 use super::super::relational::ast::ScalarExpr;
 use super::super::relational::eval::{eval_expr, eval_predicate, ColInfo, EvalCtx};
-use super::super::relational::execute_query_on_rows;
+use super::super::relational::execute_query;
 use super::mutate::project_returning;
 use super::parser::{ConflictAction, InsertSource, InsertStmt, ValueSlot};
 use crate::core::common::OxidbError;
@@ -19,24 +19,47 @@ use crate::core::query::executor::{ExecutionResult, QueryExecutor};
 use crate::core::storage::engine::traits::KeyValueStore;
 use crate::core::types::constraints::{SequenceSpec, TableConstraint};
 use crate::core::types::{DataType, Schema};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 pub(super) fn exec_insert<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
     executor: &mut QueryExecutor<S>,
     stmt: InsertStmt,
     params: &[DataType],
 ) -> Result<ExecutionResult, OxidbError> {
+    let projection = if executor.sql_parity_profile {
+        super::trigger::load(executor, &stmt.table)?
+    } else {
+        None
+    };
+    let rows = materialize_source(executor, &stmt.source, params)?;
+    let (result, projected) = insert_rows(executor, &stmt, params, rows, projection.as_ref())?;
+    if let Some(mapping) = projection {
+        if !projected.is_empty() {
+            insert_rows(executor, &mapping.statement(), &[], projected, None)?;
+        }
+    }
+    Ok(result)
+}
+
+type InsertResult = (ExecutionResult, Vec<Vec<DataType>>);
+fn insert_rows<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
+    executor: &mut QueryExecutor<S>,
+    stmt: &InsertStmt,
+    params: &[DataType],
+    rows_in: Vec<Vec<DataType>>,
+    projection: Option<&super::trigger::Projection>,
+) -> Result<InsertResult, OxidbError> {
     let schema = executor
         .get_table_schema(&stmt.table)?
         .ok_or_else(|| OxidbError::TableNotFound(stmt.table.clone()))?;
     let indexes = table_indexes(executor, &stmt.table)?;
-    let rows_in = materialize_source(executor, &stmt.source, params)?;
+    let mut projected = Vec::new();
     let mut returned = Vec::new();
     let mut affected = 0usize;
 
     for (i, row_vals) in rows_in.into_iter().enumerate() {
         let defaults = match &stmt.source {
-            InsertSource::Values(batch) => batch[i].as_slice(),
+            InsertSource::Values(batch) => batch.get(i).map_or(&[][..], Vec::as_slice),
             InsertSource::Select(_) => &[],
         };
         let mut candidate = build_candidate_row(
@@ -94,19 +117,23 @@ pub(super) fn exec_insert<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'st
         }
         put_raw_key(executor, key.clone(), encode_row_map(candidate.clone())?)?;
         insert_with_indexes(executor, &stmt.table, &schema, &key, &candidate, &indexes)?;
+        if let Some(mapping) = projection {
+            projected.push(mapping.project(&candidate)?);
+        }
         affected += 1;
         if !stmt.returning.is_empty() {
             returned.push(candidate);
         }
     }
-    if stmt.returning.is_empty() {
-        Ok(ExecutionResult::Updated { count: affected })
+    let result = if stmt.returning.is_empty() {
+        ExecutionResult::Updated { count: affected }
     } else {
-        project_returning(&stmt.table, &schema, &returned, &stmt.returning, params)
-    }
+        project_returning(&stmt.table, &schema, &returned, &stmt.returning, params)?
+    };
+    Ok((result, projected))
 }
 
-fn materialize_source<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
+pub(super) fn materialize_source<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
     executor: &QueryExecutor<S>,
     source: &InsertSource,
     params: &[DataType],
@@ -131,32 +158,13 @@ fn materialize_source<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static
             Ok(out)
         }
         InsertSource::Select(query) => {
-            let committed: HashSet<u64> = executor
-                .transaction_manager
-                .get_committed_tx_ids_snapshot()
-                .into_iter()
-                .map(|id| id.0)
-                .collect();
-            let snap =
-                executor.transaction_manager.current_active_transaction_id().map_or(0, |id| id.0);
-            let raw = executor
-                .store
-                .read()
-                .map_err(|e| OxidbError::LockTimeout(format!("store read: {e}")))?
-                .scan_visible(snap, &committed)?;
-            let table = execute_query_on_rows(
-                &raw,
-                executor.sql_parity_profile,
-                query,
-                params,
-                &HashMap::new(),
-            )?;
+            let table = execute_query(executor, query, params, &HashMap::new())?;
             Ok(table.rows.into_iter().map(|r| r.into_boxed().into_vec()).collect())
         }
     }
 }
 
-fn build_candidate_row<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
+pub(super) fn build_candidate_row<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
     executor: &mut QueryExecutor<S>,
     table: &str,
     schema: &Schema,

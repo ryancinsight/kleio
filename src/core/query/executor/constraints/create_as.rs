@@ -11,7 +11,7 @@ use crate::core::storage::engine::traits::KeyValueStore;
 use crate::core::types::{schema::ColumnDef, DataType};
 use std::collections::HashMap;
 
-fn infer(data: &TableData, slot: usize) -> Result<ColumnType, OxidbError> {
+pub(super) fn infer(data: &TableData, slot: usize) -> Result<ColumnType, OxidbError> {
     for row in &data.rows {
         return Ok(match &row.cells()[slot] {
             DataType::Integer(_) => ColumnType::Integer,

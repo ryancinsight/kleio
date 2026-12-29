@@ -60,6 +60,9 @@ pub(crate) fn try_execute_view_ddl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + S
         cursor.expect_kw("EXISTS")?;
     }
     let name = cursor.expect_ident()?;
+    if executor.temporary.contains(&name) {
+        return Err(OxidbError::AlreadyExists { name });
+    }
     let key = view_key(&name);
     let existing = executor.get(&key)?;
     if let Some(bytes) = &existing {
@@ -77,7 +80,7 @@ pub(crate) fn try_execute_view_ddl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + S
             return Err(OxidbError::TableNotFound(name));
         };
         if drop_view {
-            run_view_write(executor, |exec| delete_raw_key(exec, &key))?;
+            run_catalog_write(executor, |exec| delete_raw_key(exec, &key))?;
         } else {
             let meta: ViewMeta = serde_json::from_slice(&bytes).map_err(OxidbError::Json)?;
             let sql = tokenize(&meta.query_sql)?;
@@ -129,7 +132,7 @@ fn store_view<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
     query: &ExtQuery,
     materialized: bool,
 ) -> Result<(), OxidbError> {
-    run_view_write(executor, |exec| {
+    run_catalog_write(executor, |exec| {
         if materialized {
             let data = super::relational::execute_query(
                 exec,
@@ -150,7 +153,7 @@ fn store_view<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
     })
 }
 
-fn run_view_write<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
+pub(super) fn run_catalog_write<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
     executor: &mut QueryExecutor<S>,
     op: impl FnOnce(&mut QueryExecutor<S>) -> Result<(), OxidbError>,
 ) -> Result<(), OxidbError> {

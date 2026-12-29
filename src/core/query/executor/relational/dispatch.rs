@@ -35,6 +35,10 @@ pub(crate) fn try_execute_extended_select<
         return Ok(None);
     }
     let mut cursor = Cursor::new(tokens);
+    let lookup = |key: &Vec<u8>| executor.get(key);
+    if executor.sql_parity_profile {
+        cursor.lookup = Some(&lookup);
+    }
     let query = cursor.parse_query()?;
     cursor.finish()?;
     let dt_params: Vec<DataType> =

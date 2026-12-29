@@ -6,7 +6,8 @@ use crate::core::common::OxidbError;
 use crate::core::storage::engine::traits::KeyValueStore;
 use crate::core::types::constraints::IndexMeta;
 use crate::core::types::{DataType, Schema};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
+use std::collections::HashSet;
 
 pub(super) const INDEX_PREFIX: &str = "sys:index:";
 
@@ -17,35 +18,13 @@ fn index_meta_key(name: &str) -> Vec<u8> {
 pub(super) fn list_indexes<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
     executor: &super::super::QueryExecutor<S>,
 ) -> Result<Vec<IndexMeta>, OxidbError> {
-    let committed: HashSet<u64> = executor
-        .transaction_manager
-        .get_committed_tx_ids_snapshot()
-        .into_iter()
-        .map(|id| id.0)
-        .collect();
-    let snap = executor.transaction_manager.current_active_transaction_id().map_or(0, |id| id.0);
-    let store =
-        executor.store.read().map_err(|e| OxidbError::LockTimeout(format!("store read: {e}")))?;
     let mut out = Vec::new();
-    let mut collect = |key: &[u8], bytes: &[u8]| -> Result<(), OxidbError> {
+    super::validate::visit_visible(executor, |key, bytes| {
         if key.starts_with(INDEX_PREFIX.as_bytes()) {
             out.push(serde_json::from_slice(bytes).map_err(OxidbError::Json)?);
         }
         Ok(())
-    };
-    match store.borrowed_visible_rows(snap, &committed) {
-        Ok(rows) => {
-            for (key, bytes) in rows {
-                collect(key, bytes)?;
-            }
-        }
-        Err(OxidbError::NotImplemented { .. }) => {
-            for (key, bytes) in store.scan_visible(snap, &committed)? {
-                collect(&key, &bytes)?;
-            }
-        }
-        Err(err) => return Err(err),
-    }
+    })?;
     Ok(out)
 }
 

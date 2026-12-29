@@ -15,6 +15,9 @@ impl EvalRow {
         self.0
     }
 
+    pub(crate) fn cells_mut(&mut self) -> &mut [crate::core::types::DataType] {
+        &mut self.0
+    }
     pub(crate) fn cells(&self) -> &[crate::core::types::DataType] {
         &self.0
     }
@@ -280,6 +283,10 @@ pub(crate) enum ScalarExpr {
         negated: bool,
     },
     ScalarSubquery(Box<ExtQuery>),
+    Routine {
+        definition: Box<super::routine::Definition>,
+        args: Vec<ScalarExpr>,
+    },
     Func {
         name: String,
         args: Vec<ScalarExpr>,

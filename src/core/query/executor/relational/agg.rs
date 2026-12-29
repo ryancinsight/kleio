@@ -67,7 +67,9 @@ pub(super) fn collect_agg_calls(expr: &ScalarExpr, out: &mut Vec<AggCall>) {
                 collect_agg_calls(e, out);
             }
         }
-        ScalarExpr::Coalesce(args) | ScalarExpr::Func { args, .. } => {
+        ScalarExpr::Coalesce(args)
+        | ScalarExpr::Routine { args, .. }
+        | ScalarExpr::Func { args, .. } => {
             for arg in args {
                 collect_agg_calls(arg, out);
             }
@@ -108,6 +110,21 @@ pub(super) fn partition_groups(
             .unwrap_or_else(|| EvalRow::new(vec![DataType::Null; layout.len()]));
         let indices: Vec<usize> = (0..rows.len()).collect();
         return Ok(vec![(rep, indices)]);
+    }
+    // Borrow ordinary single-column group keys. Avoid allocating a key
+    // vector for every input row (including every duplicate).
+    if let [ScalarExpr::Column { table, name }] = group_by {
+        let slot = super::eval::resolve_column_index(layout, table.as_deref(), name)?;
+        let mut by_value = HashMap::new();
+        let mut groups: Vec<(EvalRow, Vec<usize>)> = Vec::new();
+        for (i, row) in rows.iter().enumerate() {
+            let gid = by_value.entry(&row.cells()[slot]).or_insert_with(|| {
+                groups.push((row.clone(), Vec::new()));
+                groups.len() - 1
+            });
+            groups[*gid].1.push(i);
+        }
+        return Ok(groups);
     }
     let mut map: HashMap<EvalRow, usize> = HashMap::new();
     let mut groups: Vec<(EvalRow, Vec<usize>)> = Vec::new();

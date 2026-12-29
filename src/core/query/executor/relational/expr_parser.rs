@@ -11,7 +11,7 @@ pub(crate) use crate::core::query::sql::parser::Cursor;
 
 impl Cursor<'_> {
     pub(crate) fn parse_expr(&mut self) -> Result<ScalarExpr, OxidbError> {
-        self.parse_or(0)
+        self.nested(|cursor| cursor.parse_or(0))
     }
 
     fn parse_or(&mut self, depth: usize) -> Result<ScalarExpr, OxidbError> {

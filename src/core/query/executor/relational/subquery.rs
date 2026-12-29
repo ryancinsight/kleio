@@ -40,9 +40,9 @@ pub(super) fn expr_has_subquery(expr: &ScalarExpr) -> bool {
                 || when_then.iter().any(|(w, t)| expr_has_subquery(w) || expr_has_subquery(t))
                 || else_expr.as_deref().is_some_and(expr_has_subquery)
         }
-        ScalarExpr::Coalesce(args) | ScalarExpr::Func { args, .. } => {
-            args.iter().any(expr_has_subquery)
-        }
+        ScalarExpr::Coalesce(args)
+        | ScalarExpr::Routine { args, .. }
+        | ScalarExpr::Func { args, .. } => args.iter().any(expr_has_subquery),
         ScalarExpr::Aggregate { arg, filter, .. } => {
             arg.as_deref().is_some_and(expr_has_subquery)
                 || filter.as_deref().is_some_and(expr_has_subquery)

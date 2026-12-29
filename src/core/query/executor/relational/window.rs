@@ -73,7 +73,9 @@ pub(super) fn collect_window_calls(expr: &ScalarExpr, out: &mut Vec<WindowCall>)
                 collect_window_calls(e, out);
             }
         }
-        ScalarExpr::Coalesce(args) | ScalarExpr::Func { args, .. } => {
+        ScalarExpr::Coalesce(args)
+        | ScalarExpr::Routine { args, .. }
+        | ScalarExpr::Func { args, .. } => {
             for arg in args {
                 collect_window_calls(arg, out);
             }

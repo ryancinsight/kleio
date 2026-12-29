@@ -233,6 +233,7 @@ impl<S: KeyValueStore<Vec<u8>, Vec<u8>>> QueryExecutor<S> {
             .map_err(|e| OxidbError::LockTimeout(format!("store write: {e}")))?
             .log_wal_entry(&marker)?;
         self.transaction_manager.finish_physical_decision(tx, committed)?;
+        self.temporary.finish(committed);
         self.deferred_check.store(false, std::sync::atomic::Ordering::Relaxed);
         if !committed {
             self.rebuild_primary_indexes()?;

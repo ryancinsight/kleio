@@ -295,24 +295,10 @@ pub(crate) fn eval_expr(
                 Ok(a)
             }
         }
-        ScalarExpr::Func { name, args } if name.eq_ignore_ascii_case("GROUPING") => {
-            let keys = ctx
-                .grouping
-                .ok_or_else(|| OxidbError::SqlParsing("GROUPING outside grouping sets".into()))?;
-            if args.is_empty() || args.len() > 63 {
-                return Err(OxidbError::SqlParsing("Invalid GROUPING arity".into()));
-            }
-            let mut result = 0;
-            for arg in args {
-                let slot = super::grouping::slot(arg, ctx.layout)?;
-                let (_, absent) = keys
-                    .iter()
-                    .find(|(i, _)| *i == slot)
-                    .ok_or_else(|| OxidbError::SqlParsing("Unknown grouping key".into()))?;
-                result = 2 * result + i64::from(*absent);
-            }
-            Ok(DataType::Integer(result))
+        ScalarExpr::Func { name, args } if name == "GROUPING" => {
+            super::grouping::grouping_value(args, ctx)
         }
+        ScalarExpr::Routine { definition, args } => definition.apply(args, ctx, agg_cursor),
         ScalarExpr::Func { name, args } => {
             let mut vals = Vec::with_capacity(args.len());
             for arg in args {

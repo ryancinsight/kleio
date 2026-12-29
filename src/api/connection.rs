@@ -390,6 +390,18 @@ impl Connection {
             "INSERT" | "UPDATE" | "DELETE" | "TRUNCATE" => {
                 dml::try_execute_extended_dml(&mut self.executor, &tokens, params)?
             }
+            "CREATE" | "DROP"
+                if self.executor.sql_parity_profile
+                    && tokens.get(1).is_some_and(|t| t.is_kw("FUNCTION")) =>
+            {
+                Some(relational::routine::define(&mut self.executor, &tokens)?)
+            }
+            "CREATE" | "DROP"
+                if self.executor.sql_parity_profile
+                    && tokens.get(1).is_some_and(|t| t.is_kw("TRIGGER")) =>
+            {
+                Some(dml::trigger::define(&mut self.executor, &tokens)?)
+            }
             "CREATE" | "ALTER" | "DROP" | "REFRESH" => {
                 if let Some(result) = crate::core::query::executor::views::try_execute_view_ddl(
                     &mut self.executor,
