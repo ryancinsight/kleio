@@ -5,6 +5,10 @@ on:
     branches: [main]
     paths:
       - "src/core/query/executor/savepoints.rs"
+      - "src/core/storage/engine/wal/**"
+      - "src/core/storage/engine/implementations/file_storage/store.rs"
+      - "tests/savepoint_heap_211.rs"
+      - "tests/savepoint_profile_211.rs"
       - "tests/savepoint_cost_205.rs"
       - "tests/support/compare_savepoints.py"
       - ".github/workflows/savepoint-cost.yml"
@@ -31,8 +35,18 @@ jobs:
           ref: ${{ github.event.pull_request.base.sha }}
           path: control
           persist-credentials: false
+      - name: Optional historical macOS control for the original rollback measurement
+        id: historical
+        if: runner.os == 'macOS' && contains(github.event.pull_request.body, '[savepoint-history]')
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: 06e44636b2fc0f258be47f3c21a556cd38863dc9
+          path: pre-210
+          persist-credentials: false
       - name: Install the pinned Rust toolchain
         working-directory: candidate
         run: rustup toolchain install
       - name: Compare creation, compensation and allocation requests
+        env:
+          KLEIO_COMPARE_HISTORY: ${{ steps.historical.outcome == 'success' }}
         run: python3 candidate/tests/support/compare_savepoints.py control candidate
