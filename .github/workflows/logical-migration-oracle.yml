@@ -52,6 +52,7 @@ jobs:
           cargo test --locked --release -p kleio-db --test window_frames_196
           cargo test --locked --release -p kleio-db --test window_209 --test sql_wave2_parity_196
           cargo test --locked --release -p kleio-db --test window_209_cost -- --ignored --nocapture --test-threads=1
+          cargo test --locked --release -p kleio-db --test window_frames_196_cost -- --ignored --nocapture --test-threads=1
 
   source-oracle:
     name: Typed source snapshot (${{ matrix.vendor }})
@@ -125,6 +126,8 @@ jobs:
             "${query[@]}" < "$frames/shared.sql" > shared.txt
             "${query[@]}" < "$frames/postgres.sql" > postgres.txt
             diff -u "$frames/postgres.txt" postgres.txt
+            "${query[@]}" < "$frames/temporal.sql" > temporal.txt
+            diff -u "$frames/temporal.txt" temporal.txt
           else
             "${client[@]}" < "$frames/setup.sql"
             "${client[@]}" < "$frames/shared.sql" | tr '\t' ' ' > shared.txt

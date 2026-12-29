@@ -1,4 +1,4 @@
-//! Frame endpoints advance monotonically in sorted order. Even GROUPS needs only
+//! Physical, numeric and group endpoints advance monotonically. GROUPS needs only
 //! two cursors. EXCLUDE splits a borrowed frame into at most three runs.
 
 use super::{cmp_order_val, DataType, OxidbError, PartitionCtx};
@@ -69,7 +69,7 @@ impl Edge {
             Bound::After(v) => (v, true),
         };
         if frame.unit == Unit::Range {
-            return self.numeric(ctx, peers, offset, following, upper);
+            return self.range_edge(ctx, peers, offset, following, upper);
         }
         let DataType::Integer(count) = offset else {
             return Err(OxidbError::Execution("Expected integer frame offset".into()));
@@ -90,7 +90,7 @@ impl Edge {
         Ok(self.row)
     }
 
-    fn numeric(
+    fn range_edge(
         &mut self,
         ctx: &PartitionCtx<'_>,
         peers: &Range<usize>,
@@ -106,6 +106,30 @@ impl Edge {
         }
         let desc = ctx.frame.descending;
         let add = following != desc;
+        if let DataType::Interval(interval) = offset {
+            let limit = interval
+                .shift_micros(instant(current)?, add)
+                .ok_or_else(|| OxidbError::Execution("Calendar RANGE overflow".into()))?;
+            // Month-end clipping can make successive thresholds go backwards.
+            // Locate the boundary independently, without materializing keys.
+            let (mut lo, mut hi) = (0, keys.len());
+            while lo < hi {
+                let mid = lo + (hi - lo) / 2;
+                let candidate = &keys[mid].1[0];
+                let order = if matches!(candidate, DataType::Null) {
+                    cmp_order_val(candidate, current, desc, ctx.frame.nulls)?
+                } else {
+                    let cmp = i128::from(instant(candidate)?).cmp(&limit);
+                    if desc { cmp.reverse() } else { cmp }
+                };
+                if order.is_lt() || (upper && order.is_eq()) {
+                    lo = mid + 1;
+                } else {
+                    hi = mid;
+                }
+            }
+            return Ok(lo);
+        }
         let limit = threshold(current, offset, add)?;
         while self.row < keys.len() {
             let candidate = &keys[self.row].1[0];
@@ -116,6 +140,15 @@ impl Edge {
             self.row += 1;
         }
         Ok(self.row)
+    }
+}
+
+fn instant(value: &DataType) -> Result<i64, OxidbError> {
+    match value {
+        DataType::Date(date) => Ok(i64::from(date.days_since_epoch()) * 86_400_000_000),
+        DataType::Timestamp(ts) => Ok(ts.micros_since_epoch()),
+        DataType::TimestampTz(ts) => Ok(ts.utc_micros()),
+        _ => Err(OxidbError::Type("INTERVAL offsets require date or timestamp keys".into())),
     }
 }
 

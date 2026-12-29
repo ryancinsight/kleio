@@ -175,7 +175,8 @@ fn partition_indices(
 
 fn sort_partition(keys: &mut [OrderKey<'_>], order_by: &[OrderItem]) -> Result<(), OxidbError> {
     let mut sort_err: Option<OxidbError> = None;
-    keys.sort_by(|a, b| {
+    // The input index breaks all remaining ties. An unstable sort needs no scratch array.
+    keys.sort_unstable_by(|a, b| {
         if sort_err.is_some() {
             return std::cmp::Ordering::Equal;
         }

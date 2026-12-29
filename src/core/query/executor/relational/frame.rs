@@ -148,7 +148,7 @@ impl Cursor<'_> {
 fn constant(expr: &ScalarExpr) -> bool {
     match expr {
         ScalarExpr::Int(_) | ScalarExpr::Float(_) | ScalarExpr::Decimal(_) => true,
-        ScalarExpr::Param(_) => true,
+        ScalarExpr::Param(_) | ScalarExpr::Str(_) => true,
         ScalarExpr::Unary { expr, .. } | ScalarExpr::Cast { expr, .. } => constant(expr),
         ScalarExpr::Binary { left, right, .. } => constant(left) && constant(right),
         _ => false,
@@ -160,7 +160,7 @@ impl Frame<ScalarExpr> {
         let offset = |expr: &ScalarExpr| {
             if !constant(expr) {
                 return Err(OxidbError::SqlParsing(
-                    "Window offsets require a constant numeric expression or parameter".into(),
+                    "Window offsets require a constant expression or parameter".into(),
                 ));
             }
             let value = eval_expr(expr, &EvalCtx::new(&[], &[], params), &mut 0)?;
@@ -168,6 +168,9 @@ impl Frame<ScalarExpr> {
                 DataType::Integer(i) => *i >= 0,
                 DataType::Decimal(d) => self.unit == Unit::Range && d.coefficient() >= 0,
                 DataType::Float(f) => self.unit == Unit::Range && f.0.is_finite() && f.0 >= 0.0,
+                DataType::Interval(v) => {
+                    self.unit == Unit::Range && v.months >= 0 && v.days >= 0 && v.micros >= 0
+                }
                 _ => false,
             };
             if !valid {

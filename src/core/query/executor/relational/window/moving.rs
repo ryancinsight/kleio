@@ -1,4 +1,4 @@
-//! Sliding integer windows. The endpoints only advance, so each row enters and
+//! Sliding integer windows. With monotone bounds, each row enters and
 //! leaves at most once. Other aggregate types retain the shared SQL evaluator.
 
 use super::super::agg::{eval_single_agg, finish_integer, AggCall};
@@ -23,6 +23,10 @@ impl Moving {
         span: Range<usize>,
         kind: AggKind,
     ) -> Result<DataType, OxidbError> {
+        if span.start < self.span.start || span.end < self.span.end {
+            // Calendar months can clip distinct dates to one day in a shorter month.
+            *self = Self::default();
+        }
         let cell = |i: usize| &ctx.rows[ctx.part[i]].cells()[column];
         for i in self.span.start..self.span.end.min(span.start) {
             if let DataType::Integer(value) = cell(i) {
