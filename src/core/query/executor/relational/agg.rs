@@ -292,7 +292,9 @@ pub(super) fn eval_single_agg(
 
     match call.kind {
         AggKind::ArrayAgg if array.is_empty() => Ok(DataType::Null),
-        AggKind::ArrayAgg => Ok(DataType::JsonBlob(crate::core::types::JsonValue(serde_json::Value::Array(array)))),
+        AggKind::ArrayAgg => {
+            Ok(DataType::JsonBlob(crate::core::types::JsonValue(serde_json::Value::Array(array))))
+        }
         AggKind::Count => Ok(DataType::Integer(count)),
         AggKind::Sum => match sum {
             SumAcc::Empty => Ok(DataType::Null),

@@ -132,17 +132,23 @@ fn execute_query_with_backend<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
     outer: Option<&OuterScope<'_>>,
     view_depth: usize,
 ) -> Result<TableData, OxidbError> {
-    let mut ctes = outer_ctes.clone();
-    for cte in &query.ctes {
-        let data = eval_cte(backend, cte, query.recursive, params, &ctes, outer, view_depth)?;
-        ctes.insert(cte.name.to_ascii_lowercase(), data);
-    }
+    let mut local;
+    let ctes = if query.ctes.is_empty() {
+        outer_ctes
+    } else {
+        local = outer_ctes.clone();
+        for cte in &query.ctes {
+            let data = eval_cte(backend, cte, query.recursive, params, &local, outer, view_depth)?;
+            local.insert(cte.name.to_ascii_lowercase(), data);
+        }
+        &local
+    };
     let mut result = match &query.body {
         QueryBody::Select(stmt) => {
-            execute_select(backend, stmt, params, &ctes, &query.order_by, outer, view_depth)?
+            execute_select(backend, stmt, params, ctes, &query.order_by, outer, view_depth)?
         }
         QueryBody::SetOp { .. } => {
-            let mut res = execute_body(backend, &query.body, params, &ctes, outer, view_depth)?;
+            let mut res = execute_body(backend, &query.body, params, ctes, outer, view_depth)?;
             if !query.order_by.is_empty() {
                 sort_rows(&mut res, &query.order_by, params)?;
             }
@@ -330,7 +336,8 @@ fn execute_select<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
     }
 
     let effective_order = if outer_order_by.is_empty() { &stmt.order_by } else { outer_order_by };
-    let has_agg = stmt.grouping_sets.is_some() || !stmt.group_by.is_empty()
+    let has_agg = stmt.grouping_sets.is_some()
+        || !stmt.group_by.is_empty()
         || stmt.having.is_some()
         || stmt
             .items
@@ -382,7 +389,10 @@ fn load_source<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
             execute_query_with_backend(backend, sub, params, ctes, outer, view_depth)?
         }
         SourceKind::Table(name) => {
-            if name.split_once('.').is_some_and(|(prefix, _)| prefix.eq_ignore_ascii_case("information_schema") || prefix.eq_ignore_ascii_case("pg_catalog")) {
+            if name.split_once('.').is_some_and(|(prefix, _)| {
+                prefix.eq_ignore_ascii_case("information_schema")
+                    || prefix.eq_ignore_ascii_case("pg_catalog")
+            }) {
                 let (schemas, views) = backend.catalog_metadata()?;
                 materialize_information_schema(name, &schemas, &views)
                     .ok_or_else(|| OxidbError::TableNotFound(name.clone()))?
@@ -401,11 +411,17 @@ fn load_source<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
                             ));
                         }
                         let mut vdata = if let Some(rows) = view.materialized {
-                            let layout = view.columns.iter().map(|n| ColInfo::new(None, n.clone())).collect();
+                            let layout = view
+                                .columns
+                                .iter()
+                                .map(|n| ColInfo::new(None, n.clone()))
+                                .collect();
                             let mut values = Vec::with_capacity(rows.len());
                             for row in rows {
                                 if row.len() != view.columns.len() {
-                                    return Err(OxidbError::Storage("Invalid materialized view row".into()));
+                                    return Err(OxidbError::Storage(
+                                        "Invalid materialized view row".into(),
+                                    ));
                                 }
                                 values.push(EvalRow(row));
                             }
@@ -415,7 +431,14 @@ fn load_source<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
                             let mut vcursor = Cursor::new(&vtokens);
                             let vquery = vcursor.parse_query()?;
                             vcursor.finish()?;
-                            execute_query_with_backend(backend, &vquery, params, ctes, outer, view_depth + 1)?
+                            execute_query_with_backend(
+                                backend,
+                                &vquery,
+                                params,
+                                ctes,
+                                outer,
+                                view_depth + 1,
+                            )?
                         };
                         rename_or_tag(&mut vdata, &view.columns, &view.name)?;
                         vdata
@@ -425,6 +448,13 @@ fn load_source<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
             }
         }
     };
+    if let SourceKind::Table(name) = &source.kind {
+        if let Some((_, table)) = name.split_once('.') {
+            for col in &mut data.layout {
+                col.table = Some(table.to_owned());
+            }
+        }
+    }
     if let Some(alias) = &source.alias {
         for col in &mut data.layout {
             col.table = Some(alias.clone());

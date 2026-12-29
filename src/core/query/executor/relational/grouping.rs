@@ -21,10 +21,11 @@ impl Cursor<'_> {
                 if !tuple || !self.eat_tok(&Tok::RParen) {
                     loop {
                         let expr = self.parse_expr()?;
-                        let pos = keys.iter().position(|key| same(key,&expr)).unwrap_or_else(|| {
-                            keys.push(expr);
-                            keys.len()-1
-                        });
+                        let pos =
+                            keys.iter().position(|key| same(key, &expr)).unwrap_or_else(|| {
+                                keys.push(expr);
+                                keys.len() - 1
+                            });
                         check_size(keys.len())?;
                         mask |= 1u64 << pos;
                         if !tuple || !self.eat_tok(&Tok::Comma) {
@@ -41,10 +42,11 @@ impl Cursor<'_> {
                 }
             }
             self.expect_tok(&Tok::RParen, "')'")?;
-            return Ok((keys,Some(sets.into_boxed_slice())));
+            return Ok((keys, Some(sets.into_boxed_slice())));
         }
         let cube = self.is_kw("CUBE");
-        let expanded = (cube || self.is_kw("ROLLUP")) && self.peek_at(1).is_some_and(|t| t.tok == Tok::LParen);
+        let expanded =
+            (cube || self.is_kw("ROLLUP")) && self.peek_at(1).is_some_and(|t| t.tok == Tok::LParen);
         if expanded {
             self.pos += 2;
         }
@@ -59,16 +61,16 @@ impl Cursor<'_> {
         } else if self.eat_kw("WITH") {
             self.expect_kw("ROLLUP")?;
         } else {
-            return Ok((keys,None));
+            return Ok((keys, None));
         }
         check_size(keys.len())?;
         let masks: Vec<u64> = if expanded && cube {
             if keys.len() > 12 {
                 return Err(OxidbError::SqlParsing("CUBE exceeds 4096 grouping sets".into()));
             }
-            (0..1u64<<keys.len()).rev().collect()
+            (0..1u64 << keys.len()).rev().collect()
         } else {
-            (0..=keys.len()).rev().map(|i| (1u64<<i)-1).collect()
+            (0..=keys.len()).rev().map(|i| (1u64 << i) - 1).collect()
         };
         Ok((keys, Some(masks.into_boxed_slice())))
     }
@@ -87,7 +89,7 @@ fn check_size(size: usize) -> Result<(), OxidbError> {
 }
 
 pub(super) fn slot(key: &ScalarExpr, layout: &[ColInfo]) -> Result<usize, OxidbError> {
-    if let ScalarExpr::Column {table,name} = key {
+    if let ScalarExpr::Column { table, name } = key {
         resolve_column_index(layout, table.as_deref(), name)
     } else {
         Err(OxidbError::SqlParsing("Grouping sets require column references".into()))

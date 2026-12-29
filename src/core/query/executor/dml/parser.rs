@@ -98,7 +98,7 @@ pub(super) fn parse_dml(tokens: &[Lexeme]) -> Result<Option<DmlStmt>, OxidbError
     let mut cursor = Cursor::new(tokens);
     let stmt = if cursor.eat_kw("TRUNCATE") {
         let _ = cursor.eat_kw("TABLE");
-        let table = cursor.expect_ident()?;
+        let table = cursor.relation_name()?;
         let restart_identity = if cursor.eat_kw("RESTART") {
             cursor.expect_kw("IDENTITY")?;
             true
@@ -124,7 +124,7 @@ pub(super) fn parse_dml(tokens: &[Lexeme]) -> Result<Option<DmlStmt>, OxidbError
 
 fn parse_insert(cursor: &mut Cursor<'_>) -> Result<InsertStmt, OxidbError> {
     cursor.expect_kw("INTO")?;
-    let table = cursor.expect_ident()?;
+    let table = cursor.relation_name()?;
     let mut columns = if !cursor.is_kw("VALUES")
         && !cursor.is_kw("SELECT")
         && !cursor.is_kw("WITH")
@@ -233,7 +233,7 @@ fn parse_optional_conflict(cursor: &mut Cursor<'_>) -> Result<Option<ConflictAct
 }
 
 fn parse_update(cursor: &mut Cursor<'_>) -> Result<UpdateStmt, OxidbError> {
-    let table = cursor.expect_ident()?;
+    let table = cursor.relation_name()?;
     let alias = if cursor.eat_kw("AS") {
         Some(cursor.expect_ident()?)
     } else if !cursor.is_kw("SET") {
@@ -257,7 +257,7 @@ fn parse_update(cursor: &mut Cursor<'_>) -> Result<UpdateStmt, OxidbError> {
 
 fn parse_delete(cursor: &mut Cursor<'_>) -> Result<DeleteStmt, OxidbError> {
     cursor.expect_kw("FROM")?;
-    let table = cursor.expect_ident()?;
+    let table = cursor.relation_name()?;
     let alias = if cursor.eat_kw("AS") {
         Some(cursor.expect_ident()?)
     } else if let Some(l) = cursor.peek() {

@@ -1,12 +1,14 @@
 //! Extended `INSERT` execution: `INSERT ... SELECT`, `ON CONFLICT`,
 //! `ON DUPLICATE KEY UPDATE`, `RETURNING`, sequences, defaults, and constraints.
 
+use super::super::constraints::indexes::{
+    check_unique_with_indexes, insert_with_indexes, table_indexes,
+};
 use super::super::constraints::{
     check_unique_secondary_indexes, delete_raw_key, encode_row_key, encode_row_map,
-    enforce_fk_on_update, eval_default_expr, next_seq, observe_seq,
-    put_raw_key, scan_table_maps, update_row_in_table_indexes, validate_row_constraints,
+    enforce_fk_on_update, eval_default_expr, next_seq, observe_seq, put_raw_key, scan_table_maps,
+    update_row_in_table_indexes, validate_row_constraints,
 };
-use super::super::constraints::indexes::{check_unique_with_indexes, insert_with_indexes, table_indexes};
 use super::super::relational::ast::ScalarExpr;
 use super::super::relational::eval::{eval_expr, eval_predicate, ColInfo, EvalCtx};
 use super::super::relational::execute_query_on_rows;
@@ -174,7 +176,9 @@ fn build_candidate_row<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'stati
                 return Err(OxidbError::SqlParsing(format!("Repeated column '{name}'")));
             }
             schema.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name)).ok_or_else(|| {
-                OxidbError::InvalidInput { message: format!("Unknown column '{name}' in '{table}'") }
+                OxidbError::InvalidInput {
+                    message: format!("Unknown column '{name}' in '{table}'"),
+                }
             })?
         } else {
             &schema.columns[i]

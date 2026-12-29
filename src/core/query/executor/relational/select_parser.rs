@@ -221,12 +221,7 @@ impl<'a> Cursor<'a> {
             self.expect_tok(&Tok::RParen, "')'")?;
             SourceKind::Subquery(Box::new(sub))
         } else {
-            let first = self.expect_ident()?;
-            let name = if self.eat_tok(&Tok::Dot) {
-                format!("{first}.{}", self.expect_ident()?)
-            } else {
-                first
-            };
+            let name = self.relation_name()?;
             SourceKind::Table(name)
         };
         let alias = self.parse_optional_alias(false)?;
@@ -271,7 +266,13 @@ impl<'a> Cursor<'a> {
         let kind = if !natural && self.eat_tok(&Tok::Comma) {
             let lateral = self.eat_kw("LATERAL");
             let source = self.parse_table_source()?;
-            return Ok(Some(JoinSpec { kind: JoinKind::Cross, source, on: None, using: None, lateral }));
+            return Ok(Some(JoinSpec {
+                kind: JoinKind::Cross,
+                source,
+                on: None,
+                using: None,
+                lateral,
+            }));
         } else if self.eat_kw("CROSS") {
             self.expect_kw("JOIN")?;
             JoinKind::Cross

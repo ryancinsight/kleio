@@ -2,8 +2,8 @@
 //! `CREATE [UNIQUE] INDEX`, and `DROP INDEX` with full PG/MariaDB constraints.
 
 use super::super::relational::lexer::{Lexeme, Tok};
-use crate::core::query::sql::parser::Cursor;
 use crate::core::common::OxidbError;
+use crate::core::query::sql::parser::Cursor;
 use crate::core::types::constraints::{
     ForeignKeySpec, IndexMeta, ReferentialAction, SequenceSpec, TableConstraint,
 };
@@ -11,6 +11,10 @@ use crate::core::types::schema::ColumnDef;
 
 #[derive(Debug)]
 pub(super) enum DdlStmt {
+    CreateSchema {
+        name: String,
+        optional: bool,
+    },
     CreateAs {
         name: String,
         if_not_exists: bool,
@@ -43,7 +47,7 @@ pub(super) enum DdlStmt {
 
 #[derive(Debug)]
 pub(super) enum AlterAction {
-    Change {column: String, change: ColumnChange},
+    Change { column: String, change: ColumnChange },
     AddColumn(ColumnDef),
     DropColumn { name: String, if_exists: bool },
     RenameColumn { old: String, new: String },
@@ -65,6 +69,16 @@ pub(super) fn parse_ddl(tokens: &[Lexeme]) -> Result<Option<DdlStmt>, OxidbError
     }
     let mut p = Cursor::new(tokens);
     if p.eat_kw("CREATE") {
+        if p.eat_kw("SCHEMA") {
+            let optional = p.eat_kw("IF");
+            if optional {
+                p.expect_kw("NOT")?;
+                p.expect_kw("EXISTS")?;
+            }
+            let name = p.expect_ident()?;
+            p.finish()?;
+            return Ok(Some(DdlStmt::CreateSchema { name, optional }));
+        }
         if p.eat_kw("TABLE") {
             return p.parse_create_table().map(Some);
         }
@@ -77,7 +91,7 @@ pub(super) fn parse_ddl(tokens: &[Lexeme]) -> Result<Option<DdlStmt>, OxidbError
     if p.eat_kw("DROP") {
         if p.eat_kw("TABLE") {
             let if_exists = p.eat_if_exists()?;
-            let name = p.expect_ident()?;
+            let name = p.relation_name()?;
             let cascade = if p.eat_kw("CASCADE") {
                 true
             } else {
@@ -133,7 +147,7 @@ impl Cursor<'_> {
         } else {
             false
         };
-        let name = self.expect_ident()?;
+        let name = self.relation_name()?;
         if self.eat_kw("AS") {
             let query = Box::new(self.parse_query()?);
             self.finish()?;
@@ -174,14 +188,14 @@ impl Cursor<'_> {
         };
         let name = self.expect_ident()?;
         self.expect_kw("ON")?;
-        let table = self.expect_ident()?;
+        let table = self.relation_name()?;
         let columns = self.parse_ident_list()?;
         self.finish()?;
         Ok(DdlStmt::CreateIndex { meta: IndexMeta { name, table, columns, unique }, if_not_exists })
     }
 
     fn parse_alter_table(&mut self) -> Result<DdlStmt, OxidbError> {
-        let name = self.expect_ident()?;
+        let name = self.relation_name()?;
         let action = if self.eat_kw("ALTER") {
             let _ = self.eat_kw("COLUMN");
             let column = self.expect_ident()?;
@@ -201,14 +215,18 @@ impl Cursor<'_> {
                     self.expect_kw("DROP")?;
                 }
                 if self.eat_kw("DEFAULT") {
-                    ColumnChange::Default(if set {Some(self.capture_default_expr()?)} else {None})
+                    ColumnChange::Default(if set {
+                        Some(self.capture_default_expr()?)
+                    } else {
+                        None
+                    })
                 } else {
                     self.expect_kw("NOT")?;
                     self.expect_kw("NULL")?;
                     ColumnChange::Nullable(!set)
                 }
             };
-            AlterAction::Change {column, change}
+            AlterAction::Change { column, change }
         } else if self.eat_kw("ADD") {
             if self.is_kw("CONSTRAINT")
                 || self.is_kw("PRIMARY")
@@ -279,7 +297,7 @@ impl Cursor<'_> {
         columns: Vec<String>,
     ) -> Result<ForeignKeySpec, OxidbError> {
         self.expect_kw("REFERENCES")?;
-        let ref_table = self.expect_ident()?;
+        let ref_table = self.relation_name()?;
         let ref_columns =
             if self.is_kw_tok(&Tok::LParen) { self.parse_ident_list()? } else { Vec::new() };
         let mut on_delete = ReferentialAction::NoAction;
@@ -309,7 +327,26 @@ impl Cursor<'_> {
                 on_update = action;
             }
         }
-        Ok(ForeignKeySpec { name, columns, ref_table, ref_columns, on_delete, on_update })
+        let deferrable = self.eat_kw("DEFERRABLE");
+        let initially_deferred = if deferrable && self.eat_kw("INITIALLY") {
+            if self.eat_kw("IMMEDIATE") {
+                false
+            } else {
+                self.expect_kw("DEFERRED")?;
+                true
+            }
+        } else {
+            false
+        };
+        Ok(ForeignKeySpec {
+            name,
+            columns,
+            ref_table,
+            ref_columns,
+            on_delete,
+            on_update,
+            initially_deferred,
+        })
     }
 
     fn is_kw_tok(&self, t: &Tok) -> bool {

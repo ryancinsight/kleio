@@ -281,22 +281,26 @@ pub(super) fn eval_func(name: &str, args: Vec<DataType>) -> Result<DataType, Oxi
                 };
                 if field.eq_ignore_ascii_case("second") || field.eq_ignore_ascii_case("epoch") {
                     instant.rem_euclid(1_000_000) as f64 / 1_000_000.0
-                } else {0.0}
-            } else {0.0};
+                } else {
+                    0.0
+                }
+            } else {
+                0.0
+            };
             match super::eval_ext::eval_extract(args)? {
                 DataType::Integer(v) => Ok(DataType::Float(OrderedFloat(v as f64 + fraction))),
                 value => Ok(value),
             }
         }
         "SIMILAR TO" => {
-            expect_arity(name,&args,2)?;
-            if args.iter().any(|a| matches!(a,DataType::Null)) {
+            expect_arity(name, &args, 2)?;
+            if args.iter().any(|a| matches!(a, DataType::Null)) {
                 return Ok(DataType::Null);
             }
-            let [DataType::String(text),DataType::String(pattern)] = args.as_slice() else {
+            let [DataType::String(text), DataType::String(pattern)] = args.as_slice() else {
                 return Err(OxidbError::Type("SIMILAR TO requires text".into()));
             };
-            super::regex::similar(text,pattern).map(DataType::Boolean)
+            super::regex::similar(text, pattern).map(DataType::Boolean)
         }
         "EXTRACT" => super::eval_ext::eval_extract(args),
         "DATE_TRUNC" => super::eval_ext::eval_date_trunc(args),

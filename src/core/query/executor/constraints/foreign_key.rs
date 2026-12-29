@@ -66,6 +66,9 @@ pub(crate) fn enforce_fk_on_delete<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + S
             continue;
         }
         match fk.on_delete {
+            ReferentialAction::NoAction if fk.initially_deferred => {
+                executor.deferred_check.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             ReferentialAction::Restrict | ReferentialAction::NoAction => {
                 return Err(OxidbError::ConstraintViolation(format!(
                     "FOREIGN KEY RESTRICT: row in {parent_table} is referenced by {child_table}"
@@ -151,6 +154,9 @@ pub(crate) fn enforce_fk_on_update<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + S
             continue;
         }
         match fk.on_update {
+            ReferentialAction::NoAction if fk.initially_deferred => {
+                executor.deferred_check.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             ReferentialAction::Restrict | ReferentialAction::NoAction => {
                 return Err(OxidbError::ConstraintViolation(format!(
                     "FOREIGN KEY RESTRICT: update on {parent_table} breaks reference in {child_table}"

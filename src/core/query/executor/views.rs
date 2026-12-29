@@ -21,7 +21,7 @@ pub(crate) struct ViewMeta {
     pub(crate) columns: Vec<String>,
     pub(crate) query_sql: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(crate) materialized: Option<Vec<Box<[DataType]>>> ,
+    pub(crate) materialized: Option<Vec<Box<[DataType]>>>,
 }
 
 fn view_key(name: &str) -> Vec<u8> {
@@ -112,7 +112,11 @@ pub(crate) fn try_execute_view_ddl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + S
         }
         return Err(OxidbError::AlreadyExists { name });
     }
-    let query_sql = tokens[start..end].iter().map(|l| super::constraints::tok_to_sql(&l.tok)).collect::<Vec<_>>().join(" ");
+    let query_sql = tokens[start..end]
+        .iter()
+        .map(|l| super::constraints::tok_to_sql(&l.tok))
+        .collect::<Vec<_>>()
+        .join(" ");
     let meta = ViewMeta { name, columns, query_sql, materialized: None };
     store_view(executor, key, meta, &query, materialized)?;
     Ok(Some(ExecutionResult::Success))
@@ -127,7 +131,12 @@ fn store_view<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
 ) -> Result<(), OxidbError> {
     run_view_write(executor, |exec| {
         if materialized {
-            let data = super::relational::execute_query(exec, query, &[], &std::collections::HashMap::new())?;
+            let data = super::relational::execute_query(
+                exec,
+                query,
+                &[],
+                &std::collections::HashMap::new(),
+            )?;
             if meta.columns.is_empty() {
                 meta.columns = data.column_names();
             }
@@ -166,6 +175,10 @@ fn run_view_write<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
     }
 }
 
+fn namespace(name: &str) -> (&str, &str) {
+    name.split_once('.').unwrap_or(("public", name))
+}
+
 /// Read-only catalog relations backed by the current transaction snapshot.
 pub(crate) fn materialize_information_schema(
     table_name: &str,
@@ -175,19 +188,37 @@ pub(crate) fn materialize_information_schema(
     let lower = table_name.to_ascii_lowercase();
     match lower.as_str() {
         "pg_catalog.pg_tables" => {
-            let layout = ["schemaname", "tablename"].map(|n| ColInfo::new(Some(table_name.into()), n.into())).to_vec();
-            let rows = schemas.iter().map(|(name, _)| EvalRow::new(vec![
-                DataType::String("public".into()), DataType::String(name.clone())
-            ])).collect();
+            let layout = ["schemaname", "tablename"]
+                .map(|n| ColInfo::new(Some(table_name.into()), n.into()))
+                .to_vec();
+            let rows = schemas
+                .iter()
+                .map(|(name, _)| {
+                    EvalRow::new(vec![
+                        DataType::String(namespace(name).0.into()),
+                        DataType::String(namespace(name).1.into()),
+                    ])
+                })
+                .collect();
             Some(TableData { layout, rows })
         }
         "pg_catalog.pg_views" | "pg_catalog.pg_matviews" => {
             let mat = lower.ends_with("pg_matviews");
             let field = if mat { "matviewname" } else { "viewname" };
-            let layout = ["schemaname", field, "definition"].map(|n| ColInfo::new(Some(table_name.into()), n.into())).to_vec();
-            let rows = views.iter().filter(|v| v.materialized.is_some() == mat).map(|v| EvalRow::new(vec![
-                DataType::String("public".into()), DataType::String(v.name.clone()), DataType::String(v.query_sql.clone())
-            ])).collect();
+            let layout = ["schemaname", field, "definition"]
+                .map(|n| ColInfo::new(Some(table_name.into()), n.into()))
+                .to_vec();
+            let rows = views
+                .iter()
+                .filter(|v| v.materialized.is_some() == mat)
+                .map(|v| {
+                    EvalRow::new(vec![
+                        DataType::String("public".into()),
+                        DataType::String(v.name.clone()),
+                        DataType::String(v.query_sql.clone()),
+                    ])
+                })
+                .collect();
             Some(TableData { layout, rows })
         }
         "information_schema.tables" => {
@@ -199,8 +230,8 @@ pub(crate) fn materialize_information_schema(
             let mut rows = Vec::new();
             for (name, _) in schemas {
                 rows.push(EvalRow::new(vec![
-                    DataType::String("public".into()),
-                    DataType::String(name.clone()),
+                    DataType::String(namespace(name).0.into()),
+                    DataType::String(namespace(name).1.into()),
                     DataType::String("BASE TABLE".into()),
                 ]));
             }
@@ -220,16 +251,18 @@ pub(crate) fn materialize_information_schema(
                 ColInfo::new(Some(table_name.into()), "ordinal_position".into()),
                 ColInfo::new(Some(table_name.into()), "data_type".into()),
                 ColInfo::new(Some(table_name.into()), "is_nullable".into()),
+                ColInfo::new(Some(table_name.into()), "table_schema".into()),
             ];
             let mut rows = Vec::new();
             for (name, schema) in schemas {
                 for (pos, col) in schema.columns.iter().enumerate() {
                     rows.push(EvalRow::new(vec![
-                        DataType::String(name.clone()),
+                        DataType::String(namespace(name).1.into()),
                         DataType::String(col.name.clone()),
                         DataType::Integer(pos as i64 + 1),
                         DataType::String(format!("{:?}", col.data_type).to_ascii_uppercase()),
                         DataType::String(if col.is_nullable { "YES" } else { "NO" }.into()),
+                        DataType::String(namespace(name).0.into()),
                     ]));
                 }
             }
@@ -242,7 +275,8 @@ pub(crate) fn materialize_information_schema(
                 ColInfo::new(Some(table_name.into()), "view_definition".into()),
             ];
             let rows = views
-                .iter().filter(|v| v.materialized.is_none())
+                .iter()
+                .filter(|v| v.materialized.is_none())
                 .map(|v| {
                     EvalRow::new(vec![
                         DataType::String("public".into()),

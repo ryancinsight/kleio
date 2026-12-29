@@ -45,12 +45,19 @@ fn window_cost() {
             start += 128;
         }
         for (case, expr) in [
+            ("point", "SELECT id, v FROM cost WHERE id = 7"),
+            ("group", "SELECT k, COUNT(*) FROM cost GROUP BY k ORDER BY k"),
+            ("join", "SELECT a.id, b.v FROM cost a INNER JOIN cost b ON a.id=b.id ORDER BY a.id"),
             ("unique", "LAST_VALUE(v) OVER (ORDER BY id)"),
             ("prefix", "SUM(v) OVER (ORDER BY id)"),
             ("ties", "LAST_VALUE(k) OVER (ORDER BY k DESC)"),
             ("unordered", "LAST_VALUE(42) OVER ()"),
         ] {
-            let sql = format!("SELECT id, {expr} FROM cost ORDER BY id");
+            let sql = if expr.starts_with("SELECT") {
+                expr.to_owned()
+            } else {
+                format!("SELECT id, {expr} FROM cost ORDER BY id")
+            };
             for trial in 0..8 {
                 let ((elapsed, result), (calls, bytes)) = thread_alloc::measure(|| {
                     let now = Instant::now();
@@ -60,17 +67,25 @@ fn window_cost() {
                 let QueryResult::Data(data) = result else {
                     panic!("expected rows");
                 };
-                assert_eq!(data.rows.len(), n);
+                let expected_len = match case {
+                    "point" => 1,
+                    "group" => n / 32,
+                    _ => n,
+                };
+                assert_eq!(data.rows.len(), expected_len);
                 for (i, row) in data.rows.iter().enumerate() {
                     let expected = match case {
                         "unique" if legacy => (n - 1) * 3,
-                        "unique" => i * 3,
+                        "point" => 21,
+                        "group" => 32,
+                        "unique" | "join" => i * 3,
                         "prefix" => 3 * i * (i + 1) / 2,
                         "ties" if legacy => 0,
                         "ties" => i / 32,
                         _ => 42,
                     };
-                    let want = [Value::Integer(i as i64), Value::Integer(expected as i64)];
+                    let id = if case == "point" { 7 } else { i };
+                    let want = [Value::Integer(id as i64), Value::Integer(expected as i64)];
                     assert_eq!(row.values, want);
                 }
                 if trial > 0 {

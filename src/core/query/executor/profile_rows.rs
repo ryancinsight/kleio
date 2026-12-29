@@ -59,7 +59,9 @@ pub(crate) fn validate_profile_schema_flags(
                 ))
     };
     let mut names = HashSet::new();
-    if !identifier(name) {
+    let qualified =
+        allow_parity && name.split_once('.').is_some_and(|(a, b)| identifier(a) && identifier(b));
+    if !identifier(name) && !qualified {
         return Err(OxidbError::NotImplemented {
             feature: "Leased profile requires simple alphanumeric identifiers".into(),
         });

@@ -74,6 +74,17 @@ impl<'a> Cursor<'a> {
         }
     }
 
+    pub(crate) fn relation_name(&mut self) -> Result<String, OxidbError> {
+        let first = self.expect_ident()?;
+        if !self.eat_tok(&Tok::Dot) {
+            return Ok(first);
+        }
+        let table = self.expect_ident()?;
+        if first.eq_ignore_ascii_case("public") {
+            return Ok(table);
+        }
+        Ok(format!("{first}.{table}"))
+    }
 
     pub(crate) fn finish(&mut self) -> Result<(), OxidbError> {
         let _ = self.eat_tok(&Tok::Semicolon);

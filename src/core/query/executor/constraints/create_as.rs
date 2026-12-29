@@ -43,21 +43,27 @@ pub(super) fn create_as<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'stat
     if optional && executor.get_table_schema(&name)?.is_some() {
         return Ok(());
     }
-    let data = execute_query(executor,query,&[],&HashMap::new())?;
+    let data = execute_query(executor, query, &[], &HashMap::new())?;
     let mut cols = Vec::with_capacity(data.layout.len());
-    for (i,column) in data.column_names().into_iter().enumerate() {
-        cols.push(ColumnDef::new(column,infer(&data,i)?,true));
+    for (i, column) in data.column_names().into_iter().enumerate() {
+        cols.push(ColumnDef::new(column, infer(&data, i)?, true));
     }
-    exec_create_table(executor,name.clone(),false,cols,Vec::new())?;
-    let schema = executor.get_table_schema(&name)?.ok_or_else(|| OxidbError::TableNotFound(name.clone()))?;
+    exec_create_table(executor, name.clone(), false, cols, Vec::new())?;
+    let schema =
+        executor.get_table_schema(&name)?.ok_or_else(|| OxidbError::TableNotFound(name.clone()))?;
     for row in data.rows {
         let mut map = HashMap::with_capacity(schema.columns.len());
-        for (col,value) in schema.columns.iter().zip(row.into_boxed().into_vec()) {
-            let value = super::super::parity_types::coerce_and_validate(&col.data_type,value,&name,&col.name)?;
-            map.insert(col.name.as_bytes().to_vec(),value);
+        for (col, value) in schema.columns.iter().zip(row.into_boxed().into_vec()) {
+            let value = super::super::parity_types::coerce_and_validate(
+                &col.data_type,
+                value,
+                &name,
+                &col.name,
+            )?;
+            map.insert(col.name.as_bytes().to_vec(), value);
         }
-        let key = encode_row_key(&name,&schema,&map)?;
-        put_raw_key(executor,key, encode_row_map(map)?)?;
+        let key = encode_row_key(&name, &schema, &map)?;
+        put_raw_key(executor, key, encode_row_map(map)?)?;
     }
     Ok(())
 }

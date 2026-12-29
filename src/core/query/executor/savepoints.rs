@@ -210,7 +210,9 @@ pub(crate) fn try_execute_tx_control<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send +
     if !executor.tx_aborted {
         let word = sql.trim_start().split(|c: char| !c.is_ascii_alphabetic()).next().unwrap_or("");
         if !word.is_empty()
-            && !["ROLLBACK", "ABORT", "RELEASE", "SAVEPOINT"].iter().any(|w| word.eq_ignore_ascii_case(w))
+            && !["ROLLBACK", "ABORT", "RELEASE", "SAVEPOINT"]
+                .iter()
+                .any(|w| word.eq_ignore_ascii_case(w))
         {
             return Ok(false);
         }

@@ -91,7 +91,8 @@ impl Cursor<'_> {
                         || l.is_kw("BETWEEN")
                         || l.is_kw("LIKE")
                         || l.is_kw("ILIKE")
-                        || l.is_kw("REGEXP") || l.is_kw("SIMILAR")
+                        || l.is_kw("REGEXP")
+                        || l.is_kw("SIMILAR")
                 }) {
                 self.pos += 1;
                 true
@@ -137,10 +138,10 @@ impl Cursor<'_> {
             }
             if self.eat_kw("SIMILAR") {
                 self.expect_kw("TO")?;
-                let pattern = self.parse_concat(depth+1)?;
-                expr = ScalarExpr::Func {name: "SIMILAR TO".into(), args: vec![expr,pattern]};
+                let pattern = self.parse_concat(depth + 1)?;
+                expr = ScalarExpr::Func { name: "SIMILAR TO".into(), args: vec![expr, pattern] };
                 if negated {
-                    expr = ScalarExpr::Unary {op: UnOp::Not,expr:Box::new(expr)};
+                    expr = ScalarExpr::Unary { op: UnOp::Not, expr: Box::new(expr) };
                 }
                 continue;
             }

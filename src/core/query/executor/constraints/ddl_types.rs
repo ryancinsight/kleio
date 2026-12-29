@@ -1,9 +1,9 @@
 //! Column-type and constraint-expression parsing helpers for `ddl_parser`.
 
 use super::super::relational::lexer::Tok;
-use crate::core::query::sql::parser::Cursor;
 use crate::core::common::types::{ColumnType, DecimalType};
 use crate::core::common::OxidbError;
+use crate::core::query::sql::parser::Cursor;
 use crate::core::types::constraints::SequenceSpec;
 
 impl Cursor<'_> {

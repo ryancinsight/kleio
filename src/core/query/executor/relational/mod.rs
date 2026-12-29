@@ -21,6 +21,8 @@ mod join;
 mod join_keys;
 pub(crate) mod lexer;
 mod post_ops;
+mod prepared;
+pub(crate) use prepared::{execute_control, Prepared};
 mod project;
 mod regex;
 mod scan;

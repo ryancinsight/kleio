@@ -1,7 +1,7 @@
 //! Transactional `ALTER TABLE` (`ADD/DROP/RENAME COLUMN`, `RENAME TO`,
 //! `ADD/DROP CONSTRAINT`).
 
-use super::ddl_parser::{AlterAction,ColumnChange};
+use super::ddl_parser::{AlterAction, ColumnChange};
 use super::foreign_key::{delete_raw_key, put_raw_key};
 use super::row_codec::encode_row_map;
 use super::validate::{eval_default_expr, scan_table_maps, validate_row_constraints};
@@ -20,52 +20,88 @@ pub(super) fn exec_alter_table<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync 
     };
     let mut schema = (*schema_arc).clone();
     match action {
-        AlterAction::Change {column,change} => {
-            let pos = schema.columns.iter().position(|c| c.name.eq_ignore_ascii_case(&column))
-                .ok_or_else(|| OxidbError::InvalidInput {message:format!("Unknown column '{column}'")})?;
+        AlterAction::Change { column, change } => {
+            let pos = schema
+                .columns
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case(&column))
+                .ok_or_else(|| OxidbError::InvalidInput {
+                    message: format!("Unknown column '{column}'"),
+                })?;
             let name = schema.columns[pos].name.clone();
             let primary = schema.primary_key_columns().contains(&name.as_str());
             match change {
                 ColumnChange::Nullable(nullable) => {
                     if nullable && (primary || schema.columns[pos].sequence.is_some()) {
-                        return Err(OxidbError::ConstraintViolation("Cannot drop NOT NULL on primary or generated column".into()));
+                        return Err(OxidbError::ConstraintViolation(
+                            "Cannot drop NOT NULL on primary or generated column".into(),
+                        ));
                     }
-                    if !nullable && scan_table_maps(executor,table)?.iter().any(|(_,row)| matches!(row.get(name.as_bytes()),None | Some(DataType::Null))) {
-                        return Err(OxidbError::ConstraintViolation(format!("Existing NULL in {table}.{name}")));
+                    if !nullable
+                        && scan_table_maps(executor, table)?.iter().any(|(_, row)| {
+                            matches!(row.get(name.as_bytes()), None | Some(DataType::Null))
+                        })
+                    {
+                        return Err(OxidbError::ConstraintViolation(format!(
+                            "Existing NULL in {table}.{name}"
+                        )));
                     }
                     schema.columns[pos].is_nullable = nullable;
                 }
                 ColumnChange::Default(sql) => {
                     if schema.columns[pos].sequence.is_some() {
-                        return Err(OxidbError::ConstraintViolation("Cannot change generated column default".into()));
+                        return Err(OxidbError::ConstraintViolation(
+                            "Cannot change generated column default".into(),
+                        ));
                     }
                     if let Some(expr) = &sql {
-                        super::super::parity_types::coerce_and_validate(&schema.columns[pos].data_type,eval_default_expr(expr)?,table,&name)?;
+                        super::super::parity_types::coerce_and_validate(
+                            &schema.columns[pos].data_type,
+                            eval_default_expr(expr)?,
+                            table,
+                            &name,
+                        )?;
                     }
                     schema.columns[pos].default_expr = sql;
                 }
                 ColumnChange::Type(kind) => {
-                    if primary || schema.columns[pos].is_unique || schema.columns[pos].sequence.is_some()
-                        || super::indexes::table_indexes(executor,table)?.iter().any(|m| m.columns.iter().any(|s| s.eq_ignore_ascii_case(&name)))
-                        || schema.constraints.iter().any(|c| matches!(c,TableConstraint::ForeignKey(_) | TableConstraint::Unique {..}))
-                        || !super::foreign_key::referencing_fks(executor,table)?.is_empty()
+                    if primary
+                        || schema.columns[pos].is_unique
+                        || schema.columns[pos].sequence.is_some()
+                        || super::indexes::table_indexes(executor, table)?
+                            .iter()
+                            .any(|m| m.columns.iter().any(|s| s.eq_ignore_ascii_case(&name)))
+                        || schema.constraints.iter().any(|c| {
+                            matches!(
+                                c,
+                                TableConstraint::ForeignKey(_) | TableConstraint::Unique { .. }
+                            )
+                        })
+                        || !super::foreign_key::referencing_fks(executor, table)?.is_empty()
                     {
-                        return Err(OxidbError::NotImplemented {feature:"Changing a key or referenced column type".into()});
+                        return Err(OxidbError::NotImplemented {
+                            feature: "Changing a key or referenced column type".into(),
+                        });
                     }
                     if let Some(expr) = &schema.columns[pos].default_expr {
-                        super::super::parity_types::coerce_and_validate(&kind,eval_default_expr(expr)?,table,&name)?;
+                        super::super::parity_types::coerce_and_validate(
+                            &kind,
+                            eval_default_expr(expr)?,
+                            table,
+                            &name,
+                        )?;
                     }
                     schema.columns[pos].data_type = kind;
-                    let mut rows = scan_table_maps(executor,table)?;
+                    let mut rows = scan_table_maps(executor, table)?;
                     for (key, row) in &mut rows {
-                        validate_row_constraints(executor,table,&schema,row,Some(key))?;
+                        validate_row_constraints(executor, table, &schema, row, Some(key))?;
                     }
-                    for (key,row) in rows {
-                        put_raw_key(executor,key,encode_row_map(row)?)?;
+                    for (key, row) in rows {
+                        put_raw_key(executor, key, encode_row_map(row)?)?;
                     }
                 }
             }
-            save_schema(executor,table,&schema)?;
+            save_schema(executor, table, &schema)?;
         }
         AlterAction::AddColumn(col) => {
             if schema.columns.iter().any(|c| c.name.eq_ignore_ascii_case(&col.name)) {
@@ -155,7 +191,13 @@ pub(super) fn exec_alter_table<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync 
             let single = cols.len() == 1;
             let mut seen = std::collections::HashSet::new();
             for name in &mut cols {
-                let col = schema.columns.iter_mut().find(|col| col.name.eq_ignore_ascii_case(name)).ok_or_else(|| OxidbError::InvalidInput {message:format!("Unknown column '{name}'")})?;
+                let col = schema
+                    .columns
+                    .iter_mut()
+                    .find(|col| col.name.eq_ignore_ascii_case(name))
+                    .ok_or_else(|| OxidbError::InvalidInput {
+                        message: format!("Unknown column '{name}'"),
+                    })?;
                 if !seen.insert(col.name.clone()) {
                     return Err(OxidbError::SqlParsing("Duplicate key column".into()));
                 }
@@ -165,21 +207,21 @@ pub(super) fn exec_alter_table<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync 
                 col.is_unique |= single;
             }
             schema.constraints.push(TableConstraint::PrimaryKey(cols));
-            let rows = scan_table_maps(executor,table)?;
+            let rows = scan_table_maps(executor, table)?;
             let mut keys = std::collections::HashSet::with_capacity(rows.len());
-            for (_,row) in &rows {
-                if !keys.insert(super::row_codec::encode_row_key(table,&schema,row)?) {
+            for (_, row) in &rows {
+                if !keys.insert(super::row_codec::encode_row_key(table, &schema, row)?) {
                     return Err(OxidbError::ConstraintViolation("Duplicate primary key".into()));
                 }
             }
             // Existing cached row locators refer to the old UUID keys.
             executor.index_cache_valid = false;
-            for (old,row) in rows {
-                let new = super::row_codec::encode_row_key(table,&schema,&row)?;
-                delete_raw_key(executor,&old)?;
-                put_raw_key(executor,new,encode_row_map(row)?)?;
+            for (old, row) in rows {
+                let new = super::row_codec::encode_row_key(table, &schema, &row)?;
+                delete_raw_key(executor, &old)?;
+                put_raw_key(executor, new, encode_row_map(row)?)?;
             }
-            save_schema(executor,table,&schema)?;
+            save_schema(executor, table, &schema)?;
         }
         AlterAction::AddConstraint(constraint) => {
             let mut candidate = schema.clone();
@@ -222,7 +264,12 @@ fn save_schema<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
     table: &str,
     schema: &crate::core::types::Schema,
 ) -> Result<(), OxidbError> {
-    super::super::profile_rows::validate_profile_schema_flags(table,&schema.columns,executor.decimal_profile,true)?;
+    super::super::profile_rows::validate_profile_schema_flags(
+        table,
+        &schema.columns,
+        executor.decimal_profile,
+        true,
+    )?;
     let key = super::super::QueryExecutor::<S>::schema_key(table);
     let bytes = serde_json::to_vec(schema).map_err(OxidbError::Json)?;
     put_raw_key(executor, key, bytes)

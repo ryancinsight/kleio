@@ -24,7 +24,8 @@ pub(super) fn list_indexes<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 's
         .map(|id| id.0)
         .collect();
     let snap = executor.transaction_manager.current_active_transaction_id().map_or(0, |id| id.0);
-    let store = executor.store.read().map_err(|e| OxidbError::LockTimeout(format!("store read: {e}")))?;
+    let store =
+        executor.store.read().map_err(|e| OxidbError::LockTimeout(format!("store read: {e}")))?;
     let mut out = Vec::new();
     let mut collect = |key: &[u8], bytes: &[u8]| -> Result<(), OxidbError> {
         if key.starts_with(INDEX_PREFIX.as_bytes()) {
@@ -168,7 +169,9 @@ pub(crate) fn check_unique_secondary_indexes<
     check_unique_with_indexes(executor, table, row, exclude_key, &metas)
 }
 
-pub(crate) fn check_unique_with_indexes<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
+pub(crate) fn check_unique_with_indexes<
+    S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static,
+>(
     executor: &super::super::QueryExecutor<S>,
     table: &str,
     row: &HashMap<Vec<u8>, DataType>,

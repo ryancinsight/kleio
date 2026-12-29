@@ -23,13 +23,26 @@ pub(super) fn exec_create_table<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync
         }
         return Err(OxidbError::AlreadyExists { name: format!("Table '{name}'") });
     }
-    super::super::profile_rows::validate_profile_schema_flags(&name,&columns,executor.decimal_profile,true)?;
-    let primary_count = columns.iter().filter(|c| c.is_primary_key).count() + constraints.iter().filter(|c| matches!(c,TableConstraint::PrimaryKey(_))).count();
+    if let Some((namespace, _)) = name.split_once('.') {
+        if executor.get(&format!("sys:namespace:{namespace}").into_bytes())?.is_none() {
+            return Err(OxidbError::InvalidInput {
+                message: format!("Unknown schema '{namespace}'"),
+            });
+        }
+    }
+    super::super::profile_rows::validate_profile_schema_flags(
+        &name,
+        &columns,
+        executor.decimal_profile,
+        true,
+    )?;
+    let primary_count = columns.iter().filter(|c| c.is_primary_key).count()
+        + constraints.iter().filter(|c| matches!(c, TableConstraint::PrimaryKey(_))).count();
     if primary_count > 1 {
         return Err(OxidbError::ConstraintViolation("Multiple primary keys".into()));
     }
-    if executor.get(format!("sys:view:{}",name.to_ascii_lowercase()).as_bytes())?.is_some() {
-        return Err(OxidbError::AlreadyExists {name});
+    if executor.get(&format!("sys:view:{}", name.to_ascii_lowercase()).into_bytes())?.is_some() {
+        return Err(OxidbError::AlreadyExists { name });
     }
     // Promote table-level PRIMARY KEY cols to non-nullable and mark flag on single PK.
     for c in &constraints {

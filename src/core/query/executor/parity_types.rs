@@ -9,6 +9,9 @@ use crate::core::types::{DataType, JsonValue, OrderedFloat, Schema};
 
 fn decode_hex_blob(text: &str) -> Result<Vec<u8>, OxidbError> {
     let trimmed = text.trim();
+    // Accept both SQL-standard hex strings and the escaped prefix emitted
+    // by clients configured for backslash escapes.
+    let trimmed = trimmed.strip_prefix(r"\\x").map_or(trimmed, |_| &trimmed[1..]);
     let hex_body =
         if let Some(rest) = trimmed.strip_prefix("\\x").or_else(|| trimmed.strip_prefix("\\X")) {
             rest

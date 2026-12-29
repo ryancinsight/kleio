@@ -288,7 +288,9 @@ pub(super) fn similar(text: &str, pattern: &str) -> Result<bool, OxidbError> {
     while let Some(ch) = chars.next() {
         match ch {
             '\\' => {
-                let literal = chars.next().ok_or_else(|| OxidbError::SqlParsing("Trailing SIMILAR escape".into()))?;
+                let literal = chars
+                    .next()
+                    .ok_or_else(|| OxidbError::SqlParsing("Trailing SIMILAR escape".into()))?;
                 if !literal.is_alphanumeric() {
                     translated.push('\\');
                 }

@@ -1,10 +1,10 @@
 //! Entrypoint dispatching DDL (`CREATE TABLE`, `DROP TABLE`, `ALTER TABLE`,
 //! `CREATE/DROP INDEX`) for `v4` and legacy profiles.
 
+use super::super::relational::lexer::Lexeme;
 use super::alter_table::exec_alter_table;
 use super::ddl_ops::{exec_create_table, exec_drop_table};
 use super::ddl_parser::{parse_ddl, DdlStmt};
-use super::super::relational::lexer::Lexeme;
 use super::indexes::{create_secondary_index, drop_secondary_index};
 use crate::core::common::types::TransactionId;
 use crate::core::common::OxidbError;
@@ -14,9 +14,7 @@ use crate::core::storage::engine::traits::KeyValueStore;
 /// Attempt to execute DDL for `v4` or legacy connections.
 ///
 /// Returns `Ok(None)` for `v1`/`v2`/`v3` profiles or statements handled by existing paths.
-pub(crate) fn try_execute_ddl<
-    S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static,
->(
+pub(crate) fn try_execute_ddl<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
     executor: &mut QueryExecutor<S>,
     tokens: &[Lexeme],
 ) -> Result<Option<ExecutionResult>, OxidbError> {
@@ -40,8 +38,23 @@ pub(crate) fn try_execute_ddl<
     }
     run_with_auto_tx(executor, |exec| {
         match stmt {
-            DdlStmt::CreateAs {name,if_not_exists,query} => {
-                super::create_as::create_as(exec,name,if_not_exists,&query)?;
+            DdlStmt::CreateSchema { name, optional } => {
+                if !name.as_bytes().first().is_some_and(u8::is_ascii_alphabetic)
+                    || !name.bytes().all(|b| b.is_ascii_alphanumeric())
+                {
+                    return Err(OxidbError::SqlParsing("Invalid schema identifier".into()));
+                }
+                let key = format!("sys:namespace:{name}").into_bytes();
+                if name.eq_ignore_ascii_case("public") || exec.get(&key)?.is_some() {
+                    if !optional {
+                        return Err(OxidbError::AlreadyExists { name });
+                    }
+                } else {
+                    super::put_raw_key(exec, key, name.into_bytes())?;
+                }
+            }
+            DdlStmt::CreateAs { name, if_not_exists, query } => {
+                super::create_as::create_as(exec, name, if_not_exists, &query)?;
             }
             DdlStmt::CreateTable { name, if_not_exists, columns, constraints } => {
                 exec_create_table(exec, name, if_not_exists, columns, constraints)?;

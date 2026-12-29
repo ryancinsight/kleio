@@ -158,6 +158,9 @@ pub(crate) fn validate_row_constraints<
                     )));
                 }
             }
+            TableConstraint::ForeignKey(fk) if fk.initially_deferred => {
+                executor.deferred_check.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             TableConstraint::ForeignKey(fk) => {
                 check_fk_parent_exists(executor, table, fk, row_map)?;
             }
@@ -259,4 +262,41 @@ pub(super) fn list_all_schemas<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync 
         }
     }
     Ok(schemas)
+}
+
+/// Re-read visible constraints and rows after any savepoint compensation.
+/// A released or rolled-back statement never leaves a stale pending row.
+pub(crate) fn check_deferred<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
+    executor: &super::super::QueryExecutor<S>,
+) -> Result<(), OxidbError> {
+    for (table, schema) in list_all_schemas(executor)? {
+        for constraint in schema.constraints {
+            let TableConstraint::ForeignKey(fk) = constraint else { continue };
+            if !fk.initially_deferred {
+                continue;
+            }
+            let mut parents = HashSet::new();
+            for (_, mut row) in scan_table_maps(executor, &fk.ref_table)? {
+                let key: Vec<_> = fk
+                    .ref_columns
+                    .iter()
+                    .map(|c| row.remove(c.as_bytes()).unwrap_or(DataType::Null))
+                    .collect();
+                parents.insert(key);
+            }
+            for (_, mut row) in scan_table_maps(executor, &table)? {
+                let key: Vec<_> = fk
+                    .columns
+                    .iter()
+                    .map(|c| row.remove(c.as_bytes()).unwrap_or(DataType::Null))
+                    .collect();
+                if !key.contains(&DataType::Null) && !parents.contains(&key) {
+                    return Err(OxidbError::ConstraintViolation(format!(
+                        "Deferred FOREIGN KEY violation on {table}"
+                    )));
+                }
+            }
+        }
+    }
+    Ok(())
 }

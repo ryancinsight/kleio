@@ -379,13 +379,21 @@ impl Connection {
             return Ok(None);
         };
         let result = match first.upper.as_str() {
-            "SELECT" | "WITH" => relational::try_execute_extended_select(&self.executor, &tokens, params)?,
+            "PREPARE" | "EXECUTE" | "DEALLOCATE" | "EXPLAIN"
+                if self.executor.sql_parity_profile =>
+            {
+                Some(relational::execute_control(&mut self.executor, &tokens, params)?)
+            }
+            "SELECT" | "WITH" => {
+                relational::try_execute_extended_select(&self.executor, &tokens, params)?
+            }
             "INSERT" | "UPDATE" | "DELETE" | "TRUNCATE" => {
                 dml::try_execute_extended_dml(&mut self.executor, &tokens, params)?
             }
             "CREATE" | "ALTER" | "DROP" | "REFRESH" => {
                 if let Some(result) = crate::core::query::executor::views::try_execute_view_ddl(
-                    &mut self.executor, &tokens,
+                    &mut self.executor,
+                    &tokens,
                 )? {
                     Some(result)
                 } else {
