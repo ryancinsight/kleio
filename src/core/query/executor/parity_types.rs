@@ -72,9 +72,16 @@ pub(crate) fn coerce_and_validate(
         (ColumnType::Blob, DataType::String(text)) => {
             decode_hex_blob(&text).map(DataType::RawBytes)
         }
+        // The unified expression parser preserves literal scale. Normalize
+        // exactly at assignment, just as the deferred SQL binder does.
         (ColumnType::Decimal(spec), DataType::Decimal(d)) => {
-            spec.validate(d).map_err(|e| mismatch(e.to_string()))?;
-            Ok(DataType::Decimal(d))
+            spec.rescale_exact(d).map(DataType::Decimal).map_err(|e| mismatch(e.to_string()))
+        }
+        (ColumnType::Decimal(spec), DataType::Integer(i)) => {
+            Decimal::from_coefficient(i128::from(i), 0)
+                .and_then(|d| spec.rescale_exact(d))
+                .map(DataType::Decimal)
+                .map_err(|e| mismatch(e.to_string()))
         }
         (ColumnType::Numeric, DataType::Decimal(d)) => Ok(DataType::Decimal(d)),
         (ColumnType::Numeric, DataType::Integer(i)) => Decimal::from_coefficient(i128::from(i), 0)

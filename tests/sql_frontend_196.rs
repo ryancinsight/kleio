@@ -237,3 +237,17 @@ fn transaction_grammar_consumes_one_statement() {
     let nested = format!("SELECT {}1{}", "(".repeat(128), ")".repeat(128));
     assert!(db.execute(&nested).is_err());
 }
+
+#[test]
+fn exact_decimal_assignment_survives_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("scale");
+    let mut db = Connection::open_sql_transactional(&path).unwrap();
+    db.execute("CREATE TABLE amounts (id INTEGER PRIMARY KEY, amt DECIMAL(5,2))").unwrap();
+    db.execute("INSERT INTO amounts VALUES (1,1.0),(2,3),(3,4.500)").unwrap();
+    assert!(db.execute("INSERT INTO amounts VALUES (4,2.001)").is_err());
+    assert!(db.execute("UPDATE amounts SET amt=1000 WHERE id=1").is_err());
+    drop(db);
+    let mut db = Connection::open_sql_transactional(&path).unwrap();
+    run(&mut db, "SELECT amt FROM amounts ORDER BY id", "1.00\n3.00\n4.50");
+}

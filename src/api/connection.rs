@@ -363,10 +363,19 @@ impl Connection {
         sql: &str,
         params: &[Value],
     ) -> Result<Option<QueryResult>, OxidbError> {
-        use crate::core::query::executor::{constraints, dml, relational, savepoints};
+        use crate::core::query::executor::savepoints;
         if savepoints::try_execute_tx_control(&mut self.executor, sql)? {
             return Ok(Some(QueryResult::Success));
         }
+        self.dispatch_statement(sql, params)
+    }
+
+    fn dispatch_statement(
+        &mut self,
+        sql: &str,
+        params: &[Value],
+    ) -> Result<Option<QueryResult>, OxidbError> {
+        use crate::core::query::executor::{constraints, dml, relational};
         if self.executor.physical_authority && !self.executor.sql_parity_profile {
             return Ok(None);
         }
@@ -538,22 +547,29 @@ impl Connection {
     /// # }
     /// ```
     pub fn execute(&mut self, sql: &str) -> Result<QueryResult, OxidbError> {
+        use crate::core::query::executor::savepoints;
         let start = self.start_query_timer();
-        let result = match self.dispatch_parity_sql(sql, &[]) {
-            Ok(Some(qr)) => Ok(qr),
-            Ok(None) => {
-                let command = self.parse_command(sql)?;
-                let exec = self.executor.execute_command(command)?;
-                Ok(Self::execution_result_to_query_result(exec))
-            }
+        let result = match savepoints::try_execute_tx_control(&mut self.executor, sql) {
+            Ok(true) => Ok(QueryResult::Success),
+            Ok(false) => self.execute_statement(sql),
             Err(err) => Err(err),
         };
-        crate::core::query::executor::savepoints::mark_aborted_on_error(
-            &mut self.executor,
-            &result,
-        );
-        self.record_query_metrics(sql, start, &result);
+        if result.is_err() {
+            savepoints::mark_aborted_on_error(&mut self.executor, &result);
+        }
+        if start.is_some() {
+            self.record_query_metrics(sql, start, &result);
+        }
         result
+    }
+
+    #[inline(never)]
+    fn execute_statement(&mut self, sql: &str) -> Result<QueryResult, OxidbError> {
+        if let Some(qr) = self.dispatch_statement(sql, &[])? {
+            return Ok(qr);
+        }
+        let command = self.parse_command(sql)?;
+        self.executor.execute_command(command).map(Self::execution_result_to_query_result)
     }
 
     /// Begin a new transaction.

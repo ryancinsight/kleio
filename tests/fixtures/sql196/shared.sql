@@ -26,3 +26,7 @@ SELECT id FROM snapshotstage ORDER BY id;
 SELECT COUNT(*) FROM staging;
 DROP TABLE staging;
 DROP TABLE snapshotstage;
+
+CREATE TABLE charges (id INTEGER PRIMARY KEY, amount DECIMAL(6,2));
+INSERT INTO charges VALUES (1,7.0),(2,15),(3,1.230);
+SELECT amount FROM charges ORDER BY id;
