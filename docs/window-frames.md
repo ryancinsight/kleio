@@ -24,7 +24,7 @@ Offsets can be literals, parameters or constant arithmetic and casts. ROWS and G
 
 ## Execution cost
 
-After sorting, numeric bounds, row counts and group counts use advancing cursors. Calendar intervals use binary search because month clipping can move an endpoint backwards. Exclusions split a frame into at most three borrowed slices. The frame traversal keeps constant auxiliary state. Keys, partitions and results still consume memory proportional to their sizes.
+After sorting, all three modes use advancing cursors. With calendar intervals, PostgreSQL 17 keeps an already advanced frame boundary even when a later month-end calculation clips to an earlier time on the same day. The temporal fixture pins this behavior. Exclusions split a frame into at most three borrowed slices. The frame traversal keeps constant auxiliary state. Keys, partitions and results still consume memory proportional to their sizes.
 
 For unfiltered, non-distinct integer columns with no exclusion, SUM, COUNT and AVG add and remove values as endpoints advance. COUNT(*) uses slice lengths. Other cases use the existing aggregate evaluator and can scan each frame, so large overlapping frames can still take quadratic time. Moving averages use the same arithmetic as ordinary integer aggregates.
 

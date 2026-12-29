@@ -56,7 +56,7 @@ fn postgres_groups_exclusions_and_nulls() {
 }
 
 #[test]
-fn calendar_offsets_clip_and_can_move_backwards() {
+fn calendar_offsets_clip_without_reopening_a_postgres_frame() {
     check(
         include_str!("fixtures/frames196/temporal.sql"),
         include_str!("fixtures/frames196/temporal.txt"),

@@ -1,4 +1,4 @@
-//! Physical, numeric and group endpoints advance monotonically. GROUPS needs only
+//! Frame endpoints advance monotonically in sorted order. Even GROUPS needs only
 //! two cursors. EXCLUDE splits a borrowed frame into at most three runs.
 
 use super::{cmp_order_val, DataType, OxidbError, PartitionCtx};
@@ -107,34 +107,25 @@ impl Edge {
         }
         let desc = ctx.frame.descending;
         let add = following != desc;
-        if let DataType::Interval(interval) = offset {
-            let limit = interval
-                .shift_micros(instant(current)?, add)
-                .ok_or_else(|| OxidbError::Execution("Calendar RANGE overflow".into()))?;
-            // Month-end clipping can make successive thresholds go backwards.
-            // Locate the boundary independently, without materializing keys.
-            let (mut lo, mut hi) = (0, keys.len());
-            while lo < hi {
-                let mid = lo + (hi - lo) / 2;
-                let candidate = &keys[mid].1[0];
-                let order = if matches!(candidate, DataType::Null) {
-                    cmp_order_val(candidate, current, desc, ctx.frame.nulls)?
-                } else {
-                    let cmp = i128::from(instant(candidate)?).cmp(&limit);
-                    if desc { cmp.reverse() } else { cmp }
-                };
-                if order.is_lt() || (upper && order.is_eq()) {
-                    lo = mid + 1;
-                } else {
-                    hi = mid;
-                }
-            }
-            return Ok(lo);
-        }
         let limit = threshold(current, offset, add)?;
+        // PostgreSQL 17 advances from the previous edge even when month-end
+        // clipping produces an earlier wall-clock threshold. Never re-admit rows.
         while self.row < keys.len() {
             let candidate = &keys[self.row].1[0];
-            let order = cmp_order_val(candidate, &limit, desc, ctx.frame.nulls)?;
+            let order = match &limit {
+                Limit::Key(key) => cmp_order_val(candidate, key, desc, ctx.frame.nulls)?,
+                Limit::Instant(_) if matches!(candidate, DataType::Null) => {
+                    cmp_order_val(candidate, current, desc, ctx.frame.nulls)?
+                }
+                Limit::Instant(t) => {
+                    let cmp = i128::from(instant(candidate)?).cmp(t);
+                    if desc {
+                        cmp.reverse()
+                    } else {
+                        cmp
+                    }
+                }
+            };
             if order.is_gt() || (!upper && order.is_eq()) {
                 break;
             }
@@ -153,7 +144,22 @@ fn instant(value: &DataType) -> Result<i64, OxidbError> {
     }
 }
 
-fn threshold(key: &DataType, offset: &DataType, add: bool) -> Result<DataType, OxidbError> {
+enum Limit {
+    Key(DataType),
+    Instant(i128),
+}
+
+fn threshold(key: &DataType, offset: &DataType, add: bool) -> Result<Limit, OxidbError> {
+    if let DataType::Interval(interval) = offset {
+        return interval
+            .shift_micros(instant(key)?, add)
+            .map(Limit::Instant)
+            .ok_or_else(|| OxidbError::Execution("Calendar RANGE overflow".into()));
+    }
+    numeric_key(key, offset, add).map(Limit::Key)
+}
+
+fn numeric_key(key: &DataType, offset: &DataType, add: bool) -> Result<DataType, OxidbError> {
     use crate::core::common::types::Decimal;
     use crate::core::types::OrderedFloat;
     use DataType::{Float, Integer};

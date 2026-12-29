@@ -23,10 +23,7 @@ impl Moving {
         span: Range<usize>,
         kind: AggKind,
     ) -> Result<DataType, OxidbError> {
-        if span.start < self.span.start || span.end < self.span.end {
-            // Calendar months can clip distinct dates to one day in a shorter month.
-            *self = Self::default();
-        }
+        debug_assert!(span.start >= self.span.start && span.end >= self.span.end);
         let cell = |i: usize| &ctx.rows[ctx.part[i]].cells()[column];
         for i in self.span.start..self.span.end.min(span.start) {
             if let DataType::Integer(value) = cell(i) {
