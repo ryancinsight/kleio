@@ -4,7 +4,7 @@
 
 use super::agg::{eval_single_agg, AggCall};
 use super::ast::{EvalRow, OrderItem, ScalarExpr, WindowFunc, WindowSpec};
-use super::eval::{eval_expr, values_order, ColInfo, EvalCtx};
+use super::eval::{eval_expr, resolve_column_index, values_order, ColInfo, EvalCtx};
 use crate::core::common::OxidbError;
 use crate::core::types::DataType;
 use std::collections::HashMap;
@@ -281,8 +281,19 @@ fn compute_partition(
             }
         }
         WindowFunc::LastValue(expr) => {
+            // A plain column has the same slot for every peer group in this partition.
+            let column = match expr.as_ref() {
+                ScalarExpr::Column { table, name } => {
+                    Some(resolve_column_index(layout, table.as_deref(), name)?)
+                }
+                _ => None,
+            };
             fill_default_frames(matrix, call_idx, pctx, |end| {
-                let ctx = EvalCtx::new(layout, rows[part[end - 1]].cells(), params);
+                let row = rows[part[end - 1]].cells();
+                if let Some(idx) = column {
+                    return Ok(row.get(idx).cloned().unwrap_or(DataType::Null));
+                }
+                let ctx = EvalCtx::new(layout, row, params);
                 let mut cursor = 0;
                 eval_expr(expr, &ctx, &mut cursor)
             })?;
