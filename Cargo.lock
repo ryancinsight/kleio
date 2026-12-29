@@ -160,12 +160,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
-name = "approx"
-version = "0.7.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "28ac12ddbd5e72509982e9f80db596a54bbf212bf464cfffd33a91c19f210c49"
-
-[[package]]
 name = "async-trait"
 version = "0.1.92"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -764,9 +758,9 @@ dependencies = [
 
 [[package]]
 name = "eunomia"
-version = "0.13.15"
+version = "0.13.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "e389f0989e37f1de02f7f484c5a38982b06e81e234f4cc684149a6bfc2ba5aad"
+checksum = "66b927aee7e1ebe3a99fe9de2bce11520de8fe940a06a486f8f7331e01534608"
 dependencies = [
  "bytemuck",
  "libm",
@@ -1405,11 +1399,11 @@ name = "kleio-db"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "approx",
  "async-trait",
  "chrono",
  "consus-compression",
  "criterion",
+ "eunomia",
  "hermes-simd",
  "mnemosyne-memory 0.14.0",
  "moirai-async",
