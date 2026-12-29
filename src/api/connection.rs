@@ -376,9 +376,35 @@ impl Connection {
             Err(_) => return Ok(None),
         };
         let Some(first) = tokens.first() else {
+            if self.executor.sql_parity_profile {
+                return Err(OxidbError::SqlParsing("Expected SQL statement".into()));
+            }
             return Ok(None);
         };
         let result = match first.upper.as_str() {
+            "BEGIN" | "START" | "COMMIT" | "VACUUM" if self.executor.sql_parity_profile => {
+                use crate::core::query::commands::Command;
+                let mut cur = crate::core::query::sql::parser::Cursor::new(&tokens);
+                let cmd = if cur.eat_kw("START") {
+                    cur.expect_kw("TRANSACTION")?;
+                    Command::BeginTransaction
+                } else if cur.eat_kw("VACUUM") {
+                    Command::Vacuum
+                } else {
+                    let begin = cur.eat_kw("BEGIN");
+                    if !begin {
+                        cur.expect_kw("COMMIT")?;
+                    }
+                    let _ = cur.eat_kw("WORK") || cur.eat_kw("TRANSACTION");
+                    if begin {
+                        Command::BeginTransaction
+                    } else {
+                        Command::CommitTransaction
+                    }
+                };
+                cur.finish()?;
+                Some(self.executor.execute_command(cmd)?)
+            }
             "PREPARE" | "EXECUTE" | "DEALLOCATE" | "EXPLAIN"
                 if self.executor.sql_parity_profile =>
             {
@@ -414,6 +440,11 @@ impl Connection {
             }
             _ => None,
         };
+        // The v4 SQL grammar owns the complete statement. Never retry a
+        // rejected or unrecognized production through the compatibility AST.
+        if result.is_none() && self.executor.sql_parity_profile {
+            return Err(OxidbError::SqlParsing("Unsupported SQL statement".into()));
+        }
         Ok(result.map(Self::execution_result_to_query_result))
     }
 
@@ -534,7 +565,7 @@ impl Connection {
     /// - The transaction manager fails to initialize the transaction
     /// - WAL logging fails during transaction start
     pub fn begin_transaction(&mut self) -> Result<(), OxidbError> {
-        let command = parse_query("BEGIN")?;
+        let command = crate::core::query::commands::Command::BeginTransaction;
         self.executor.execute_command(command)?;
         Ok(())
     }
@@ -550,7 +581,7 @@ impl Connection {
     /// - Data persistence to disk fails
     /// - Transaction state consistency cannot be maintained
     pub fn commit(&mut self) -> Result<(), OxidbError> {
-        let command = parse_query("COMMIT")?;
+        let command = crate::core::query::commands::Command::CommitTransaction;
         self.executor.execute_command(command)?;
         Ok(())
     }
@@ -565,7 +596,7 @@ impl Connection {
     /// - WAL recovery encounters corrupted entries
     /// - Lock release fails during rollback cleanup
     pub fn rollback(&mut self) -> Result<(), OxidbError> {
-        let command = parse_query("ROLLBACK")?;
+        let command = crate::core::query::commands::Command::RollbackTransaction;
         self.executor.execute_command(command)?;
         Ok(())
     }

@@ -6,3 +6,4 @@ CREATE TRIGGER collectscore AFTER INSERT ON detail FOR EACH ROW INSERT INTO trac
 INSERT INTO detail VALUES (14,2,30),(15,1,NULL);
 SELECT item,val FROM tracking ORDER BY item;
 DROP TRIGGER collectscore;
+DELETE FROM detail WHERE item>=14;

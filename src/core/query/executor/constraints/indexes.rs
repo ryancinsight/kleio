@@ -6,8 +6,7 @@ use crate::core::common::OxidbError;
 use crate::core::storage::engine::traits::KeyValueStore;
 use crate::core::types::constraints::IndexMeta;
 use crate::core::types::{DataType, Schema};
-use std::collections::HashMap;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub(super) const INDEX_PREFIX: &str = "sys:index:";
 

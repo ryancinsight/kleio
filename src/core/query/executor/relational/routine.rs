@@ -82,7 +82,12 @@ pub(super) fn compile(bytes: &[u8]) -> Result<Definition, OxidbError> {
         cur.parse_expr()?
     };
     cur.finish()?;
-    if super::agg::expr_has_agg(&body) || super::subquery::expr_has_subquery(&body) {
+    let mut windows = Vec::new();
+    super::window::collect_window_calls(&body, &mut windows);
+    if !windows.is_empty()
+        || super::agg::expr_has_agg(&body)
+        || super::subquery::expr_has_subquery(&body)
+    {
         return Err(OxidbError::SqlParsing("Expected scalar function body".into()));
     }
     Ok(Definition { layout, inputs, output, body })

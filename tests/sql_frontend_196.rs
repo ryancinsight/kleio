@@ -209,3 +209,31 @@ fn routines_and_triggers_reopen_and_roll_back() {
     db.execute("DROP FUNCTION twice").unwrap();
     assert!(db.execute("SELECT twice(4)").is_err());
 }
+
+#[test]
+fn transaction_grammar_consumes_one_statement() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Connection::open_sql_transactional(dir.path().join("grammar")).unwrap();
+    db.execute("START TRANSACTION").unwrap();
+    db.execute("SAVEPOINT checkpoint").unwrap();
+    for sql in [
+        "COMMIT; SELECT 1",
+        "RELEASE checkpoint; COMMIT",
+        "ROLLBACK TO checkpoint trailing",
+        "ROLLBACK; COMMIT",
+    ] {
+        assert!(db.execute(sql).is_err(), "{sql}");
+        db.execute("ROLLBACK TO checkpoint").unwrap();
+    }
+    db.execute("ROLLBACK WORK").unwrap();
+    for sql in [
+        "CREATE TABLE demo (k INTEGER DEFAULT 0 garbage)",
+        "CREATE TABLE demo (k VARCHAR(4294967297))",
+        "CREATE TABLE demo (k INTEGER, K TEXT)",
+        "CREATE TABLE demo (k INTEGER PRIMARY KEY NULL)",
+    ] {
+        assert!(db.execute(sql).is_err(), "{sql}");
+    }
+    let nested = format!("SELECT {}1{}", "(".repeat(128), ")".repeat(128));
+    assert!(db.execute(&nested).is_err());
+}

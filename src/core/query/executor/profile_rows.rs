@@ -69,7 +69,9 @@ pub(crate) fn validate_profile_schema_flags(
     if allow_parity {
         let mut seen = HashSet::new();
         let bad = columns.iter().any(|col| {
-            !identifier(&col.name) || !seen.insert(&col.name) || !type_allowed(&col.data_type)
+            !identifier(&col.name)
+                || !seen.insert(col.name.to_ascii_lowercase())
+                || !type_allowed(&col.data_type)
         });
         if bad || columns.is_empty() {
             return Err(OxidbError::NotImplemented {

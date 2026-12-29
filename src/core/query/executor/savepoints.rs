@@ -173,7 +173,7 @@ fn parse_tx_control(sql: &str) -> Result<Option<TxControl>, OxidbError> {
 /// Intercept savepoint statements and enforce `25P02` aborted-transaction blocking.
 ///
 /// True means the statement completed successfully. False delegates to
-/// the ordinary execution path, including for a full transaction rollback.
+/// the ordinary execution path, including full rollback on older profiles.
 pub(crate) fn try_execute_tx_control<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
     executor: &mut QueryExecutor<S>,
     sql: &str,
@@ -205,6 +205,9 @@ pub(crate) fn try_execute_tx_control<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send +
         }
     }
     match parse_tx_control(sql)? {
+        Some(TxControl::PlainRollback) if executor.sql_parity_profile => {
+            executor.execute_command(crate::core::query::commands::Command::RollbackTransaction)?;
+        }
         Some(TxControl::PlainRollback) => return Ok(false),
         Some(TxControl::RollbackTo(name)) => rollback_to_savepoint(executor, &name)?,
         _ if executor.tx_aborted => return Err(aborted_tx_error()),

@@ -405,6 +405,18 @@ impl Cursor<'_> {
                 break;
             }
         }
+        if is_primary_key && is_nullable {
+            return Err(OxidbError::SqlParsing("PRIMARY KEY cannot be nullable".into()));
+        }
+        if let Some(sql) = &default_expr {
+            let tokens = super::super::relational::lexer::tokenize(sql)?;
+            let mut cur = Cursor::new(&tokens);
+            cur.parse_expr()?;
+            cur.finish()?;
+            if cur.saw_dollar || cur.saw_question {
+                return Err(OxidbError::SqlParsing("DEFAULT cannot have parameters".into()));
+            }
+        }
         Ok((
             ColumnDef {
                 name,

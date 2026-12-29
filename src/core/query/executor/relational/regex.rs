@@ -36,7 +36,9 @@ pub(super) fn regex_match(
                 return Err(OxidbError::SqlParsing("Regex nesting limit exceeded".into()));
             }
         } else if ch == ')' {
-            depth = depth.saturating_sub(1);
+            depth = depth
+                .checked_sub(1)
+                .ok_or_else(|| OxidbError::SqlParsing("Unmatched regex delimiter".into()))?;
         }
     }
     let mut cursor = 0;

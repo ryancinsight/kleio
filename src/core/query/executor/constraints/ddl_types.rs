@@ -27,7 +27,11 @@ impl Cursor<'_> {
                     };
                     self.pos += 1;
                     self.expect_tok(&Tok::RParen, "')'")?;
-                    ColumnType::Varchar(*n as u32)
+                    ColumnType::Varchar(
+                        u32::try_from(*n).ok().filter(|size| *size > 0).ok_or_else(|| {
+                            OxidbError::SqlParsing("VARCHAR length out of range".into())
+                        })?,
+                    )
                 } else {
                     ColumnType::Text
                 };
