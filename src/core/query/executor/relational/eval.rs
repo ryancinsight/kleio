@@ -61,21 +61,16 @@ pub(super) fn resolve_column_index(
     table: Option<&str>,
     name: &str,
 ) -> Result<usize, OxidbError> {
-    let matches: Vec<usize> = layout
-        .iter()
-        .enumerate()
-        .filter(|(_, c)| {
-            c.name.eq_ignore_ascii_case(name)
-                && match table {
-                    Some(t) => c.table.as_deref().is_some_and(|ct| ct.eq_ignore_ascii_case(t)),
-                    None => true,
-                }
-        })
-        .map(|(idx, _)| idx)
-        .collect();
-    match matches.as_slice() {
-        [idx] => Ok(*idx),
-        [] => {
+    let mut matches = layout.iter().enumerate().filter(|(_, c)| {
+        c.name.eq_ignore_ascii_case(name)
+            && match table {
+                Some(t) => c.table.as_deref().is_some_and(|ct| ct.eq_ignore_ascii_case(t)),
+                None => true,
+            }
+    });
+    match (matches.next(), matches.next()) {
+        (Some((idx, _)), None) => Ok(idx),
+        (None, _) => {
             let label = table.map_or_else(|| name.to_owned(), |t| format!("{t}.{name}"));
             Err(OxidbError::InvalidInput { message: format!("Column '{label}' not found") })
         }

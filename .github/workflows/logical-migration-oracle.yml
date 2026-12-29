@@ -11,6 +11,8 @@ on:
       - "examples/vendor_logical_import.rs"
       - "tests/fixtures/logical-migration/v1/**"
       - "tests/fixtures/savepoint-205/**"
+      - "tests/fixtures/window209/**"
+      - "tests/window_209*.rs"
       - ".github/workflows/logical-migration-oracle.yml"
   pull_request:
     paths:
@@ -21,12 +23,30 @@ on:
       - "examples/vendor_logical_import.rs"
       - "tests/fixtures/logical-migration/v1/**"
       - "tests/fixtures/savepoint-205/**"
+      - "tests/fixtures/window209/**"
+      - "tests/window_209*.rs"
       - ".github/workflows/logical-migration-oracle.yml"
 
 permissions:
   contents: read
 
 jobs:
+  window-cost:
+    name: LAST_VALUE native regressions and release cost
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - name: Check default frames and allocation scaling
+        run: |
+          git rev-parse HEAD
+          cargo test --locked --release -p kleio-db --lib frame_tests::
+          cargo test --locked --release -p kleio-db --test window_209 --test sql_wave2_parity_196
+          cargo test --locked --release -p kleio-db --test window_209_cost -- --ignored --nocapture --test-threads=1
+
   source-oracle:
     name: Typed source snapshot (${{ matrix.vendor }})
     runs-on: ubuntu-24.04
@@ -85,6 +105,13 @@ jobs:
           done
           if [[ "$ready" != true ]]; then docker logs "$DATABASE"; exit 1; fi
           printf 'SELECT VERSION();\n' | "${client[@]}"
+          window_fixture=../../window209
+          if [[ "$VENDOR" == postgresql ]]; then
+            "${client[@]}" -A -t -F ' ' -P null=NULL < "$window_fixture/queries.sql" > window209.txt
+          else
+            "${client[@]}" < "$window_fixture/queries.sql" | tr '\t' ' ' > window209.txt
+          fi
+          diff -u "$window_fixture/expected.txt" window209.txt
           if [[ "$VENDOR" == postgresql ]]; then
             fixture=../../savepoint-205
             "${client[@]}" -A -t -F $'\t' < "$fixture/trace.sql" > savepoints.tsv
@@ -100,9 +127,11 @@ jobs:
           python3 verify.py projection.tsv
           if [[ "$VENDOR" == postgresql ]]; then
             source_version=$(printf 'SHOW server_version;\n' | "${client[@]}" -A -t)
+            [[ "$source_version" == 17.* ]]
             source_namespace=public
           else
             source_version=$(printf 'SELECT VERSION();\n' | "${client[@]}")
+            [[ "$source_version" == 11.4.*MariaDB* ]]
             source_namespace=kleio_migration
           fi
           SOURCE_VERSION="$source_version" SOURCE_NAMESPACE="$source_namespace" python3 - <<'PY'
