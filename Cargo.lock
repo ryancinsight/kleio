@@ -512,24 +512,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "456f9fa3aa759881ca9fa96f6baf4d48b92a11e496e9f949618577e31ecd4139"
 dependencies = [
  "byteorder",
- "consus-core 0.5.0",
-]
-
-[[package]]
-name = "consus-core"
-version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bbfdf79c009f4d1519e9a7b1525df1b7b69e395fff2ec492a3d5996b9246d98c"
-dependencies = [
- "byteorder",
- "smallvec",
- "zerocopy",
+ "consus-core",
 ]
 
 [[package]]
 name = "consus-core"
 version = "0.5.2"
-source = "git+https://github.com/ryancinsight/consus?rev=ffa17661f84660715c99f268f0ecf4448a2ded27#ffa17661f84660715c99f268f0ecf4448a2ded27"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "2a2f30cf51bab9f30082a17dd17521f8abb9b40ae4e354872b18238ccd6c5a11"
 dependencies = [
  "byteorder",
  "smallvec",
@@ -539,9 +529,10 @@ dependencies = [
 [[package]]
 name = "consus-io"
 version = "0.5.4"
-source = "git+https://github.com/ryancinsight/consus?rev=ffa17661f84660715c99f268f0ecf4448a2ded27#ffa17661f84660715c99f268f0ecf4448a2ded27"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6f0c722378aee9b1fbca0132dc5f1f839087f48d2140ffe46d7bda825e3924c1"
 dependencies = [
- "consus-core 0.5.2",
+ "consus-core",
  "rustix",
  "same-file",
  "sha2 0.10.9",
