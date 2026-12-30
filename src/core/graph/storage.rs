@@ -717,8 +717,9 @@ impl PersistentGraphStore {
 
     #[cfg(any(unix, windows))]
     fn save_to_disk(&self) -> Result<(), OxidbError> {
-        // Ensure parent directory exists
-        if let Some(parent) = self.storage_path.parent() {
+        // Only first publication may create directories. A missing parent
+        // on replacement is an error and must stay missing for recovery.
+        if let Some(parent) = self.storage_path.parent().filter(|_| !self.published) {
             std::fs::create_dir_all(parent).map_err(|e| {
                 OxidbError::Storage(format!("Failed to create storage directory: {}", e))
             })?;
@@ -1211,6 +1212,29 @@ mod tests {
         }
     }
 
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn persistent_missing_parent_does_not_recreate_a_published_graph() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("graphs");
+        let saved = dir.path().join("moved");
+        let path = parent.join("data.db");
+        let mut store = PersistentGraphStore::new(&path).unwrap();
+        store.add_node(GraphData::new("original".into())).unwrap();
+        store.flush().unwrap();
+        let bytes = std::fs::read(&path).unwrap();
+        let id = store.add_node(GraphData::new("pending".into())).unwrap();
+        std::fs::rename(&parent, &saved).unwrap();
+        assert!(store.flush().is_err());
+        assert!(store.is_dirty());
+        assert!(!parent.try_exists().unwrap());
+        assert_eq!(std::fs::read(saved.join("data.db")).unwrap(), bytes);
+        std::fs::rename(&saved, &parent).unwrap();
+        store.flush().unwrap();
+        assert!(!store.is_dirty());
+        assert!(PersistentGraphStore::new(&path).unwrap().get_node(id).unwrap().is_some());
+    }
+
     #[cfg(unix)]
     #[test]
     fn persistent_rejects_live_link_on_open_and_flush_and_preserves_mode() {
@@ -1254,15 +1278,15 @@ mod tests {
 $ErrorActionPreference = 'Stop'
 $p = $env:GRAPH_FIXTURE
 if ($env:PROTECT -eq 'yes') {
-  $a = Get-Acl -LiteralPath $p
+  $a = [IO.File]::GetAccessControl($p)
   $a.SetAccessRuleProtection($true,$false)
   $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
   $a.SetAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl','Allow'))
-  Set-Acl -LiteralPath $p -AclObject $a
+  [IO.File]::SetAccessControl($p,$a)
 }
-$a = Get-Acl -LiteralPath $p
+$a = [IO.File]::GetAccessControl($p)
 if (!$a.AreAccessRulesProtected -or $a.Access.Count -ne 1 -or $a.Access[0].IsInherited) { throw 'ACL widened' }
-$a.Sddl
+$a.GetSecurityDescriptorSddlForm([Security.AccessControl.AccessControlSections]::Access -bor [Security.AccessControl.AccessControlSections]::Owner -bor [Security.AccessControl.AccessControlSections]::Group)
 "#]).output().unwrap();
             assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
             out.stdout

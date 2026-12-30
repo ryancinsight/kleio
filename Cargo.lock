@@ -529,7 +529,7 @@ dependencies = [
 [[package]]
 name = "consus-core"
 version = "0.5.2"
-source = "git+https://github.com/ryancinsight/consus?rev=178491b5cfc93de82aeda4429b81ee44da0671a7#178491b5cfc93de82aeda4429b81ee44da0671a7"
+source = "git+https://github.com/ryancinsight/consus?rev=ffa17661f84660715c99f268f0ecf4448a2ded27#ffa17661f84660715c99f268f0ecf4448a2ded27"
 dependencies = [
  "byteorder",
  "smallvec",
@@ -539,7 +539,7 @@ dependencies = [
 [[package]]
 name = "consus-io"
 version = "0.5.4"
-source = "git+https://github.com/ryancinsight/consus?rev=178491b5cfc93de82aeda4429b81ee44da0671a7#178491b5cfc93de82aeda4429b81ee44da0671a7"
+source = "git+https://github.com/ryancinsight/consus?rev=ffa17661f84660715c99f268f0ecf4448a2ded27#ffa17661f84660715c99f268f0ecf4448a2ded27"
 dependencies = [
  "consus-core 0.5.2",
  "rustix",
