@@ -1,0 +1,51 @@
+name: Graph flush release comparison
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - "src/core/graph/**"
+      - "tests/graph_flush_*.rs"
+      - ".github/workflows/graph-cost.yml"
+      - "Cargo.lock"
+      - "Cargo.toml"
+
+permissions:
+  contents: read
+
+jobs:
+  compare:
+    name: Graph flush (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 50
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-15, windows-2022]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: candidate
+          persist-credentials: false
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: control
+          persist-credentials: false
+      - name: Install the pinned Rust toolchain
+        working-directory: candidate
+        run: rustup toolchain install
+      - name: Compare the same synthetic fixtures on both revisions
+        shell: bash
+        run: |
+          cp candidate/tests/graph_flush_runtime.rs control/tests/
+          for tree in control candidate; do
+            (cd "$tree" && cargo test --locked --release --test graph_flush_runtime --no-run)
+          done
+          for tree in control candidate candidate control; do
+            echo "Measuring $tree"
+            (cd "$tree" && cargo test --locked --release --test graph_flush_runtime -- --ignored --nocapture)
+          done
+      - name: Bound graph heap requests
+        working-directory: candidate
+        run: cargo test --locked --release --test graph_flush_allocation -- --nocapture

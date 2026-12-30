@@ -507,9 +507,9 @@ checksum = "8f7f11958434c85b6efac08f8299dc08bd263184ce080232e2168940cda4368e"
 
 [[package]]
 name = "consus-compression"
-version = "0.5.0"
+version = "0.6.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "456f9fa3aa759881ca9fa96f6baf4d48b92a11e496e9f949618577e31ecd4139"
+checksum = "0507785fa8bec855bdc4d191dfb2b0b0ed3a98b0edd06687f379314819e16636"
 dependencies = [
  "byteorder",
  "consus-core",
@@ -517,13 +517,27 @@ dependencies = [
 
 [[package]]
 name = "consus-core"
-version = "0.5.0"
+version = "0.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bbfdf79c009f4d1519e9a7b1525df1b7b69e395fff2ec492a3d5996b9246d98c"
+checksum = "2a2f30cf51bab9f30082a17dd17521f8abb9b40ae4e354872b18238ccd6c5a11"
 dependencies = [
  "byteorder",
  "smallvec",
  "zerocopy",
+]
+
+[[package]]
+name = "consus-io"
+version = "0.5.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6f0c722378aee9b1fbca0132dc5f1f839087f48d2140ffe46d7bda825e3924c1"
+dependencies = [
+ "consus-core",
+ "rustix",
+ "same-file",
+ "sha2 0.10.9",
+ "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1411,6 +1425,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "consus-compression",
+ "consus-io",
  "criterion",
  "eunomia 0.14.1",
  "hermes-simd",
