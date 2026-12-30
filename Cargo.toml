@@ -19,7 +19,7 @@ crate-type = ["lib", "cdylib"]
 # anything else only an example or a test uses, under [dev-dependencies].
 [dependencies]
 async-trait = "0.1.92"
-consus-compression = { version = "0.5.0", default-features = false }
+consus-compression = { version = "0.6.2", default-features = false }
 hermes-simd = { version = "0.13.0", default-features = false, features = ["std"] }
 moirai-async = { version = "0.14.0", default-features = false, features = ["io", "timers"] }
 moirai-crypto = { version = "0.13.0", default-features = false }
