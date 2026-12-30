@@ -512,7 +512,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "456f9fa3aa759881ca9fa96f6baf4d48b92a11e496e9f949618577e31ecd4139"
 dependencies = [
  "byteorder",
- "consus-core",
+ "consus-core 0.5.0",
 ]
 
 [[package]]
@@ -524,6 +524,29 @@ dependencies = [
  "byteorder",
  "smallvec",
  "zerocopy",
+]
+
+[[package]]
+name = "consus-core"
+version = "0.5.2"
+source = "git+https://github.com/ryancinsight/consus?rev=178491b5cfc93de82aeda4429b81ee44da0671a7#178491b5cfc93de82aeda4429b81ee44da0671a7"
+dependencies = [
+ "byteorder",
+ "smallvec",
+ "zerocopy",
+]
+
+[[package]]
+name = "consus-io"
+version = "0.5.4"
+source = "git+https://github.com/ryancinsight/consus?rev=178491b5cfc93de82aeda4429b81ee44da0671a7#178491b5cfc93de82aeda4429b81ee44da0671a7"
+dependencies = [
+ "consus-core 0.5.2",
+ "rustix",
+ "same-file",
+ "sha2 0.10.9",
+ "tempfile",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -1411,6 +1434,7 @@ dependencies = [
  "async-trait",
  "chrono",
  "consus-compression",
+ "consus-io",
  "criterion",
  "eunomia 0.14.1",
  "hermes-simd",

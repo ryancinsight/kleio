@@ -13,11 +13,23 @@ use std::path::Path;
 
 /// Serializable representation of graph data for persistent storage
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct SerializedGraphData {
-    nodes: Vec<Node>,
-    edges: Vec<Edge>,
+struct SerializedGraphData<N = Vec<Node>, E = Vec<Edge>> {
+    nodes: N,
+    edges: E,
     next_node_id: NodeId,
     next_edge_id: EdgeId,
+}
+
+// Keep the original JSON arrays and field order, borrowing each record for
+// just one serializer call. Hash table iteration order remains unspecified.
+#[cfg(any(unix, windows))]
+struct Records<'a, K, V>(&'a HashMap<K, V>);
+
+#[cfg(any(unix, windows))]
+impl<K, V: Serialize> Serialize for Records<'_, K, V> {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_seq(self.0.values())
+    }
 }
 
 /// Graph storage trait for abstraction (Dependency Inversion Principle)
@@ -561,10 +573,14 @@ impl GraphTransaction for InMemoryGraphStore {
 
 impl GraphStore for InMemoryGraphStore {}
 
-/// Persistent graph storage implementation with efficient disk persistence
+/// Single-writer graph storage in a trusted, stable local directory.
+/// Flush publishes a complete snapshot with process-interruption protection.
+/// It does not request durable sync or provide concurrent edit isolation.
+/// Existing files must support Consus protected replacement.
 #[derive(Debug)]
 pub struct PersistentGraphStore {
     storage_path: std::path::PathBuf,
+    published: bool,
     memory_store: InMemoryGraphStore,
     dirty: bool, // Track if data has been modified since last save
     auto_flush_threshold: Option<usize>, // Optional: auto-flush after N operations
@@ -583,6 +599,7 @@ impl PersistentGraphStore {
 
         let mut store = Self {
             storage_path,
+            published: false,
             memory_store,
             dirty: false,
             auto_flush_threshold: None,
@@ -604,6 +621,7 @@ impl PersistentGraphStore {
     pub fn flush(&mut self) -> Result<(), OxidbError> {
         if self.dirty {
             self.save_to_disk()?;
+            self.published = true;
             self.dirty = false;
         }
         Ok(())
@@ -633,7 +651,16 @@ impl PersistentGraphStore {
 
     /// Load graph data from disk
     fn load_from_disk(&mut self) -> Result<(), OxidbError> {
-        let data = match std::fs::read(&self.storage_path) {
+        #[cfg(any(unix, windows))]
+        let read = consus_io::staged::open_regular(&self.storage_path).and_then(|mut file| {
+            use std::io::Read;
+            let mut bytes = Vec::new();
+            file.read_to_end(&mut bytes)?;
+            Ok(bytes)
+        });
+        #[cfg(not(any(unix, windows)))]
+        let read = std::fs::read(&self.storage_path);
+        let data = match read {
             Ok(data) => data,
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 // A dangling symlink is an existing path, not an empty store.
@@ -679,10 +706,16 @@ impl PersistentGraphStore {
         self.memory_store.next_edge_id = serialized_data.next_edge_id;
 
         self.dirty = false;
+        self.published = true;
         Ok(())
     }
 
-    /// Save graph data to disk
+    #[cfg(not(any(unix, windows)))]
+    fn save_to_disk(&self) -> Result<(), OxidbError> {
+        Err(OxidbError::Storage("Staged graph publication is unavailable on this target".into()))
+    }
+
+    #[cfg(any(unix, windows))]
     fn save_to_disk(&self) -> Result<(), OxidbError> {
         // Ensure parent directory exists
         if let Some(parent) = self.storage_path.parent() {
@@ -691,26 +724,38 @@ impl PersistentGraphStore {
             })?;
         }
 
-        // Serialize the graph data
-        let serialized_data = SerializedGraphData {
-            nodes: self.memory_store.nodes.values().cloned().collect(),
-            edges: self.memory_store.edges.values().cloned().collect(),
+        use consus_io::staged::{Mode, StagedWrite};
+        use std::io::{BufWriter, Write};
+
+        let mut stage = if self.published {
+            StagedWrite::replace_preserving(&self.storage_path)
+        } else {
+            StagedWrite::new(&self.storage_path, Mode::Create)
+        }
+        .map_err(|e| OxidbError::Storage(format!("Failed to stage graph storage: {e}")))?;
+
+        let snapshot = SerializedGraphData {
+            nodes: Records(&self.memory_store.nodes),
+            edges: Records(&self.memory_store.edges),
             next_node_id: self.memory_store.next_node_id,
             next_edge_id: self.memory_store.next_edge_id,
         };
-
-        let data = serde_json::to_vec(&serialized_data)
-            .map_err(|e| OxidbError::Storage(format!("Failed to serialize graph data: {}", e)))?;
-
-        // Write data atomically using temporary file
-        let temp_path = self.storage_path.with_extension("tmp");
-        std::fs::write(&temp_path, &data)
-            .map_err(|e| OxidbError::Storage(format!("Failed to write temporary file: {}", e)))?;
-
-        std::fs::rename(&temp_path, &self.storage_path)
-            .map_err(|e| OxidbError::Storage(format!("Failed to rename temporary file: {}", e)))?;
-
-        Ok(())
+        {
+            // Avoid charging a full 32 KiB buffer for small snapshots. This
+            // is a sizing hint only. Oversized records still stream normally.
+            let records =
+                self.memory_store.nodes.len().saturating_add(self.memory_store.edges.len());
+            let capacity = records.saturating_mul(256).clamp(1024, 32 * 1024);
+            let mut writer = BufWriter::with_capacity(capacity, stage.stream());
+            serde_json::to_writer(&mut writer, &snapshot)
+                .map_err(|e| OxidbError::Storage(format!("Failed to serialize graph data: {e}")))?;
+            writer
+                .flush()
+                .map_err(|e| OxidbError::Storage(format!("Failed to flush graph data: {e}")))?;
+        }
+        stage
+            .commit_visible()
+            .map_err(|e| OxidbError::Storage(format!("Failed to publish graph data: {e}")))
     }
 }
 
@@ -825,7 +870,7 @@ impl GraphTransaction for PersistentGraphStore {
     fn commit_transaction(&mut self) -> Result<(), OxidbError> {
         let result = self.memory_store.commit_transaction();
         if result.is_ok() {
-            // Always flush to disk on transaction commit for ACID compliance
+            // Publish the in-memory commit. Failed publication remains retryable.
             self.dirty = true; // Ensure we persist even if no operations were marked dirty
             self.flush()?; // Propagate any disk errors to caller
         }
@@ -1079,5 +1124,153 @@ mod tests {
             Err(OxidbError::Storage(message)) if message.starts_with("Failed to read graph storage:")
         ));
         assert_eq!(std::fs::read_link(&path).unwrap(), target);
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn persistent_stream_retains_encoding_siblings_and_ids() {
+        for filename in ["graph.db", "graph.tmp"] {
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join(filename);
+            let sibling =
+                dir.path().join(if filename == "graph.db" { "graph.tmp" } else { "graph.db" });
+            std::fs::write(&sibling, b"unrelated").unwrap();
+            let mut store = PersistentGraphStore::new(&path).unwrap();
+            let from = store
+                .add_node(
+                    GraphData::new("α".into())
+                        .with_property("quote".into(), Value::Text("line\n\"\\雪".repeat(8192))),
+                )
+                .unwrap();
+            store.flush().unwrap();
+            let to = store.add_node(GraphData::new("to".into())).unwrap();
+            let edge = store
+                .add_edge(
+                    from,
+                    to,
+                    Relationship::new("visits".into()),
+                    Some(GraphData::new("data".into())),
+                )
+                .unwrap();
+            // Compute the old representation from the very same map iteration.
+            let inner = &store.memory_store;
+            let legacy: SerializedGraphData = SerializedGraphData {
+                nodes: inner.nodes.values().cloned().collect(),
+                edges: inner.edges.values().cloned().collect(),
+                next_node_id: inner.next_node_id,
+                next_edge_id: inner.next_edge_id,
+            };
+            let expected = serde_json::to_vec(&legacy).unwrap();
+            store.flush().unwrap();
+            assert_eq!(std::fs::read(&path).unwrap(), expected);
+            assert_eq!(std::fs::read(&sibling).unwrap(), b"unrelated");
+            assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
+            let mut reopened = PersistentGraphStore::new(&path).unwrap();
+            assert_eq!(reopened.get_edge(edge).unwrap(), store.get_edge(edge).unwrap());
+            assert_eq!(reopened.get_node(from).unwrap(), store.get_node(from).unwrap());
+            assert_eq!(
+                reopened.add_node(GraphData::new("next".into())).unwrap(),
+                legacy.next_node_id
+            );
+            assert_eq!(
+                reopened.add_edge(to, from, Relationship::new("return".into()), None).unwrap(),
+                legacy.next_edge_id
+            );
+            reopened.flush().unwrap();
+        }
+    }
+
+    #[cfg(any(unix, windows))]
+    #[test]
+    fn persistent_late_create_and_locked_replace_retry() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("data.tmp");
+        let mut store = PersistentGraphStore::new(&path).unwrap();
+        let first = store.add_node(GraphData::new("one".into())).unwrap();
+        std::fs::write(&path, b"winner").unwrap();
+        assert!(store.flush().is_err());
+        assert!(store.is_dirty());
+        assert_eq!(std::fs::read(&path).unwrap(), b"winner");
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        std::fs::remove_file(&path).unwrap();
+        store.flush().unwrap();
+        let old = std::fs::read(&path).unwrap();
+        let lock = std::fs::File::open(&path).unwrap();
+        lock.try_lock().unwrap();
+        let second = store.add_node(GraphData::new("two".into())).unwrap();
+        assert!(store.flush().is_err());
+        assert!(store.is_dirty());
+        drop(lock);
+        assert_eq!(std::fs::read(&path).unwrap(), old);
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 1);
+        store.flush().unwrap();
+        assert!(!store.is_dirty());
+        let reopened = PersistentGraphStore::new(&path).unwrap();
+        for id in [first, second] {
+            assert_eq!(reopened.get_node(id).unwrap(), store.get_node(id).unwrap());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persistent_rejects_live_link_on_open_and_flush_and_preserves_mode() {
+        use std::os::unix::fs::{symlink, PermissionsExt};
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("graph.tmp");
+        let actual = dir.path().join("real");
+        let mut store = PersistentGraphStore::new(&path).unwrap();
+        store.add_node(GraphData::new("one".into())).unwrap();
+        store.flush().unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::rename(&path, &actual).unwrap();
+        let bytes = std::fs::read(&actual).unwrap();
+        symlink(&actual, &path).unwrap();
+        assert!(PersistentGraphStore::new(&path).is_err());
+        let id = store.add_node(GraphData::new("two".into())).unwrap();
+        assert!(store.flush().is_err());
+        assert!(store.is_dirty());
+        assert_eq!(std::fs::read_link(&path).unwrap(), actual);
+        assert_eq!(std::fs::read(&actual).unwrap(), bytes);
+        std::fs::remove_file(&path).unwrap();
+        std::fs::rename(&actual, &path).unwrap();
+        store.flush().unwrap();
+        assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o7777, 0o600);
+        assert!(PersistentGraphStore::new(&path).unwrap().get_node(id).unwrap().is_some());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn persistent_tmp_retains_protected_windows_acl() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("graph.tmp");
+        let mut store = PersistentGraphStore::new(&path).unwrap();
+        store.add_node(GraphData::new("first".into())).unwrap();
+        store.flush().unwrap();
+        let acl = |protect: bool| {
+            let out = std::process::Command::new("powershell.exe")
+                .env("GRAPH_FIXTURE",&path)
+                .env("PROTECT",if protect {"yes"} else {"no"})
+                .args(["-NoProfile","-NonInteractive","-Command",r#"
+$ErrorActionPreference = 'Stop'
+$p = $env:GRAPH_FIXTURE
+if ($env:PROTECT -eq 'yes') {
+  $a = Get-Acl -LiteralPath $p
+  $a.SetAccessRuleProtection($true,$false)
+  $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User
+  $a.SetAccessRule([Security.AccessControl.FileSystemAccessRule]::new($sid,'FullControl','Allow'))
+  Set-Acl -LiteralPath $p -AclObject $a
+}
+$a = Get-Acl -LiteralPath $p
+if (!$a.AreAccessRulesProtected -or $a.Access.Count -ne 1 -or $a.Access[0].IsInherited) { throw 'ACL widened' }
+$a.Sddl
+"#]).output().unwrap();
+            assert!(out.status.success(), "{}", String::from_utf8_lossy(&out.stderr));
+            out.stdout
+        };
+        let expected = acl(true);
+        let id = store.add_node(GraphData::new("second".into())).unwrap();
+        store.flush().unwrap();
+        assert_eq!(acl(false), expected);
+        assert!(PersistentGraphStore::new(&path).unwrap().get_node(id).unwrap().is_some());
     }
 }

@@ -32,6 +32,9 @@ serde_with = { version = "3.25.0", features = ["macros", "json", "base64"] }
 tempfile = "3.27.0"
 toml = "1.2.3"
 
+[target.'cfg(any(unix, windows))'.dependencies]
+consus-io = { git = "https://github.com/ryancinsight/consus", rev = "178491b5cfc93de82aeda4429b81ee44da0671a7", default-features = false, features = ["protected"] }
+
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 uuid = { version = "1.30.0", features = ["v4"] }
 
