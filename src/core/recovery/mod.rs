@@ -147,8 +147,8 @@ mod tests {
     use crate::core::wal::WalReader;
     use tempfile::NamedTempFile;
 
-    #[tokio::test]
-    async fn test_recovery_manager_creation() {
+    #[test]
+    fn test_recovery_manager_creation() {
         let temp_file = NamedTempFile::new().unwrap();
         let wal_reader = WalReader::with_defaults(temp_file.path());
 
@@ -156,15 +156,15 @@ mod tests {
         assert!(recovery_manager.wal_reader.get_statistics().unwrap().total_records == 0);
     }
 
-    #[tokio::test]
-    async fn test_recovery_manager_from_file() {
+    #[test]
+    fn test_recovery_manager_from_file() {
         let temp_file = NamedTempFile::new().unwrap();
         let recovery_manager = RecoveryManager::from_wal_file(temp_file.path());
         assert!(recovery_manager.is_ok());
     }
 
-    #[tokio::test]
-    async fn restart_after_durable_compensation_preserves_winner_and_finishes_loser_once() {
+    #[test]
+    fn restart_after_durable_compensation_preserves_winner_and_finishes_loser_once() {
         use crate::core::common::types::{ids::SlotId, TransactionId};
         use crate::core::storage::engine::heap::table_page::TablePage;
         use crate::core::storage::engine::{DiskManager, Page, PageType, PAGE_SIZE};
@@ -234,7 +234,7 @@ mod tests {
             let pool = Arc::new(Mutex::new(BufferPoolManager::new(1, disk.clone())));
             let mut manager = RecoveryManager::from_wal_file(&wal).unwrap();
             manager.set_buffer_pool(pool.clone());
-            manager.recover().await.unwrap();
+            moirai_executor::block_on(manager.recover()).unwrap();
             let records = WalReader::with_defaults(&wal).read_all_records().unwrap();
             assert_eq!(records.len(), 9);
             assert!(matches!(
@@ -265,8 +265,8 @@ mod tests {
         }
     }
 
-    #[tokio::test]
-    async fn mismatched_wal_identities_fail_closed_without_mutation() {
+    #[test]
+    fn mismatched_wal_identities_fail_closed_without_mutation() {
         use crate::core::common::types::{ids::SlotId, TransactionId};
         use crate::core::storage::engine::heap::table_page::TablePage;
         use crate::core::storage::engine::{DiskManager, Page, PageType, PAGE_SIZE};
@@ -313,7 +313,8 @@ mod tests {
         let pool = Arc::new(Mutex::new(BufferPoolManager::new(1, disk.clone())));
         let mut manager = RecoveryManager::new(WalReader::with_defaults(&wal_a), &wal_b);
         manager.set_buffer_pool(pool);
-        let err = manager.recover().await.expect_err("mismatched WALs must fail closed");
+        let err = moirai_executor::block_on(manager.recover())
+            .expect_err("mismatched WALs must fail closed");
         assert!(matches!(err, RecoveryError::WalError(_)), "unexpected error: {err:?}");
 
         assert_eq!(std::fs::read(&wal_a).unwrap(), wal_a_before);
@@ -323,8 +324,8 @@ mod tests {
         assert_eq!(disk_bytes.as_slice(), initial_bytes.as_slice());
     }
 
-    #[tokio::test]
-    async fn canonical_wal_path_alias_replays_committed_insert() {
+    #[test]
+    fn canonical_wal_path_alias_replays_committed_insert() {
         use crate::core::common::types::{ids::SlotId, TransactionId};
         use crate::core::storage::engine::heap::table_page::TablePage;
         use crate::core::storage::engine::{DiskManager, Page, PageType, PAGE_SIZE};
@@ -367,7 +368,7 @@ mod tests {
         let pool = Arc::new(Mutex::new(BufferPoolManager::new(1, disk.clone())));
         let mut manager = RecoveryManager::new(WalReader::with_defaults(&wal_b), &alias);
         manager.set_buffer_pool(pool.clone());
-        manager.recover().await.unwrap();
+        moirai_executor::block_on(manager.recover()).unwrap();
         pool.lock().unwrap().flush_all_pages().unwrap();
 
         let mut disk_bytes = [0; PAGE_SIZE];

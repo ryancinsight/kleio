@@ -64,8 +64,11 @@ struct QualityAnalysis {
     relationship_accuracy: f64,
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    moirai_executor::block_on(async_main())
+}
+
+async fn async_main() -> Result<(), Box<dyn std::error::Error>> {
     println!("🎭 Enhanced Shakespeare RAG vs GraphRAG Comparison");
     println!("==================================================");
 
