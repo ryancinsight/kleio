@@ -1414,6 +1414,7 @@ dependencies = [
  "moirai-crypto",
  "moirai-executor",
  "moirai-parallel",
+ "moirai-transport",
  "regex",
  "serde",
  "serde_json",
@@ -1727,6 +1728,17 @@ checksum = "9ec275fa8df090de62af897ccc3ed23c5cb5ac03a9682b6b87fbdedb376259ac"
 dependencies = [
  "loom",
  "mnemosyne-memory",
+ "moirai-core",
+]
+
+[[package]]
+name = "moirai-transport"
+version = "0.15.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "0e6b2b1481ef0a68c7304818c2201f453514e5f669ae72d1cac5934495d56a57"
+dependencies = [
+ "bytemuck",
+ "libc",
  "moirai-core",
 ]
 
