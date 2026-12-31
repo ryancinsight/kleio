@@ -3,6 +3,7 @@
 use std::collections::TryReserveError;
 use std::ops::Index;
 
+mod grouping;
 mod rectangular;
 mod reservation;
 

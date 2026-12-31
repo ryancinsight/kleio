@@ -4,6 +4,9 @@
 
 mod frames;
 mod moving;
+mod partition;
+
+use partition::partition_indices;
 
 use super::agg::AggCall;
 use super::ast::{EvalRow, OrderItem, ScalarExpr, WindowFunc, WindowSpec};
@@ -13,7 +16,6 @@ use crate::core::common::OxidbError;
 use crate::core::query::row_batch::RectangularRows;
 use crate::core::types::DataType;
 use std::borrow::Cow;
-use std::collections::HashMap;
 
 type OrderKey<'a> = (usize, Cow<'a, [DataType]>);
 
@@ -102,18 +104,18 @@ pub(super) fn eval_windows(
         if rows.is_empty() {
             continue;
         }
-        let partitions = partition_indices(rows, layout, params, &call.over.partition_by)?;
+        let mut partitions = partition_indices(rows, layout, params, &call.over.partition_by)?;
         // Borrow the common single-column key from immutable input rows.
         let slot = match call.over.order_by.as_slice() {
             [item] => column_slot(&item.expr, layout)?,
             _ => None,
         };
-        for mut part in partitions {
+        for part in &mut partitions {
             let order_keys = if call.over.order_by.is_empty() {
                 None
             } else {
                 let mut keys: Vec<OrderKey<'_>> = Vec::with_capacity(part.len());
-                for &ri in &part {
+                for &ri in part.iter() {
                     let row = rows[ri].cells();
                     if let Some(cell) = slot.and_then(|idx| row.get(idx)) {
                         keys.push((ri, Cow::Borrowed(std::slice::from_ref(cell))));
@@ -137,7 +139,7 @@ pub(super) fn eval_windows(
                 rows,
                 layout,
                 params,
-                part: &part,
+                part,
                 order_keys: order_keys.as_deref(),
                 frame: &frame,
             };
@@ -145,36 +147,6 @@ pub(super) fn eval_windows(
         }
     }
     Ok(matrix)
-}
-
-fn partition_indices(
-    rows: &[EvalRow],
-    layout: &[ColInfo],
-    params: &[DataType],
-    partition_by: &[ScalarExpr],
-) -> Result<Vec<Vec<usize>>, OxidbError> {
-    if partition_by.is_empty() {
-        return Ok(vec![(0..rows.len()).collect()]);
-    }
-    let mut map: HashMap<EvalRow, usize> = HashMap::new();
-    let mut parts: Vec<Vec<usize>> = Vec::new();
-    for (ri, row) in rows.iter().enumerate() {
-        let ctx = EvalCtx::new(layout, row.cells(), params);
-        let mut cells = Vec::with_capacity(partition_by.len());
-        for expr in partition_by {
-            let mut c = 0;
-            cells.push(eval_expr(expr, &ctx, &mut c)?);
-        }
-        let key = EvalRow::new(cells);
-        if let Some(&pid) = map.get(&key) {
-            parts[pid].push(ri);
-        } else {
-            let pid = parts.len();
-            map.insert(key, pid);
-            parts.push(vec![ri]);
-        }
-    }
-    Ok(parts)
 }
 
 fn sort_partition(keys: &mut [OrderKey<'_>], order_by: &[OrderItem]) -> Result<(), OxidbError> {
