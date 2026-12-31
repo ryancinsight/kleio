@@ -137,3 +137,29 @@ fn non_integer_primary_key_and_v1_profile_isolation() {
         ]
     );
 }
+
+#[test]
+fn drop_sequences_keeps_adjacent_prefix_and_resets_recreated_table() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let mut db = Connection::open_sql_transactional(dir.path()).unwrap();
+        db.execute("CREATE TABLE item (id SERIAL PRIMARY KEY, name TEXT)").unwrap();
+        db.execute("CREATE TABLE items (id SERIAL PRIMARY KEY, name TEXT)").unwrap();
+        db.execute("INSERT INTO item (id, name) VALUES (10,'old')").unwrap();
+        db.execute("INSERT INTO items (id, name) VALUES (20,'other')").unwrap();
+        db.execute("DROP TABLE item").unwrap();
+        db.execute("CREATE TABLE item (id SERIAL PRIMARY KEY, name TEXT)").unwrap();
+        db.execute("INSERT INTO item (name) VALUES ('new')").unwrap();
+        db.execute("INSERT INTO items (name) VALUES ('next')").unwrap();
+        db.checkpoint().unwrap();
+    }
+    let mut db = Connection::open_sql_transactional(dir.path()).unwrap();
+    assert_eq!(
+        query_rows(&mut db, "SELECT id FROM item ORDER BY id"),
+        vec![vec![Value::Integer(1)]]
+    );
+    assert_eq!(
+        query_rows(&mut db, "SELECT id FROM items ORDER BY id"),
+        vec![vec![Value::Integer(20)], vec![Value::Integer(21)]]
+    );
+}

@@ -1,6 +1,7 @@
 //! Durable sequence persistence under `sys:seq:<table>.<col>`.
 
 use crate::core::common::OxidbError;
+use crate::core::query::row_batch::RowBatch;
 use crate::core::storage::engine::traits::KeyValueStore;
 
 pub(super) const SEQ_PREFIX: &str = "sys:seq:";
@@ -79,23 +80,19 @@ pub(crate) fn drop_table_seqs<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync +
     table: &str,
 ) -> Result<(), OxidbError> {
     let prefix = format!("{SEQ_PREFIX}{table}.");
-    let committed = executor
-        .transaction_manager
-        .get_committed_tx_ids_snapshot()
-        .into_iter()
-        .map(|id| id.0)
-        .collect();
-    let snap = executor.transaction_manager.current_active_transaction_id().map_or(0, |id| id.0);
-    let keys: Vec<Vec<u8>> = executor
-        .store
-        .read()
-        .map_err(|e| OxidbError::LockTimeout(format!("store read: {e}")))?
-        .scan_visible(snap, &committed)?
-        .into_iter()
-        .filter_map(|(k, _)| k.starts_with(prefix.as_bytes()).then_some(k))
-        .collect();
-    for key in keys {
-        super::foreign_key::delete_raw_key(executor, &key)?;
+    // Collect only matching keys while the read guard is held; delete after
+    // releasing it. Unrelated visible row values need never be copied.
+    let mut keys = None::<RowBatch<u8>>;
+    super::validate::visit_visible(executor, |key, _| {
+        if key.starts_with(prefix.as_bytes()) {
+            keys.get_or_insert_with(RowBatch::new).push_row(key.iter().copied());
+        }
+        Ok(())
+    })?;
+    if let Some(keys) = keys {
+        for key in keys.iter() {
+            super::foreign_key::delete_raw_key(executor, key)?;
+        }
     }
     let mem_prefix = format!("{table}.");
     executor.auto_increment_state.retain(|k, _| !k.starts_with(&mem_prefix));
