@@ -5,27 +5,60 @@ use super::engine::TableData;
 use super::eval::{eval_expr, eval_predicate, resolve_column_index, ColInfo, EvalCtx};
 use crate::core::common::types::Decimal;
 use crate::core::common::OxidbError;
-use crate::core::types::DataType;
+use crate::core::types::{DataType, JsonValue};
+use std::borrow::Cow;
 use std::collections::HashMap;
+use std::hash::{Hash, Hasher};
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(super) enum CanonicalJoinKey {
+pub(super) enum CanonicalJoinKey<'a> {
     Int(i128),
     Dec(i128, u8),
     Float(u64),
-    Str(String),
+    Str(Cow<'a, str>),
     Bool(bool),
-    Bytes(Vec<u8>),
+    Bytes(Cow<'a, [u8]>),
     Date(i32),
     Time(i64),
     Ts(i64),
     TsTz(i64),
     Interval(i32, i32, i64),
     Uuid([u8; 16]),
-    Json(String),
+    Json(JsonKey<'a>),
 }
 
-fn canonicalize_decimal(d: Decimal) -> CanonicalJoinKey {
+// A computed JSON key owns its evaluated value without a subtree clone.
+// Box just the root in that uncommon case to keep scalar key slots compact.
+#[derive(Debug, Clone)]
+pub(super) enum JsonKey<'a> {
+    Borrowed(&'a JsonValue),
+    Owned(Box<JsonValue>),
+}
+
+impl JsonKey<'_> {
+    fn value(&self) -> &JsonValue {
+        match self {
+            Self::Borrowed(value) => value,
+            Self::Owned(value) => value,
+        }
+    }
+}
+
+impl PartialEq for JsonKey<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.value() == other.value()
+    }
+}
+
+impl Eq for JsonKey<'_> {}
+
+impl Hash for JsonKey<'_> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.value().hash(state);
+    }
+}
+
+fn canonicalize_decimal(d: Decimal) -> CanonicalJoinKey<'static> {
     let mut coeff = d.coefficient();
     let mut scale = d.scale();
     while scale > 0 && coeff != 0 && coeff % 10 == 0 {
@@ -39,7 +72,7 @@ fn canonicalize_decimal(d: Decimal) -> CanonicalJoinKey {
     }
 }
 
-pub(super) fn canonicalize_value(val: &DataType) -> Option<CanonicalJoinKey> {
+fn canonicalize_scalar(val: &DataType) -> Option<CanonicalJoinKey<'static>> {
     match val {
         DataType::Null => None,
         DataType::Integer(i) => Some(CanonicalJoinKey::Int(i128::from(*i))),
@@ -60,17 +93,34 @@ pub(super) fn canonicalize_value(val: &DataType) -> Option<CanonicalJoinKey> {
             }
             Some(CanonicalJoinKey::Float(normalized.to_bits()))
         }
-        DataType::String(s) => Some(CanonicalJoinKey::Str(s.clone())),
         DataType::Boolean(b) => Some(CanonicalJoinKey::Bool(*b)),
-        DataType::RawBytes(b) => Some(CanonicalJoinKey::Bytes(b.clone())),
         DataType::Date(d) => Some(CanonicalJoinKey::Date(d.days_since_epoch())),
         DataType::Time(t) => Some(CanonicalJoinKey::Time(t.micros_since_midnight())),
         DataType::Timestamp(ts) => Some(CanonicalJoinKey::Ts(ts.micros_since_epoch())),
         DataType::TimestampTz(ts) => Some(CanonicalJoinKey::TsTz(ts.utc_micros())),
         DataType::Interval(iv) => Some(CanonicalJoinKey::Interval(iv.months, iv.days, iv.micros)),
         DataType::Uuid(u) => Some(CanonicalJoinKey::Uuid(*u)),
-        DataType::JsonBlob(j) => Some(CanonicalJoinKey::Json(j.0.to_string())),
         _ => None,
+    }
+}
+
+// Direct column keys borrow their row payloads. Computed keys already
+// own their payload, so move it into the same structural key representation.
+pub(super) fn canonicalize_value(val: &DataType) -> Option<CanonicalJoinKey<'_>> {
+    match val {
+        DataType::String(value) => Some(CanonicalJoinKey::Str(Cow::Borrowed(value))),
+        DataType::RawBytes(value) => Some(CanonicalJoinKey::Bytes(Cow::Borrowed(value))),
+        DataType::JsonBlob(value) => Some(CanonicalJoinKey::Json(JsonKey::Borrowed(value))),
+        other => canonicalize_scalar(other),
+    }
+}
+
+fn canonicalize_owned(val: DataType) -> Option<CanonicalJoinKey<'static>> {
+    match val {
+        DataType::String(value) => Some(CanonicalJoinKey::Str(Cow::Owned(value))),
+        DataType::RawBytes(value) => Some(CanonicalJoinKey::Bytes(Cow::Owned(value))),
+        DataType::JsonBlob(value) => Some(CanonicalJoinKey::Json(JsonKey::Owned(Box::new(value)))),
+        other => canonicalize_scalar(&other),
     }
 }
 
@@ -136,18 +186,23 @@ fn extract_equi_pairs<'a>(
     }
 }
 
-fn eval_key_tuple(
+fn eval_key_tuple<'a>(
     exprs: &[&ScalarExpr],
     layout: &[ColInfo],
-    row: &[DataType],
+    row: &'a [DataType],
     params: &[DataType],
-) -> Result<Option<Vec<CanonicalJoinKey>>, OxidbError> {
+) -> Result<Option<Vec<CanonicalJoinKey<'a>>>, OxidbError> {
     let ctx = EvalCtx::new(layout, row, params);
     let mut keys = Vec::with_capacity(exprs.len());
     for expr in exprs {
-        let mut cursor = 0;
-        let val = eval_expr(expr, &ctx, &mut cursor)?;
-        let Some(ck) = canonicalize_value(&val) else {
+        let key = if let ScalarExpr::Column { table, name } = expr {
+            let idx = resolve_column_index(layout, table.as_deref(), name)?;
+            row.get(idx).and_then(canonicalize_value)
+        } else {
+            let mut cursor = 0;
+            canonicalize_owned(eval_expr(expr, &ctx, &mut cursor)?)
+        };
+        let Some(ck) = key else {
             return Ok(None);
         };
         keys.push(ck);
@@ -185,7 +240,7 @@ fn execute_hash_join(
     let left_exprs: Vec<&ScalarExpr> = pairs.iter().map(|(l, _)| *l).collect();
     let right_exprs: Vec<&ScalarExpr> = pairs.iter().map(|(_, r)| *r).collect();
 
-    let mut table: HashMap<Vec<CanonicalJoinKey>, Vec<usize>> =
+    let mut table: HashMap<Vec<CanonicalJoinKey<'_>>, Vec<usize>> =
         HashMap::with_capacity(right.rows.len());
     for (ri, rrow) in right.rows.iter().enumerate() {
         if let Some(key) = eval_key_tuple(&right_exprs, &right.layout, rrow.cells(), params)? {
