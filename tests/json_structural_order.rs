@@ -4,7 +4,9 @@ use std::cmp::Ordering;
 use std::hash::{Hash, Hasher};
 
 #[derive(Default)]
-struct RecordingHasher(Vec<u8>);
+// Compare complete write boundaries, not just concatenated bytes or a
+// coincidentally equal final hash.
+struct RecordingHasher(Vec<Vec<u8>>);
 
 impl Hasher for RecordingHasher {
     fn finish(&self) -> u64 {
@@ -12,11 +14,11 @@ impl Hasher for RecordingHasher {
     }
 
     fn write(&mut self, bytes: &[u8]) {
-        self.0.extend_from_slice(bytes);
+        self.0.push(bytes.to_vec());
     }
 }
 
-fn hash_input(value: &impl Hash) -> Vec<u8> {
+fn hash_input(value: &impl Hash) -> Vec<Vec<u8>> {
     let mut hash = RecordingHasher::default();
     value.hash(&mut hash);
     hash.0
