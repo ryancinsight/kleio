@@ -192,16 +192,58 @@ fn cleanup_idle_connections<T: PoolableConnection>(
     for _ in 0..count {
         let Ok(mut state) = inner.lock() else { return };
         let Some(candidate) = state.reserve_ready() else { break };
+        let at_floor = state.total_connections() <= state.config.min_connections;
         drop(state);
         // Isolate caller panics so maintenance can continue with subsequent candidates.
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let slot = SlotReservation::new(inner, Some(available));
             let connection = candidate;
-            if connection.last_used().elapsed() < max_idle && connection.is_valid() {
+            if (connection.last_used().elapsed() < max_idle || at_floor) && connection.is_valid() {
                 let _ = slot.publish(connection);
             }
         }));
     }
+}
+
+// Share the factory with the existing maintenance thread using the same Arc
+// that owns its shutdown signal. No separate factory allocation or worker.
+struct FactoryControl<F> {
+    factory: F,
+    shutdown: AtomicBool,
+}
+
+fn replenish_minimum<F: ConnectionFactory>(
+    inner: &Mutex<PoolInner<F::Connection>>,
+    available: &Condvar,
+    control: &FactoryControl<F>,
+) -> Result<(), OxidbError> {
+    let state = inner.lock().with_static_context("Failed to acquire pool lock")?;
+    let deficit = state.config.min_connections.saturating_sub(state.total_connections());
+    drop(state);
+    // Bound attempts per maintenance pass even if connections concurrently fail.
+    for _ in 0..deficit {
+        if control.shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        let mut state = inner.lock().with_static_context("Failed to acquire pool lock")?;
+        if state.total_connections() >= state.config.min_connections || !state.reserve_capacity() {
+            break;
+        }
+        drop(state);
+        let slot = SlotReservation::new(inner, Some(available));
+        if control.shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        let mut connection = control.factory.create_connection()?;
+        if !validate_and_mark(&mut connection) {
+            return Err(OxidbError::Other("Factory returned an invalid connection".into()));
+        }
+        if control.shutdown.load(Ordering::Acquire) {
+            break;
+        }
+        slot.publish(connection)?;
+    }
+    Ok(())
 }
 
 /// A thread-safe connection pool
@@ -209,14 +251,12 @@ fn cleanup_idle_connections<T: PoolableConnection>(
 pub struct ConnectionPool<F: ConnectionFactory> {
     /// Internal pool state
     inner: Arc<Mutex<PoolInner<F::Connection>>>,
-    /// Statically dispatched connection factory.
-    factory: F,
+    /// Statically dispatched factory and maintenance shutdown signal.
+    control: Arc<FactoryControl<F>>,
     /// Condition variable for waiting on available connections
     connection_available: Arc<Condvar>,
     /// Handle to the cleanup thread
     cleanup_handle: Option<thread::JoinHandle<()>>,
-    /// Shutdown flag to stop background thread promptly
-    shutdown: Arc<AtomicBool>,
 }
 
 impl<F: ConnectionFactory + 'static> ConnectionPool<F>
@@ -226,45 +266,66 @@ where
     /// Create a new connection pool with the given configuration
     ///
     /// # Errors
-    /// Returns a configuration error before starting maintenance if capacity is invalid.
+    /// Returns an error for invalid capacity or failed initial creation/validation,
+    /// before starting maintenance. Partial initial connections are disposed.
     pub fn new(config: PoolConfig, factory: F) -> Result<Self, OxidbError> {
         config.validate()?;
-        let inner = Arc::new(Mutex::new(PoolInner::new(config.clone())));
+        // Initialize the minimum before exposing a pool or starting its worker.
+        let mut state = PoolInner::new(config.clone());
+        state.available.try_reserve_exact(config.min_connections).map_err(|error| {
+            OxidbError::Other(format!("Failed to reserve initial pool capacity: {error}"))
+        })?;
+        for _ in 0..config.min_connections {
+            let mut connection = factory.create_connection()?;
+            if !validate_and_mark(&mut connection) {
+                return Err(OxidbError::Other("Factory returned an invalid connection".into()));
+            }
+            state.available.push_back(connection);
+        }
+        let inner = Arc::new(Mutex::new(state));
         let connection_available = Arc::new(Condvar::new());
         let cleanup_inner = Arc::downgrade(&inner);
         let cleanup_available = Arc::downgrade(&connection_available);
-        let shutdown = Arc::new(AtomicBool::new(false));
-        let shutdown_weak = Arc::downgrade(&shutdown);
+        let control = Arc::new(FactoryControl { factory, shutdown: AtomicBool::new(false) });
+        let control_weak = Arc::downgrade(&control);
 
         // Park until work is due. An unpark permit cannot be lost if shutdown races with parking.
-        let cleanup_handle = thread::spawn(move || {
-            let interval = config.cleanup_interval.max(Duration::from_millis(5));
-            let mut last_cleanup = Instant::now();
-            loop {
-                if shutdown_weak.upgrade().is_none_or(|flag| flag.load(Ordering::Acquire)) {
-                    break;
+        let cleanup_handle = thread::Builder::new()
+            .spawn(move || {
+                let interval = config.cleanup_interval.max(Duration::from_millis(5));
+                let mut last_cleanup = Instant::now();
+                loop {
+                    if control_weak
+                        .upgrade()
+                        .is_none_or(|control| control.shutdown.load(Ordering::Acquire))
+                    {
+                        break;
+                    }
+
+                    let remaining = interval.saturating_sub(last_cleanup.elapsed());
+                    if !remaining.is_zero() {
+                        thread::park_timeout(remaining);
+                        continue;
+                    }
+
+                    let Some(pool) = cleanup_inner.upgrade() else { break };
+                    let Some(available) = cleanup_available.upgrade() else { break };
+                    let Some(control) = control_weak.upgrade() else { break };
+                    if control.shutdown.load(Ordering::Acquire) {
+                        break;
+                    }
+                    cleanup_idle_connections(&pool, &available);
+                    // Factory errors or panics leave the reservation accounted for
+                    // and retry at the next interval rather than spinning.
+                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        replenish_minimum(&pool, &available, &control)
+                    }));
+                    last_cleanup = Instant::now();
                 }
+            })
+            .with_static_context("Failed to start pool maintenance")?;
 
-                let remaining = interval.saturating_sub(last_cleanup.elapsed());
-                if !remaining.is_zero() {
-                    thread::park_timeout(remaining);
-                    continue;
-                }
-
-                let Some(pool) = cleanup_inner.upgrade() else { break };
-                let Some(available) = cleanup_available.upgrade() else { break };
-                cleanup_idle_connections(&pool, &available);
-                last_cleanup = Instant::now();
-            }
-        });
-
-        Ok(Self {
-            inner,
-            factory,
-            connection_available,
-            cleanup_handle: Some(cleanup_handle),
-            shutdown,
-        })
+        Ok(Self { inner, control, connection_available, cleanup_handle: Some(cleanup_handle) })
     }
 
     /// Get a connection from the pool
@@ -297,7 +358,7 @@ where
                 // nor manual addition can oversubscribe while it runs.
                 drop(inner);
                 let slot = SlotReservation::new(&self.inner, Some(&self.connection_available));
-                let connection = self.factory.create_connection()?;
+                let connection = self.control.factory.create_connection()?;
                 return self
                     .grant_reserved::<true>(slot, connection, start_time, timeout)?
                     .ok_or_else(|| {
@@ -378,7 +439,7 @@ where
 impl<F: ConnectionFactory> Drop for ConnectionPool<F> {
     fn drop(&mut self) {
         // Signal shutdown and join the background thread promptly
-        self.shutdown.store(true, Ordering::Release);
+        self.control.shutdown.store(true, Ordering::Release);
         if let Some(handle) = self.cleanup_handle.take() {
             handle.thread().unpark();
             // Join with a best-effort; if join panics, ignore to avoid test hangs
@@ -517,13 +578,16 @@ mod tests {
     fn test_pool_capacity(max_connections: usize) -> ConnectionPool<RejectFactory> {
         ConnectionPool {
             inner: Arc::new(Mutex::new(PoolInner::new(PoolConfig {
+                min_connections: 0,
                 max_connections,
                 ..PoolConfig::default()
             }))),
-            factory: RejectFactory,
+            control: Arc::new(FactoryControl {
+                factory: RejectFactory,
+                shutdown: AtomicBool::new(false),
+            }),
             connection_available: Arc::new(Condvar::new()),
             cleanup_handle: None,
-            shutdown: Arc::new(AtomicBool::new(false)),
         }
     }
 
@@ -906,7 +970,11 @@ mod tests {
         let (stopped_tx, stopped_rx) = std::sync::mpsc::channel();
         let worker = thread::spawn(move || {
             let pool = ConnectionPool::<RejectFactory>::new(
-                PoolConfig { cleanup_interval: Duration::from_secs(60), ..PoolConfig::default() },
+                PoolConfig {
+                    min_connections: 0,
+                    cleanup_interval: Duration::from_secs(60),
+                    ..PoolConfig::default()
+                },
                 RejectFactory,
             )
             .unwrap();
@@ -993,7 +1061,11 @@ mod tests {
             observed.fetch_add(1, Ordering::Relaxed);
             Ok(MockConnection::new())
         });
-        let pool = ConnectionPool::new(PoolConfig::default(), factory).unwrap();
+        let pool = ConnectionPool::new(
+            PoolConfig { min_connections: 0, ..PoolConfig::default() },
+            factory,
+        )
+        .unwrap();
         let first = pool.get_connection().unwrap();
         let id = first.as_ref().unwrap().connection_id();
         assert_eq!((pool.stats().unwrap().total, pool.stats().unwrap().in_use), (1, 1));
@@ -1024,7 +1096,7 @@ mod tests {
             }
             _ => Ok(MockConnection::new()),
         });
-        let config = PoolConfig { max_connections: 1, ..PoolConfig::default() };
+        let config = PoolConfig { min_connections: 0, max_connections: 1, ..PoolConfig::default() };
         let pool = ConnectionPool::new(config, factory).unwrap();
         for (index, panics) in [false, true, false, true].into_iter().enumerate() {
             let result =
@@ -1056,6 +1128,7 @@ mod tests {
         });
         let pool = ConnectionPool::new(
             PoolConfig {
+                min_connections: 0,
                 max_connections: 1,
                 connection_timeout: Duration::from_millis(100),
                 ..PoolConfig::default()
@@ -1071,6 +1144,8 @@ mod tests {
             entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
             let reserved = pool.stats().expect("factory must not hold the pool lock");
             assert_eq!((reserved.available, reserved.in_use, reserved.total), (0, 1, 1));
+            pool.inner.lock().unwrap().config.min_connections = 1;
+            replenish_minimum(&pool.inner, &pool.connection_available, &pool.control).unwrap();
             assert!(pool.add_connection(MockConnection::new()).is_err());
             // B starts after A and exhausts the same budget while A remains parked.
             // A must therefore be expired when its valid result is released.
@@ -1113,8 +1188,180 @@ mod tests {
     }
 
     #[test]
+    fn constructor_warms_minimum_and_checkout_reuses_the_initial_connections() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        let factory = TestFactory(move || {
+            observed.fetch_add(1, Ordering::Relaxed);
+            Ok(MockConnection::new())
+        });
+        let pool = ConnectionPool::new(
+            PoolConfig { min_connections: 2, max_connections: 2, ..PoolConfig::default() },
+            factory,
+        )
+        .unwrap();
+        let stats = pool.stats().unwrap();
+        assert_eq!((stats.available, stats.in_use, stats.total), (2, 0, 2));
+        let first = pool.get_connection().unwrap();
+        let second = pool.get_connection().unwrap();
+        assert_ne!(first.as_ref().unwrap().id, second.as_ref().unwrap().id);
+        assert_eq!(calls.load(Ordering::Relaxed), 2);
+    }
+
+    #[test]
+    #[allow(clippy::panic)]
+    fn constructor_releases_partial_minimum_after_error_invalid_or_panic() {
+        for phase in 0..3 {
+            let calls = AtomicUsize::new(0);
+            let disposed = Arc::new(AtomicUsize::new(0));
+            let observed = disposed.clone();
+            let factory = TestFactory(move || {
+                let index = calls.fetch_add(1, Ordering::Relaxed);
+                if index == 1 {
+                    match phase {
+                        0 => {
+                            return Err(OxidbError::Other("synthetic initialization error".into()))
+                        }
+                        1 => {}
+                        _ => panic!("synthetic initialization panic"),
+                    }
+                }
+                let mut connection = MockConnection::new();
+                let counter = observed.clone();
+                connection.on_drop = Some(Box::new(move || {
+                    counter.fetch_add(1, Ordering::Relaxed);
+                }));
+                if index == 1 {
+                    connection.invalidate();
+                }
+                Ok(connection)
+            });
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                ConnectionPool::new(
+                    PoolConfig { min_connections: 2, max_connections: 2, ..PoolConfig::default() },
+                    factory,
+                )
+            }));
+            if phase == 2 {
+                assert!(result.is_err());
+            } else {
+                assert!(matches!(result, Ok(Err(_))));
+            }
+            assert_eq!(disposed.load(Ordering::Relaxed), if phase == 1 { 2 } else { 1 });
+        }
+    }
+
+    #[test]
+    fn cleanup_respects_live_minimum_and_replenishes_after_invalid_connection() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        let factory = TestFactory(move || {
+            observed.fetch_add(1, Ordering::Relaxed);
+            Ok(MockConnection::new())
+        });
+        let pool = ConnectionPool::new(
+            PoolConfig {
+                min_connections: 2,
+                max_connections: 3,
+                max_idle_time: Duration::from_secs(1),
+                ..PoolConfig::default()
+            },
+            factory,
+        )
+        .unwrap();
+        pool.add_connection(MockConnection::new()).unwrap();
+        {
+            let mut state = pool.inner.lock().unwrap();
+            for connection in &mut state.available {
+                connection.last_used -= Duration::from_secs(5);
+            }
+        }
+        cleanup_idle_connections(&pool.inner, &pool.connection_available);
+        assert_eq!(pool.stats().unwrap().total, 2);
+        {
+            let state = pool.inner.lock().unwrap();
+            state.available.front().unwrap().invalidate();
+        }
+        cleanup_idle_connections(&pool.inner, &pool.connection_available);
+        assert_eq!(pool.stats().unwrap().total, 1);
+        replenish_minimum(&pool.inner, &pool.connection_available, &pool.control).unwrap();
+        let stats = pool.stats().unwrap();
+        assert_eq!((stats.available, stats.in_use, stats.total), (2, 0, 2));
+        assert_eq!(calls.load(Ordering::Relaxed), 3);
+    }
+
+    #[test]
+    #[allow(clippy::panic)]
+    fn replenishment_retries_failure_invalid_and_panic_without_losing_capacity() {
+        let calls = AtomicUsize::new(0);
+        let factory = TestFactory(move || match calls.fetch_add(1, Ordering::Relaxed) {
+            0 => Err(OxidbError::Other("synthetic maintenance creation failure".into())),
+            1 => panic!("synthetic maintenance creation panic"),
+            2 => {
+                let connection = MockConnection::new();
+                connection.invalidate();
+                Ok(connection)
+            }
+            _ => Ok(MockConnection::new()),
+        });
+        let pool = ConnectionPool::new(
+            PoolConfig { min_connections: 0, max_connections: 1, ..PoolConfig::default() },
+            factory,
+        )
+        .unwrap();
+        pool.inner.lock().unwrap().config.min_connections = 1;
+        for panics in [false, true, false] {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                replenish_minimum(&pool.inner, &pool.connection_available, &pool.control)
+            }));
+            if panics {
+                assert!(result.is_err());
+            } else {
+                assert!(matches!(result, Ok(Err(_))));
+            }
+            let stats = pool.stats().unwrap();
+            assert_eq!((stats.available, stats.in_use, stats.total), (0, 0, 0));
+        }
+        replenish_minimum(&pool.inner, &pool.connection_available, &pool.control).unwrap();
+        assert_eq!(pool.stats().unwrap().available, 1);
+    }
+
+    #[test]
+    fn maintenance_worker_replenishes_after_failed_return() {
+        let (created_tx, created_rx) = std::sync::mpsc::channel();
+        let calls = AtomicUsize::new(0);
+        let factory = TestFactory(move || {
+            let connection = MockConnection::new();
+            if calls.fetch_add(1, Ordering::Relaxed) > 0 {
+                created_tx.send(connection.id).unwrap();
+            }
+            Ok(connection)
+        });
+        let pool = ConnectionPool::new(
+            PoolConfig {
+                min_connections: 1,
+                max_connections: 1,
+                cleanup_interval: Duration::from_millis(5),
+                connection_timeout: Duration::from_secs(2),
+                ..PoolConfig::default()
+            },
+            factory,
+        )
+        .unwrap();
+        let first = pool.get_connection().unwrap();
+        let old_id = first.as_ref().unwrap().id;
+        first.as_ref().unwrap().invalidate();
+        drop(first);
+        let replacement_id = created_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let replacement = pool.get_connection().unwrap();
+        assert_ne!(replacement_id, old_id);
+        assert_eq!(replacement.as_ref().unwrap().id, replacement_id);
+        assert_eq!(pool.stats().unwrap().total, 1);
+    }
+
+    #[test]
     fn test_pool_creation() {
-        let config = PoolConfig::default();
+        let config = PoolConfig { min_connections: 0, ..PoolConfig::default() };
         let pool: ConnectionPool<RejectFactory> =
             ConnectionPool::new(config, RejectFactory).unwrap();
         let stats = pool.stats().unwrap();
@@ -1241,7 +1488,7 @@ mod tests {
 
     #[test]
     fn test_add_connection() {
-        let config = PoolConfig::default();
+        let config = PoolConfig { min_connections: 0, ..PoolConfig::default() };
         let pool = ConnectionPool::new(config, RejectFactory).unwrap();
         let connection = MockConnection::new();
 
@@ -1254,7 +1501,7 @@ mod tests {
 
     #[test]
     fn test_connection_return() {
-        let config = PoolConfig::default();
+        let config = PoolConfig { min_connections: 0, ..PoolConfig::default() };
         let pool = ConnectionPool::new(config, RejectFactory).unwrap();
         let connection = MockConnection::new();
         let _reset_count_before = connection.reset_count.load(Ordering::SeqCst);

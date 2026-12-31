@@ -82,8 +82,8 @@ impl ConnectionInfo {
     }
 }
 
-/// Creates an unpooled database connection. The pool owns validation, leasing,
-/// reset and capacity accounting; factories execute outside its metadata lock.
+/// Creates a clean, unpooled database connection. The pool owns validation,
+/// leasing, reset and capacity accounting; factories execute outside its metadata lock.
 pub trait ConnectionFactory: Send + Sync {
     type Connection: pool::PoolableConnection;
 
@@ -107,8 +107,8 @@ pub struct PoolStatistics {
 /// Validated connection-pool settings shared by builders and the pool.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolConfig {
-    /// Requested minimum connection count. The manually seeded pool does not yet
-    /// replenish automatically.
+    /// Initial connection count and maintenance target for total connections.
+    /// Invalid connections are always discarded, even below this target.
     pub min_connections: usize,
     /// Maximum ready, checked-out and reserved connections combined.
     pub max_connections: usize,
