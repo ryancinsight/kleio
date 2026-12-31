@@ -7,7 +7,7 @@ use kleio::core::{
     common::OxidbError,
     connection::{
         pool::{ConnectionPool, PoolableConnection},
-        ConnectionFactory, PoolConfig,
+        ConnectionFactory, CreationRequest, PoolConfig,
     },
 };
 use std::{
@@ -48,7 +48,7 @@ struct Factory(Arc<AtomicUsize>);
 impl ConnectionFactory for Factory {
     type Connection = Connection;
 
-    fn create_connection(&self) -> Result<Connection, OxidbError> {
+    fn create_connection(&self, _request: CreationRequest<'_>) -> Result<Connection, OxidbError> {
         let id = self.0.fetch_add(1, Ordering::Relaxed) + 1;
         Ok(Connection { id: Uuid::from_u128(id as u128), used: Instant::now() })
     }

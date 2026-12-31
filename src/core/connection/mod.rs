@@ -7,7 +7,7 @@
 pub mod pool; // New connection pool implementation
 
 use crate::core::common::OxidbError;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Represents a unique connection identifier
@@ -82,12 +82,65 @@ impl ConnectionInfo {
     }
 }
 
+/// Reason a cooperative creation request must stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreationCancellation {
+    PoolClosed,
+    DeadlineExpired,
+}
+
+/// Borrowed, cooperative factory request. No task or cancellation token is
+/// allocated per checkout. Synchronous factories must poll this request or
+/// translate its remaining budget into their own bounded I/O operations.
+#[derive(Clone, Copy)]
+pub struct CreationRequest<'a> {
+    shutdown: &'a AtomicBool,
+    budget: Option<(Instant, Duration)>,
+}
+
+impl CreationRequest<'_> {
+    /// Whether the owning pool has been closed.
+    #[must_use]
+    pub fn shutdown_requested(&self) -> bool {
+        self.shutdown.load(Ordering::Acquire)
+    }
+
+    /// Remaining logical checkout budget; initialization and maintenance have
+    /// no caller deadline. A saturated zero is expired, not unlimited.
+    #[must_use]
+    pub fn remaining(&self) -> Option<Duration> {
+        self.budget.map(|(started, timeout)| timeout.saturating_sub(started.elapsed()))
+    }
+
+    /// Cancellation cause from one observation. Shutdown takes precedence
+    /// if observed; a deadline result always requires actual budget exhaustion.
+    #[must_use]
+    pub fn cancellation(&self) -> Option<CreationCancellation> {
+        if self.shutdown_requested() {
+            Some(CreationCancellation::PoolClosed)
+        } else if self.remaining().is_some_and(|remaining| remaining.is_zero()) {
+            Some(CreationCancellation::DeadlineExpired)
+        } else {
+            None
+        }
+    }
+
+    /// Whether the owning pool closed or this logical request expired.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancellation().is_some()
+    }
+}
+
 /// Creates a clean, unpooled database connection. The pool owns validation,
 /// leasing, reset and capacity accounting; factories execute outside its metadata lock.
 pub trait ConnectionFactory: Send + Sync {
     type Connection: pool::PoolableConnection;
 
-    fn create_connection(&self) -> Result<Self::Connection, OxidbError>;
+    fn create_connection(
+        &self,
+        request: CreationRequest<'_>,
+    ) -> Result<Self::Connection, OxidbError>;
 }
 
 /// Statistics for connection pool monitoring
@@ -114,7 +167,7 @@ pub struct PoolConfig {
     pub max_connections: usize,
     /// Maximum time spent waiting/retrying for a ready connection; zero permits
     /// immediate ready checkout without waiting or creating a connection.
-    /// Factory callbacks run synchronously; a late factory result is not granted.
+    /// Factory callbacks receive a cooperative budget; a late result is not granted.
     pub connection_timeout: Duration,
     /// Idle expiry, except valid connections retained at the minimum floor.
     pub max_idle_time: Duration,
@@ -318,6 +371,26 @@ mod tests {
             .unwrap();
         assert_eq!(config.connection_timeout, Duration::ZERO);
         assert_eq!(config.cleanup_interval, Duration::from_secs(7));
+    }
+
+    #[test]
+    fn creation_cancellation_distinguishes_shutdown_and_actual_budget_expiry() {
+        let shutdown = AtomicBool::new(false);
+        let started = Instant::now();
+        let pending = CreationRequest {
+            shutdown: &shutdown,
+            budget: Some((started, Duration::from_secs(60))),
+        };
+        let expired =
+            CreationRequest { shutdown: &shutdown, budget: Some((started, Duration::ZERO)) };
+        let unbounded = CreationRequest { shutdown: &shutdown, budget: None };
+        assert_eq!(pending.cancellation(), None);
+        assert_eq!(unbounded.cancellation(), None);
+        assert_eq!(expired.cancellation(), Some(CreationCancellation::DeadlineExpired));
+        shutdown.store(true, Ordering::Release);
+        for request in [pending, expired, unbounded] {
+            assert_eq!(request.cancellation(), Some(CreationCancellation::PoolClosed));
+        }
     }
 
     #[test]

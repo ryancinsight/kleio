@@ -3,7 +3,7 @@
 //! This module provides a thread-safe connection pool for database connections,
 //! following SOLID principles and implementing proper resource management.
 
-use super::{ConnectionFactory, PoolConfig};
+use super::{ConnectionFactory, CreationCancellation, CreationRequest, PoolConfig};
 use crate::core::common::{OxidbError, ResultExt};
 use std::collections::VecDeque;
 use std::sync::{
@@ -246,7 +246,9 @@ fn replenish_minimum<F: ConnectionFactory>(
         if control.shutdown.load(Ordering::Acquire) {
             break;
         }
-        let mut connection = control.factory.create_connection()?;
+        let mut connection = control
+            .factory
+            .create_connection(CreationRequest { shutdown: &control.shutdown, budget: None })?;
         if !validate_and_mark(&mut connection) {
             return Err(OxidbError::Other("Factory returned an invalid connection".into()));
         }
@@ -283,12 +285,15 @@ where
     pub fn new(config: PoolConfig, factory: F) -> Result<Self, OxidbError> {
         config.validate()?;
         // Initialize the minimum before exposing a pool or starting its worker.
+        let control = Arc::new(FactoryControl { factory, shutdown: AtomicBool::new(false) });
         let mut state = PoolInner::new(config.clone());
         state.available.try_reserve_exact(config.min_connections).map_err(|error| {
             OxidbError::Other(format!("Failed to reserve initial pool capacity: {error}"))
         })?;
         for _ in 0..config.min_connections {
-            let mut connection = factory.create_connection()?;
+            let mut connection = control
+                .factory
+                .create_connection(CreationRequest { shutdown: &control.shutdown, budget: None })?;
             if !validate_and_mark(&mut connection) {
                 return Err(OxidbError::Other("Factory returned an invalid connection".into()));
             }
@@ -298,7 +303,6 @@ where
         let connection_available = Arc::new(Condvar::new());
         let cleanup_inner = Arc::downgrade(&inner);
         let cleanup_available = Arc::downgrade(&connection_available);
-        let control = Arc::new(FactoryControl { factory, shutdown: AtomicBool::new(false) });
         let control_weak = Arc::downgrade(&control);
 
         // Park until work is due. An unpark permit cannot be lost if shutdown races with parking.
@@ -373,7 +377,18 @@ where
                 // nor manual addition can oversubscribe while it runs.
                 drop(inner);
                 let slot = SlotReservation::new(&self.inner, Some(&self.connection_available));
-                let connection = self.control.factory.create_connection()?;
+                let request = CreationRequest {
+                    shutdown: &self.control.shutdown,
+                    budget: Some((start_time, timeout)),
+                };
+                match request.cancellation() {
+                    Some(CreationCancellation::PoolClosed) => return Err(closed_pool()),
+                    Some(CreationCancellation::DeadlineExpired) => {
+                        return Err(OxidbError::Other("Timeout waiting for connection".into()));
+                    }
+                    None => {}
+                }
+                let connection = self.control.factory.create_connection(request)?;
                 return self
                     .grant_reserved::<true>(slot, connection, start_time, timeout)?
                     .ok_or_else(|| {
@@ -605,7 +620,10 @@ mod tests {
     impl ConnectionFactory for RejectFactory {
         type Connection = MockConnection;
 
-        fn create_connection(&self) -> Result<MockConnection, OxidbError> {
+        fn create_connection(
+            &self,
+            _request: CreationRequest<'_>,
+        ) -> Result<MockConnection, OxidbError> {
             Err(OxidbError::Other("synthetic factory failure".into()))
         }
     }
@@ -614,12 +632,15 @@ mod tests {
 
     impl<C> ConnectionFactory for TestFactory<C>
     where
-        C: Fn() -> Result<MockConnection, OxidbError> + Send + Sync,
+        C: for<'a> Fn(CreationRequest<'a>) -> Result<MockConnection, OxidbError> + Send + Sync,
     {
         type Connection = MockConnection;
 
-        fn create_connection(&self) -> Result<MockConnection, OxidbError> {
-            (self.0)()
+        fn create_connection(
+            &self,
+            request: CreationRequest<'_>,
+        ) -> Result<MockConnection, OxidbError> {
+            (self.0)(request)
         }
     }
 
@@ -1109,7 +1130,7 @@ mod tests {
     fn factory_creates_first_connection_and_warm_reuse_does_not_create() {
         let calls = Arc::new(AtomicUsize::new(0));
         let observed = calls.clone();
-        let factory = TestFactory(move || {
+        let factory = TestFactory(move |_: CreationRequest<'_>| {
             observed.fetch_add(1, Ordering::Relaxed);
             Ok(MockConnection::new())
         });
@@ -1133,20 +1154,22 @@ mod tests {
     #[allow(clippy::panic)]
     fn failed_invalid_and_panicking_factories_do_not_lose_reserved_capacity() {
         let calls = AtomicUsize::new(0);
-        let factory = TestFactory(move || match calls.fetch_add(1, Ordering::Relaxed) {
-            0 => Err(OxidbError::Other("synthetic creation failure".into())),
-            1 => panic!("synthetic creation panic"),
-            2 => {
-                let connection = MockConnection::new();
-                connection.invalidate();
-                Ok(connection)
+        let factory = TestFactory(move |_: CreationRequest<'_>| {
+            match calls.fetch_add(1, Ordering::Relaxed) {
+                0 => Err(OxidbError::Other("synthetic creation failure".into())),
+                1 => panic!("synthetic creation panic"),
+                2 => {
+                    let connection = MockConnection::new();
+                    connection.invalidate();
+                    Ok(connection)
+                }
+                3 => {
+                    let mut connection = MockConnection::new();
+                    connection.on_mark = Some(Box::new(|| panic!("synthetic mark panic")));
+                    Ok(connection)
+                }
+                _ => Ok(MockConnection::new()),
             }
-            3 => {
-                let mut connection = MockConnection::new();
-                connection.on_mark = Some(Box::new(|| panic!("synthetic mark panic")));
-                Ok(connection)
-            }
-            _ => Ok(MockConnection::new()),
         });
         let config = PoolConfig { min_connections: 0, max_connections: 1, ..PoolConfig::default() };
         let pool = ConnectionPool::new(config, factory).unwrap();
@@ -1171,7 +1194,7 @@ mod tests {
         let (release_tx, release_rx) = std::sync::mpsc::channel();
         let release = Mutex::new(release_rx);
         let calls = AtomicUsize::new(0);
-        let factory = TestFactory(move || {
+        let factory = TestFactory(move |_: CreationRequest<'_>| {
             if calls.fetch_add(1, Ordering::Relaxed) == 0 {
                 entered_tx.send(()).unwrap();
                 release.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
@@ -1218,7 +1241,7 @@ mod tests {
     #[test]
     #[allow(clippy::panic)]
     fn zero_wait_does_not_invoke_factory_when_no_connection_is_ready() {
-        let factory = TestFactory(|| -> Result<MockConnection, OxidbError> {
+        let factory = TestFactory(|_: CreationRequest<'_>| -> Result<MockConnection, OxidbError> {
             panic!("zero wait must not invoke factory")
         });
         let pool = ConnectionPool::new(
@@ -1243,7 +1266,7 @@ mod tests {
     fn constructor_warms_minimum_and_checkout_reuses_the_initial_connections() {
         let calls = Arc::new(AtomicUsize::new(0));
         let observed = calls.clone();
-        let factory = TestFactory(move || {
+        let factory = TestFactory(move |_: CreationRequest<'_>| {
             observed.fetch_add(1, Ordering::Relaxed);
             Ok(MockConnection::new())
         });
@@ -1267,7 +1290,7 @@ mod tests {
             let calls = AtomicUsize::new(0);
             let disposed = Arc::new(AtomicUsize::new(0));
             let observed = disposed.clone();
-            let factory = TestFactory(move || {
+            let factory = TestFactory(move |_: CreationRequest<'_>| {
                 let index = calls.fetch_add(1, Ordering::Relaxed);
                 if index == 1 {
                     match phase {
@@ -1307,7 +1330,7 @@ mod tests {
     fn cleanup_respects_live_minimum_and_replenishes_after_invalid_connection() {
         let calls = Arc::new(AtomicUsize::new(0));
         let observed = calls.clone();
-        let factory = TestFactory(move || {
+        let factory = TestFactory(move |_: CreationRequest<'_>| {
             observed.fetch_add(1, Ordering::Relaxed);
             Ok(MockConnection::new())
         });
@@ -1346,15 +1369,17 @@ mod tests {
     #[allow(clippy::panic)]
     fn replenishment_retries_failure_invalid_and_panic_without_losing_capacity() {
         let calls = AtomicUsize::new(0);
-        let factory = TestFactory(move || match calls.fetch_add(1, Ordering::Relaxed) {
-            0 => Err(OxidbError::Other("synthetic maintenance creation failure".into())),
-            1 => panic!("synthetic maintenance creation panic"),
-            2 => {
-                let connection = MockConnection::new();
-                connection.invalidate();
-                Ok(connection)
+        let factory = TestFactory(move |_: CreationRequest<'_>| {
+            match calls.fetch_add(1, Ordering::Relaxed) {
+                0 => Err(OxidbError::Other("synthetic maintenance creation failure".into())),
+                1 => panic!("synthetic maintenance creation panic"),
+                2 => {
+                    let connection = MockConnection::new();
+                    connection.invalidate();
+                    Ok(connection)
+                }
+                _ => Ok(MockConnection::new()),
             }
-            _ => Ok(MockConnection::new()),
         });
         let pool = ConnectionPool::new(
             PoolConfig { min_connections: 0, max_connections: 1, ..PoolConfig::default() },
@@ -1382,7 +1407,7 @@ mod tests {
     fn maintenance_worker_replenishes_after_failed_return() {
         let (created_tx, created_rx) = std::sync::mpsc::channel();
         let calls = AtomicUsize::new(0);
-        let factory = TestFactory(move || {
+        let factory = TestFactory(move |_: CreationRequest<'_>| {
             let connection = MockConnection::new();
             if calls.fetch_add(1, Ordering::Relaxed) > 0 {
                 created_tx.send(connection.id).unwrap();
@@ -1482,7 +1507,7 @@ mod tests {
         let release = Mutex::new(release_rx);
         let drops = Arc::new(AtomicUsize::new(0));
         let observed = drops.clone();
-        let factory = TestFactory(move || {
+        let factory = TestFactory(move |_: CreationRequest<'_>| {
             entered_tx.send(()).unwrap();
             release.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
             let mut connection = MockConnection::new();
@@ -1521,7 +1546,7 @@ mod tests {
         let (disposed_tx, disposed_rx) = std::sync::mpsc::channel();
         let release = Mutex::new(release_rx);
         let calls = AtomicUsize::new(0);
-        let factory = TestFactory(move || {
+        let factory = TestFactory(move |_: CreationRequest<'_>| {
             let mut connection = MockConnection::new();
             if calls.fetch_add(1, Ordering::Relaxed) > 0 {
                 entered_tx.send(()).unwrap();
@@ -1587,6 +1612,82 @@ mod tests {
             matches!(pool.get_connection(), Err(OxidbError::Other(message)) if message == "Pool metadata lock is poisoned")
         );
         assert!(pool.stats().is_err());
+    }
+
+    #[test]
+    fn cooperative_factory_observes_expired_checkout_budget() {
+        let factory = TestFactory(|request: CreationRequest<'_>| {
+            assert!(!request.shutdown_requested());
+            assert!(request.remaining().is_some());
+            let started = Instant::now();
+            while !request.is_cancelled() && started.elapsed() < Duration::from_secs(3) {
+                thread::park_timeout(Duration::from_millis(1));
+            }
+            assert!(request.is_cancelled(), "factory must observe logical checkout expiration");
+            assert_eq!(request.remaining(), Some(Duration::ZERO));
+            assert!(!request.shutdown_requested());
+            Err(OxidbError::Other("factory cooperatively expired".into()))
+        });
+        let pool = ConnectionPool::new(
+            PoolConfig {
+                min_connections: 0,
+                max_connections: 1,
+                connection_timeout: Duration::from_millis(250),
+                ..PoolConfig::default()
+            },
+            factory,
+        )
+        .unwrap();
+        assert!(
+            matches!(pool.get_connection(), Err(OxidbError::Other(message)) if message == "factory cooperatively expired")
+        );
+        assert_eq!(pool.stats().unwrap().total, 0);
+    }
+
+    #[test]
+    fn maintenance_factory_observes_cooperative_closure_and_releases_reservation() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (cancelled_tx, cancelled_rx) = std::sync::mpsc::channel();
+        let calls = AtomicUsize::new(0);
+        let factory = TestFactory(move |request: CreationRequest<'_>| {
+            assert_eq!(request.remaining(), None, "minimum creation has no caller budget");
+            if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                assert!(!request.is_cancelled());
+                return Ok(MockConnection::new());
+            }
+            entered_tx.send(()).unwrap();
+            let started = Instant::now();
+            while !request.is_cancelled() && started.elapsed() < Duration::from_secs(3) {
+                thread::park_timeout(Duration::from_millis(1));
+            }
+            let cancelled = request.shutdown_requested() && request.is_cancelled();
+            cancelled_tx.send(cancelled).unwrap();
+            Err(OxidbError::Other("maintenance factory stopped".into()))
+        });
+        let pool = ConnectionPool::new(
+            PoolConfig {
+                min_connections: 1,
+                max_connections: 1,
+                cleanup_interval: Duration::from_millis(5),
+                ..PoolConfig::default()
+            },
+            factory,
+        )
+        .unwrap();
+        let first = pool.get_connection().unwrap();
+        first.as_ref().unwrap().invalidate();
+        drop(first);
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        pool.close().unwrap();
+        assert!(cancelled_rx.recv_timeout(Duration::from_secs(5)).unwrap());
+        let state = pool.inner.lock().unwrap();
+        let (state, timeout) = pool
+            .connection_available
+            .wait_timeout_while(state, Duration::from_secs(5), |state| state.in_use != 0)
+            .unwrap();
+        assert!(!timeout.timed_out());
+        assert!(state.closed);
+        assert_eq!((state.available.len(), state.in_use, state.total_connections()), (0, 0, 0));
     }
 
     #[test]
