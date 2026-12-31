@@ -1,7 +1,7 @@
 //! Frame endpoints advance monotonically in sorted order. Even GROUPS needs only
 //! two cursors. EXCLUDE splits a borrowed frame into at most three runs.
 
-use super::{cmp_order_val, DataType, OxidbError, PartitionCtx};
+use super::{cmp_order_val, DataType, OxidbError, PartitionCtx, RectangularRows};
 use crate::core::query::executor::relational::ast::BinOp;
 use crate::core::query::executor::relational::eval_arith::eval_arith;
 use crate::core::query::executor::relational::frame::{Bound, Exclude, Unit};
@@ -187,7 +187,7 @@ fn numeric_key(key: &DataType, offset: &DataType, add: bool) -> Result<DataType,
 }
 
 pub(super) fn fill_frames(
-    matrix: &mut [Vec<DataType>],
+    matrix: &mut RectangularRows<DataType>,
     call: usize,
     ctx: &PartitionCtx<'_>,
     mut evaluate: impl FnMut(View<'_>) -> Result<DataType, OxidbError>,
@@ -220,9 +220,9 @@ pub(super) fn fill_frames(
                 (physical && !fixed) || matches!(frame.exclude, Exclude::Current | Exclude::Ties);
             let stop = if single { pos + 1 } else { end };
             for &ri in &ctx.part[pos..stop - 1] {
-                matrix[ri][call] = value.clone();
+                matrix.set(ri, call, value.clone());
             }
-            matrix[ctx.part[stop - 1]][call] = value;
+            matrix.set(ctx.part[stop - 1], call, value);
             pos = stop;
         }
         start = end;

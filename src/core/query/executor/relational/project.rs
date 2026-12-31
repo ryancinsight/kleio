@@ -63,9 +63,9 @@ pub(super) fn project_flat(
         win_ranges.push((start, win_calls.len()));
     }
     let win_matrix = if win_calls.is_empty() {
-        Vec::new()
+        None
     } else {
-        eval_windows(&data.rows, &data.layout, params, &win_calls)?
+        Some(eval_windows(&data.rows, &data.layout, params, &win_calls)?)
     };
     let out_layout = build_output_layout(&data.layout, items)?;
     let mut out_rows = Vec::with_capacity(data.rows.len());
@@ -92,8 +92,8 @@ pub(super) fn project_flat(
                     let mut ctx = EvalCtx::new(&data.layout, row.cells(), params);
                     ctx.outer = outer;
                     ctx.subquery_runner = subquery_runner;
-                    if !win_matrix.is_empty() {
-                        ctx.window_values = Some(&win_matrix[row_idx][*ws..*we]);
+                    if let Some(matrix) = &win_matrix {
+                        ctx.window_values = Some(&matrix[row_idx][*ws..*we]);
                     }
                     let mut cursor = 0;
                     cells.push(eval_expr(expr, &ctx, &mut cursor)?);

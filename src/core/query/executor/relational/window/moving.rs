@@ -5,7 +5,7 @@ use super::super::agg::{eval_single_agg, finish_integer, AggCall};
 use super::super::ast::AggKind;
 use super::super::frame::Exclude;
 use super::frames::fill_frames;
-use super::{column_slot, DataType, OxidbError, PartitionCtx};
+use super::{column_slot, DataType, OxidbError, PartitionCtx, RectangularRows};
 use std::ops::Range;
 
 #[derive(Default)]
@@ -65,7 +65,7 @@ fn integer_column(ctx: &PartitionCtx<'_>, call: &AggCall) -> Result<Option<usize
 }
 
 pub(super) fn aggregate(
-    matrix: &mut [Vec<DataType>],
+    matrix: &mut RectangularRows<DataType>,
     index: usize,
     ctx: &PartitionCtx<'_>,
     call: &AggCall,

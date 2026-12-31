@@ -3,7 +3,10 @@
 use std::collections::TryReserveError;
 use std::ops::Index;
 
+mod rectangular;
 mod reservation;
+
+pub(crate) use rectangular::RectangularRows;
 
 /// Contiguous row storage (`cells` + `offsets`) replacing nested `Vec<Vec<T>>` row buffers.
 #[derive(Debug, Clone, PartialEq, Eq)]
