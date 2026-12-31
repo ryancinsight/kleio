@@ -782,6 +782,9 @@ impl Drop for BufferPoolManager {
 }
 
 #[cfg(test)]
+mod flush_tests;
+
+#[cfg(test)]
 mod ownership_tests;
 
 #[cfg(test)]
