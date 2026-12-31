@@ -3,6 +3,7 @@
 //! This module provides a thread-safe connection pool for database connections,
 //! following SOLID principles and implementing proper resource management.
 
+use super::PoolConfig;
 use crate::core::common::{OxidbError, ResultExt};
 use std::collections::VecDeque;
 use std::sync::{
@@ -30,34 +31,6 @@ pub trait PoolableConnection: Send + Sync {
 
     /// Mark the connection as used
     fn mark_used(&mut self);
-}
-
-/// Configuration for the connection pool
-/// Follows CUPID's Composable principle
-#[derive(Debug, Clone)]
-pub struct PoolConfig {
-    /// Minimum number of connections to maintain
-    pub min_connections: usize,
-    /// Maximum number of connections allowed
-    pub max_connections: usize,
-    /// Maximum time a connection can be idle before being closed
-    pub max_idle_time: Duration,
-    /// Maximum time spent waiting/retrying for a ready connection; callbacks are synchronous
-    pub connection_timeout: Duration,
-    /// How often to check for idle connections to clean up
-    pub cleanup_interval: Duration,
-}
-
-impl Default for PoolConfig {
-    fn default() -> Self {
-        Self {
-            min_connections: 1,
-            max_connections: 10,
-            max_idle_time: Duration::from_secs(300), // 5 minutes
-            connection_timeout: Duration::from_secs(30),
-            cleanup_interval: Duration::from_secs(60),
-        }
-    }
 }
 
 /// A pooled connection wrapper
@@ -219,8 +192,11 @@ pub struct ConnectionPool<T: PoolableConnection> {
 
 impl<T: PoolableConnection + 'static> ConnectionPool<T> {
     /// Create a new connection pool with the given configuration
-    #[must_use]
-    pub fn new(config: PoolConfig) -> Self {
+    ///
+    /// # Errors
+    /// Returns a configuration error before starting maintenance if capacity is invalid.
+    pub fn new(config: PoolConfig) -> Result<Self, OxidbError> {
+        config.validate()?;
         let inner = Arc::new(Mutex::new(PoolInner::new(config.clone())));
         let connection_available = Arc::new(Condvar::new());
         let cleanup_inner = Arc::downgrade(&inner);
@@ -250,7 +226,7 @@ impl<T: PoolableConnection + 'static> ConnectionPool<T> {
             }
         });
 
-        Self { inner, connection_available, cleanup_handle: Some(cleanup_handle), shutdown }
+        Ok(Self { inner, connection_available, cleanup_handle: Some(cleanup_handle), shutdown })
     }
 
     /// Get a connection from the pool
@@ -833,7 +809,8 @@ mod tests {
             let pool = ConnectionPool::<MockConnection>::new(PoolConfig {
                 cleanup_interval: Duration::from_secs(60),
                 ..PoolConfig::default()
-            });
+            })
+            .unwrap();
             // Give the cleanup thread a chance to park before dropping the pool.
             thread::sleep(Duration::from_millis(40));
             drop(pool);
@@ -882,9 +859,34 @@ mod tests {
     }
 
     #[test]
+    fn pool_rejects_invalid_capacity_at_public_constructor() {
+        for config in [
+            PoolConfig { min_connections: 2, max_connections: 1, ..PoolConfig::default() },
+            PoolConfig { min_connections: 0, max_connections: 0, ..PoolConfig::default() },
+        ] {
+            assert!(matches!(
+                ConnectionPool::<MockConnection>::new(config),
+                Err(OxidbError::Configuration(_))
+            ));
+        }
+        let pool = ConnectionPool::<MockConnection>::new(PoolConfig {
+            min_connections: 0,
+            max_connections: 1,
+            connection_timeout: Duration::ZERO,
+            ..PoolConfig::default()
+        })
+        .unwrap();
+        pool.add_connection(MockConnection::new()).unwrap();
+        let first = pool.get_connection().unwrap();
+        assert!(matches!(pool.get_connection(), Err(OxidbError::Other(_))));
+        drop(first);
+        assert!(pool.get_connection().is_ok());
+    }
+
+    #[test]
     fn test_pool_creation() {
         let config = PoolConfig::default();
-        let pool: ConnectionPool<MockConnection> = ConnectionPool::new(config);
+        let pool: ConnectionPool<MockConnection> = ConnectionPool::new(config).unwrap();
         let stats = pool.stats().unwrap();
 
         assert_eq!(stats.available, 0);
@@ -895,7 +897,7 @@ mod tests {
     #[test]
     fn test_add_connection() {
         let config = PoolConfig::default();
-        let pool = ConnectionPool::new(config);
+        let pool = ConnectionPool::new(config).unwrap();
         let connection = MockConnection::new();
 
         pool.add_connection(connection).unwrap();
@@ -908,7 +910,7 @@ mod tests {
     #[test]
     fn test_connection_return() {
         let config = PoolConfig::default();
-        let pool = ConnectionPool::new(config);
+        let pool = ConnectionPool::new(config).unwrap();
         let connection = MockConnection::new();
         let _reset_count_before = connection.reset_count.load(Ordering::SeqCst);
 

@@ -114,170 +114,129 @@ pub struct PoolStatistics {
     pub connections_destroyed: u64,
 }
 
-/// Connection pool configuration
-#[derive(Debug, Clone)]
+/// Validated connection-pool settings shared by builders and the pool.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolConfig {
+    /// Requested minimum connection count. The manually seeded pool does not yet
+    /// replenish automatically.
     pub min_connections: usize,
+    /// Maximum ready, checked-out and reserved connections combined.
     pub max_connections: usize,
-    pub acquire_timeout: Duration,
+    /// Maximum time spent waiting/retrying for a ready connection; zero permits
+    /// immediate checkout without waiting. Synchronous callbacks are not cancelled.
+    pub connection_timeout: Duration,
+    /// Maximum time a connection can be idle before being closed.
     pub max_idle_time: Duration,
-    pub validation_interval: Duration,
-    pub enable_metrics: bool,
+    /// How often to check for expired idle connections, clamped to at least five milliseconds.
+    pub cleanup_interval: Duration,
 }
 
 impl Default for PoolConfig {
     fn default() -> Self {
-        Self {
-            min_connections: 5,
-            max_connections: 50,
-            acquire_timeout: Duration::from_secs(30),
-            max_idle_time: Duration::from_secs(300), // 5 minutes
-            validation_interval: Duration::from_secs(60),
-            enable_metrics: true,
-        }
+        Self::DEFAULT
     }
 }
 
 impl PoolConfig {
-    /// Creates a new `PoolConfig` builder
+    const DEFAULT: Self = Self {
+        min_connections: 1,
+        max_connections: 10,
+        connection_timeout: Duration::from_secs(30),
+        max_idle_time: Duration::from_secs(300),
+        cleanup_interval: Duration::from_secs(60),
+    };
+
+    /// Creates a builder with the same defaults as the running pool.
     #[must_use]
     pub const fn builder() -> PoolConfigBuilder {
-        PoolConfigBuilder::new()
+        PoolConfigBuilder(Self::DEFAULT)
     }
 
-    /// Validates the configuration
+    /// Validates capacity before the pool starts background maintenance.
     ///
     /// # Errors
-    /// Returns `OxidbError::Configuration` if:
-    /// - `min_connections` is greater than `max_connections`
-    /// - `max_connections` is zero
-    /// - `acquire_timeout` is zero
+    /// Returns `OxidbError::Configuration` for a zero maximum or a minimum above it.
     pub fn validate(&self) -> Result<(), OxidbError> {
-        if self.min_connections > self.max_connections {
-            return Err(OxidbError::Configuration(
-                "min_connections cannot be greater than max_connections".to_string(),
-            ));
-        }
-
         if self.max_connections == 0 {
             return Err(OxidbError::Configuration(
                 "max_connections must be greater than 0".to_string(),
             ));
         }
-
-        if self.acquire_timeout.is_zero() {
+        if self.min_connections > self.max_connections {
             return Err(OxidbError::Configuration(
-                "acquire_timeout must be greater than 0".to_string(),
+                "min_connections cannot be greater than max_connections".to_string(),
             ));
         }
-
         Ok(())
     }
 
-    /// Creates a configuration for high-throughput scenarios
+    /// Creates a configuration for high-throughput scenarios.
     #[must_use]
     pub const fn for_high_throughput() -> Self {
         Self {
             min_connections: 20,
             max_connections: 200,
-            acquire_timeout: Duration::from_secs(10),
+            connection_timeout: Duration::from_secs(10),
             max_idle_time: Duration::from_secs(120),
-            validation_interval: Duration::from_secs(30),
-            enable_metrics: true,
+            cleanup_interval: Duration::from_secs(30),
         }
     }
 
-    /// Creates a configuration for low-resource scenarios
+    /// Creates a configuration for low-resource scenarios.
     #[must_use]
     pub const fn for_low_resource() -> Self {
         Self {
             min_connections: 2,
             max_connections: 10,
-            acquire_timeout: Duration::from_secs(60),
+            connection_timeout: Duration::from_secs(60),
             max_idle_time: Duration::from_secs(600),
-            validation_interval: Duration::from_secs(120),
-            enable_metrics: false,
+            cleanup_interval: Duration::from_secs(120),
         }
     }
 }
 
-/// Builder for `PoolConfig` (Builder Pattern)
+/// Builder for the connection pool's authoritative configuration.
 #[derive(Debug)]
-pub struct PoolConfigBuilder {
-    min_connections: Option<usize>,
-    max_connections: Option<usize>,
-    acquire_timeout: Option<Duration>,
-    max_idle_time: Option<Duration>,
-    validation_interval: Option<Duration>,
-    enable_metrics: Option<bool>,
-}
+pub struct PoolConfigBuilder(PoolConfig);
 
 impl PoolConfigBuilder {
-    const fn new() -> Self {
-        Self {
-            min_connections: None,
-            max_connections: None,
-            acquire_timeout: None,
-            max_idle_time: None,
-            validation_interval: None,
-            enable_metrics: None,
-        }
-    }
-
     #[must_use]
     pub const fn min_connections(mut self, min: usize) -> Self {
-        self.min_connections = Some(min);
+        self.0.min_connections = min;
         self
     }
 
     #[must_use]
     pub const fn max_connections(mut self, max: usize) -> Self {
-        self.max_connections = Some(max);
+        self.0.max_connections = max;
         self
     }
 
     #[must_use]
-    pub const fn acquire_timeout(mut self, timeout: Duration) -> Self {
-        self.acquire_timeout = Some(timeout);
+    pub const fn connection_timeout(mut self, timeout: Duration) -> Self {
+        self.0.connection_timeout = timeout;
         self
     }
 
     #[must_use]
     pub const fn max_idle_time(mut self, idle_time: Duration) -> Self {
-        self.max_idle_time = Some(idle_time);
+        self.0.max_idle_time = idle_time;
         self
     }
 
     #[must_use]
-    pub const fn validation_interval(mut self, interval: Duration) -> Self {
-        self.validation_interval = Some(interval);
+    pub const fn cleanup_interval(mut self, interval: Duration) -> Self {
+        self.0.cleanup_interval = interval;
         self
     }
 
-    #[must_use]
-    pub const fn enable_metrics(mut self, enable: bool) -> Self {
-        self.enable_metrics = Some(enable);
-        self
-    }
-
-    /// Builds the `PoolConfig` from the builder
+    /// Builds and validates the configuration.
     ///
     /// # Errors
-    /// Returns `OxidbError::Configuration` if the configuration validation fails
+    /// Returns `OxidbError::Configuration` if capacity is invalid.
     pub fn build(self) -> Result<PoolConfig, OxidbError> {
-        let config = PoolConfig {
-            min_connections: self.min_connections.unwrap_or(5),
-            max_connections: self.max_connections.unwrap_or(50),
-            acquire_timeout: self.acquire_timeout.unwrap_or_else(|| Duration::from_secs(30)),
-            max_idle_time: self.max_idle_time.unwrap_or_else(|| Duration::from_secs(300)),
-            validation_interval: self
-                .validation_interval
-                .unwrap_or_else(|| Duration::from_secs(60)),
-            enable_metrics: self.enable_metrics.unwrap_or(true),
-        };
-
-        config.validate()?;
-        Ok(config)
+        self.0.validate()?;
+        Ok(self.0)
     }
 }
 
@@ -354,6 +313,20 @@ mod tests {
         // Invalid: max = 0
         let config = PoolConfig::builder().max_connections(0).build();
         assert!(config.is_err());
+    }
+
+    #[test]
+    fn builder_and_pool_defaults_match_and_allow_immediate_checkout() {
+        assert_eq!(PoolConfig::builder().build().unwrap(), PoolConfig::default());
+        let config = PoolConfig::builder()
+            .min_connections(0)
+            .max_connections(1)
+            .connection_timeout(Duration::ZERO)
+            .cleanup_interval(Duration::from_secs(7))
+            .build()
+            .unwrap();
+        assert_eq!(config.connection_timeout, Duration::ZERO);
+        assert_eq!(config.cleanup_interval, Duration::from_secs(7));
     }
 
     #[test]
