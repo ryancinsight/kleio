@@ -326,13 +326,13 @@ mod tests {
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let row = (0..3).map(|i| {
                 if i == 1 {
-                    panic!("synthetic row iterator failure");
+                    panic!("injected row");
                 }
                 Ok::<_, ()>(9_u8)
             });
             let _ = batch.try_push_row(row);
         }));
-        assert!(panicked.is_err());
+        assert_eq!(panicked.unwrap_err().downcast_ref::<&str>(), Some(&"injected row"));
         assert_eq!(batch.cells(), &[1]);
         assert_eq!(batch.len(), 1);
         batch.push_row([2]);
@@ -412,13 +412,13 @@ mod tests {
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let row = (0..2).map(|i| {
                 if i == 1 {
-                    panic!("synthetic input panic");
+                    panic!("injected input");
                 }
                 Ok::<_, ()>(8)
             });
             let _ = batch.try_push_bounded_row(2, 3, 6, row);
         }));
-        assert!(panicked.is_err());
+        assert_eq!(panicked.unwrap_err().downcast_ref::<&str>(), Some(&"injected input"));
         assert_eq!(batch.cells(), &[1, 2]);
         assert_eq!(batch.len(), 1);
         batch.try_push_bounded_row(2, 3, 6, Misleading { remaining: 2 }).unwrap();
@@ -468,11 +468,12 @@ mod tests {
         assert_eq!(batch.cells().len(), 1);
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             batch.push_row((0..2).map(|i| {
-                assert_eq!(i, 0, "synthetic iterator unwind");
+                assert_eq!(i, 0, "injected unwind");
                 Tracked(&dropped)
             }));
         }));
-        assert!(panicked.is_err());
+        let message = panicked.unwrap_err().downcast::<String>().unwrap();
+        assert!(message.contains("injected unwind"));
         assert_eq!(dropped.get(), 3);
         assert_eq!(batch.cells().len(), 1);
         drop(batch);

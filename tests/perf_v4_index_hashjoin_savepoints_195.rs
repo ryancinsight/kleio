@@ -1,6 +1,6 @@
 //! Integration tests for #195: index-backed v4 scans, hash joins, and delta savepoints.
 
-use kleio::{Connection, QueryResult, Value};
+use kleio::{Connection, OxidbError, QueryResult, Value};
 
 fn rows(conn: &mut Connection, sql: &str) -> Vec<Vec<Value>> {
     match conn.query(sql).expect("query should succeed") {
@@ -54,7 +54,16 @@ fn pk_lookup_and_secondary_unique_index_seeks_return_exact_rows() {
     let dup = conn.execute(
         "INSERT INTO users (id, email, dept, ranknum) VALUES (500, 'u42@ex.test', 'eng', 1)",
     );
-    assert!(dup.is_err(), "duplicate UNIQUE index value must be rejected");
+    assert!(matches!(
+        dup,
+        Err(OxidbError::ConstraintViolation(message))
+            if message == "Duplicate value violates UNIQUE index 'idx_users_email'"
+    ));
+    assert_eq!(rows(&mut conn, "SELECT id FROM users WHERE id = 500"), Vec::<Vec<Value>>::new());
+    assert_eq!(
+        rows(&mut conn, "SELECT id FROM users WHERE email = 'u42@ex.test'"),
+        vec![vec![Value::Integer(42)]]
+    );
 
     conn.execute("UPDATE users SET email = 'updated@ex.test' WHERE id = 42").expect("update");
     assert_eq!(
