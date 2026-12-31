@@ -82,22 +82,12 @@ impl ConnectionInfo {
     }
 }
 
-/// Connection factory trait for dependency injection (Dependency Inversion Principle)
+/// Creates an unpooled database connection. The pool owns validation, leasing,
+/// reset and capacity accounting; factories execute outside its metadata lock.
 pub trait ConnectionFactory: Send + Sync {
-    type Connection: DatabaseConnection;
+    type Connection: pool::PoolableConnection;
 
     fn create_connection(&self) -> Result<Self::Connection, OxidbError>;
-    fn validate_connection(&self, connection: &Self::Connection) -> bool;
-}
-
-/// Database connection trait (Interface Segregation Principle)
-pub trait DatabaseConnection: Send + Sync {
-    fn id(&self) -> ConnectionId;
-    fn info(&self) -> &ConnectionInfo;
-    fn info_mut(&mut self) -> &mut ConnectionInfo;
-    fn is_active(&self) -> bool;
-    fn close(&mut self) -> Result<(), OxidbError>;
-    fn reset(&mut self) -> Result<(), OxidbError>;
 }
 
 /// Statistics for connection pool monitoring
@@ -123,7 +113,8 @@ pub struct PoolConfig {
     /// Maximum ready, checked-out and reserved connections combined.
     pub max_connections: usize,
     /// Maximum time spent waiting/retrying for a ready connection; zero permits
-    /// immediate checkout without waiting. Synchronous callbacks are not cancelled.
+    /// immediate ready checkout without waiting or creating a connection.
+    /// Factory callbacks run synchronously; a late factory result is not granted.
     pub connection_timeout: Duration,
     /// Maximum time a connection can be idle before being closed.
     pub max_idle_time: Duration,

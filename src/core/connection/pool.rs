@@ -3,7 +3,7 @@
 //! This module provides a thread-safe connection pool for database connections,
 //! following SOLID principles and implementing proper resource management.
 
-use super::PoolConfig;
+use super::{ConnectionFactory, PoolConfig};
 use crate::core::common::{OxidbError, ResultExt};
 use std::collections::VecDeque;
 use std::sync::{
@@ -131,14 +131,11 @@ struct PoolInner<T: PoolableConnection> {
     in_use: usize,
     /// Pool configuration
     config: PoolConfig,
-    /// Condition variable for waiting threads (unused in current implementation)
-    #[allow(dead_code)]
-    condvar: Condvar,
 }
 
 impl<T: PoolableConnection> PoolInner<T> {
     const fn new(config: PoolConfig) -> Self {
-        Self { available: VecDeque::new(), in_use: 0, config, condvar: Condvar::new() }
+        Self { available: VecDeque::new(), in_use: 0, config }
     }
 
     fn total_connections(&self) -> usize {
@@ -179,9 +176,11 @@ fn cleanup_idle_connections<T: PoolableConnection>(
 
 /// A thread-safe connection pool
 /// Follows SOLID's Single Responsibility Principle
-pub struct ConnectionPool<T: PoolableConnection> {
+pub struct ConnectionPool<F: ConnectionFactory> {
     /// Internal pool state
-    inner: Arc<Mutex<PoolInner<T>>>,
+    inner: Arc<Mutex<PoolInner<F::Connection>>>,
+    /// Statically dispatched connection factory.
+    factory: F,
     /// Condition variable for waiting on available connections
     connection_available: Arc<Condvar>,
     /// Handle to the cleanup thread
@@ -190,12 +189,15 @@ pub struct ConnectionPool<T: PoolableConnection> {
     shutdown: Arc<AtomicBool>,
 }
 
-impl<T: PoolableConnection + 'static> ConnectionPool<T> {
+impl<F: ConnectionFactory + 'static> ConnectionPool<F>
+where
+    F::Connection: 'static,
+{
     /// Create a new connection pool with the given configuration
     ///
     /// # Errors
     /// Returns a configuration error before starting maintenance if capacity is invalid.
-    pub fn new(config: PoolConfig) -> Result<Self, OxidbError> {
+    pub fn new(config: PoolConfig, factory: F) -> Result<Self, OxidbError> {
         config.validate()?;
         let inner = Arc::new(Mutex::new(PoolInner::new(config.clone())));
         let connection_available = Arc::new(Condvar::new());
@@ -226,11 +228,17 @@ impl<T: PoolableConnection + 'static> ConnectionPool<T> {
             }
         });
 
-        Ok(Self { inner, connection_available, cleanup_handle: Some(cleanup_handle), shutdown })
+        Ok(Self {
+            inner,
+            factory,
+            connection_available,
+            cleanup_handle: Some(cleanup_handle),
+            shutdown,
+        })
     }
 
     /// Get a connection from the pool
-    pub fn get_connection(&self) -> Result<PooledConnection<T>, OxidbError> {
+    pub fn get_connection(&self) -> Result<PooledConnection<F::Connection>, OxidbError> {
         let start_time = Instant::now();
         let mut inner = self.inner.lock().with_static_context("Failed to acquire pool lock")?;
         let timeout = inner.config.connection_timeout;
@@ -239,35 +247,33 @@ impl<T: PoolableConnection + 'static> ConnectionPool<T> {
             if let Some(candidate) = inner.reserve_ready() {
                 drop(inner);
                 let slot = SlotReservation::new(&self.inner, Some(&self.connection_available));
-                // Dispose the candidate before releasing the slot, even on unwind.
-                let mut connection = candidate;
-                if connection.is_valid() {
-                    connection.mark_used();
-                    let checked_out = PooledConnection::new(
-                        connection,
-                        Arc::downgrade(&self.inner),
-                        Arc::downgrade(&self.connection_available),
-                    );
-                    slot.transfer();
-                    return Ok(checked_out);
+                if let Some(connection) =
+                    self.grant_reserved::<false>(slot, candidate, start_time, timeout)?
+                {
+                    return Ok(connection);
                 }
-                drop(connection);
-                drop(slot);
                 if start_time.elapsed() >= timeout {
                     return Err(OxidbError::Other("Timeout waiting for connection".to_string()));
                 }
                 inner = self.inner.lock().with_static_context("Failed to acquire pool lock")?;
                 continue;
             }
-            // Check if we can create a new connection
-            if inner.total_connections() < inner.config.max_connections {
-                // Would need a factory function to create new connections
-                return Err(OxidbError::Other("Connection factory not implemented".to_string()));
-            }
-
             let remaining = timeout.saturating_sub(start_time.elapsed());
             if remaining.is_zero() {
                 return Err(OxidbError::Other("Timeout waiting for connection".to_string()));
+            }
+            if inner.total_connections() < inner.config.max_connections {
+                // Reserve before invoking the factory: neither another checkout
+                // nor manual addition can oversubscribe while it runs.
+                inner.in_use += 1;
+                drop(inner);
+                let slot = SlotReservation::new(&self.inner, Some(&self.connection_available));
+                let connection = self.factory.create_connection()?;
+                return self
+                    .grant_reserved::<true>(slot, connection, start_time, timeout)?
+                    .ok_or_else(|| {
+                        OxidbError::Other("Factory returned an invalid connection".into())
+                    });
             }
 
             // Reuse the returned guard when checking availability after a notification.
@@ -280,6 +286,35 @@ impl<T: PoolableConnection + 'static> ConnectionPool<T> {
             }
             inner = guard;
         }
+    }
+
+    fn grant_reserved<const CREATED: bool>(
+        &self,
+        slot: SlotReservation<'_, F::Connection>,
+        candidate: F::Connection,
+        started: Instant,
+        timeout: Duration,
+    ) -> Result<Option<PooledConnection<F::Connection>>, OxidbError> {
+        // Drop the candidate before releasing its reservation on failure or unwind.
+        let mut slot = slot;
+        let mut connection = candidate;
+        if !connection.is_valid() {
+            return Ok(None);
+        }
+        connection.mark_used();
+        if CREATED && started.elapsed() >= timeout {
+            // Creation cannot be forcibly cancelled. Republish a valid late
+            // result only after it completes, never grant it to an expired requester.
+            slot.connection = Some(connection);
+            return Err(OxidbError::Other("Timeout waiting for connection".to_string()));
+        }
+        let checked_out = PooledConnection::new(
+            connection,
+            Arc::downgrade(&self.inner),
+            Arc::downgrade(&self.connection_available),
+        );
+        slot.transfer();
+        Ok(Some(checked_out))
     }
 
     /// Get pool statistics
@@ -295,7 +330,7 @@ impl<T: PoolableConnection + 'static> ConnectionPool<T> {
     }
 
     /// Add a connection to the pool
-    pub fn add_connection(&self, connection: T) -> Result<(), OxidbError> {
+    pub fn add_connection(&self, connection: F::Connection) -> Result<(), OxidbError> {
         let mut inner = self.inner.lock().with_static_context("Failed to acquire pool lock")?;
 
         if inner.total_connections() < inner.config.max_connections {
@@ -309,7 +344,7 @@ impl<T: PoolableConnection + 'static> ConnectionPool<T> {
     }
 }
 
-impl<T: PoolableConnection> Drop for ConnectionPool<T> {
+impl<F: ConnectionFactory> Drop for ConnectionPool<F> {
     fn drop(&mut self) {
         // Signal shutdown and join the background thread promptly
         self.shutdown.store(true, Ordering::Release);
@@ -421,16 +456,40 @@ mod tests {
         }
     }
 
-    fn test_pool_without_cleanup() -> ConnectionPool<MockConnection> {
+    struct RejectFactory;
+
+    impl ConnectionFactory for RejectFactory {
+        type Connection = MockConnection;
+
+        fn create_connection(&self) -> Result<MockConnection, OxidbError> {
+            Err(OxidbError::Other("synthetic factory failure".into()))
+        }
+    }
+
+    struct TestFactory<C>(C);
+
+    impl<C> ConnectionFactory for TestFactory<C>
+    where
+        C: Fn() -> Result<MockConnection, OxidbError> + Send + Sync,
+    {
+        type Connection = MockConnection;
+
+        fn create_connection(&self) -> Result<MockConnection, OxidbError> {
+            (self.0)()
+        }
+    }
+
+    fn test_pool_without_cleanup() -> ConnectionPool<RejectFactory> {
         test_pool_capacity(1)
     }
 
-    fn test_pool_capacity(max_connections: usize) -> ConnectionPool<MockConnection> {
+    fn test_pool_capacity(max_connections: usize) -> ConnectionPool<RejectFactory> {
         ConnectionPool {
             inner: Arc::new(Mutex::new(PoolInner::new(PoolConfig {
                 max_connections,
                 ..PoolConfig::default()
             }))),
+            factory: RejectFactory,
             connection_available: Arc::new(Condvar::new()),
             cleanup_handle: None,
             shutdown: Arc::new(AtomicBool::new(false)),
@@ -806,10 +865,10 @@ mod tests {
     fn shutdown_wakes_cleanup_before_its_next_interval() {
         let (stopped_tx, stopped_rx) = std::sync::mpsc::channel();
         let worker = thread::spawn(move || {
-            let pool = ConnectionPool::<MockConnection>::new(PoolConfig {
-                cleanup_interval: Duration::from_secs(60),
-                ..PoolConfig::default()
-            })
+            let pool = ConnectionPool::<RejectFactory>::new(
+                PoolConfig { cleanup_interval: Duration::from_secs(60), ..PoolConfig::default() },
+                RejectFactory,
+            )
             .unwrap();
             // Give the cleanup thread a chance to park before dropping the pool.
             thread::sleep(Duration::from_millis(40));
@@ -865,16 +924,19 @@ mod tests {
             PoolConfig { min_connections: 0, max_connections: 0, ..PoolConfig::default() },
         ] {
             assert!(matches!(
-                ConnectionPool::<MockConnection>::new(config),
+                ConnectionPool::<RejectFactory>::new(config, RejectFactory),
                 Err(OxidbError::Configuration(_))
             ));
         }
-        let pool = ConnectionPool::<MockConnection>::new(PoolConfig {
-            min_connections: 0,
-            max_connections: 1,
-            connection_timeout: Duration::ZERO,
-            ..PoolConfig::default()
-        })
+        let pool = ConnectionPool::<RejectFactory>::new(
+            PoolConfig {
+                min_connections: 0,
+                max_connections: 1,
+                connection_timeout: Duration::ZERO,
+                ..PoolConfig::default()
+            },
+            RejectFactory,
+        )
         .unwrap();
         pool.add_connection(MockConnection::new()).unwrap();
         let first = pool.get_connection().unwrap();
@@ -884,9 +946,137 @@ mod tests {
     }
 
     #[test]
+    fn factory_creates_first_connection_and_warm_reuse_does_not_create() {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        let factory = TestFactory(move || {
+            observed.fetch_add(1, Ordering::Relaxed);
+            Ok(MockConnection::new())
+        });
+        let pool = ConnectionPool::new(PoolConfig::default(), factory).unwrap();
+        let first = pool.get_connection().unwrap();
+        let id = first.as_ref().unwrap().connection_id();
+        assert_eq!((pool.stats().unwrap().total, pool.stats().unwrap().in_use), (1, 1));
+        drop(first);
+        let second = pool.get_connection().unwrap();
+        assert_eq!(second.as_ref().unwrap().connection_id(), id);
+        drop(second);
+        assert_eq!(pool.stats().unwrap().available, 1);
+        assert_eq!(calls.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    #[allow(clippy::panic)]
+    fn failed_invalid_and_panicking_factories_do_not_lose_reserved_capacity() {
+        let calls = AtomicUsize::new(0);
+        let factory = TestFactory(move || match calls.fetch_add(1, Ordering::Relaxed) {
+            0 => Err(OxidbError::Other("synthetic creation failure".into())),
+            1 => panic!("synthetic creation panic"),
+            2 => {
+                let connection = MockConnection::new();
+                connection.invalidate();
+                Ok(connection)
+            }
+            3 => {
+                let mut connection = MockConnection::new();
+                connection.on_mark = Some(Box::new(|| panic!("synthetic mark panic")));
+                Ok(connection)
+            }
+            _ => Ok(MockConnection::new()),
+        });
+        let config = PoolConfig { max_connections: 1, ..PoolConfig::default() };
+        let pool = ConnectionPool::new(config, factory).unwrap();
+        for (index, panics) in [false, true, false, true].into_iter().enumerate() {
+            let result =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pool.get_connection()));
+            if panics {
+                assert!(result.is_err(), "attempt {index} must unwind");
+            } else {
+                assert!(matches!(result, Ok(Err(_))), "attempt {index} must fail");
+            }
+            let stats = pool.stats().expect("factory failure must not poison pool");
+            assert_eq!((stats.available, stats.in_use, stats.total), (0, 0, 0));
+        }
+        drop(pool.get_connection().unwrap());
+        assert_eq!(pool.stats().unwrap().available, 1);
+    }
+
+    #[test]
+    fn capacity_one_reserves_creation_until_late_result_is_republished() {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release = Mutex::new(release_rx);
+        let calls = AtomicUsize::new(0);
+        let factory = TestFactory(move || {
+            if calls.fetch_add(1, Ordering::Relaxed) == 0 {
+                entered_tx.send(()).unwrap();
+                release.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+            }
+            Ok(MockConnection::new())
+        });
+        let pool = ConnectionPool::new(
+            PoolConfig {
+                max_connections: 1,
+                connection_timeout: Duration::from_millis(100),
+                ..PoolConfig::default()
+            },
+            factory,
+        )
+        .unwrap();
+        thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                matches!(pool.get_connection(), Err(OxidbError::Other(message))
+                    if message == "Timeout waiting for connection")
+            });
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let reserved = pool.stats().expect("factory must not hold the pool lock");
+            assert_eq!((reserved.available, reserved.in_use, reserved.total), (0, 1, 1));
+            assert!(pool.add_connection(MockConnection::new()).is_err());
+            // B starts after A and exhausts the same budget while A remains parked.
+            // A must therefore be expired when its valid result is released.
+            let b_timed_out = matches!(pool.get_connection(), Err(OxidbError::Other(message))
+                if message == "Timeout waiting for connection");
+            let reserved = pool.stats().unwrap();
+            release_tx.send(()).unwrap();
+            assert!(b_timed_out);
+            assert_eq!((reserved.available, reserved.in_use, reserved.total), (0, 1, 1));
+            assert!(first.join().unwrap(), "expired requester received a late grant");
+        });
+        let available = pool.stats().unwrap();
+        assert_eq!((available.available, available.in_use, available.total), (1, 0, 1));
+        drop(pool.get_connection().unwrap());
+        assert_eq!(pool.stats().unwrap().total, 1);
+    }
+
+    #[test]
+    #[allow(clippy::panic)]
+    fn zero_wait_does_not_invoke_factory_when_no_connection_is_ready() {
+        let factory = TestFactory(|| -> Result<MockConnection, OxidbError> {
+            panic!("zero wait must not invoke factory")
+        });
+        let pool = ConnectionPool::new(
+            PoolConfig {
+                min_connections: 0,
+                max_connections: 1,
+                connection_timeout: Duration::ZERO,
+                ..PoolConfig::default()
+            },
+            factory,
+        )
+        .unwrap();
+        assert!(matches!(
+            pool.get_connection(),
+            Err(OxidbError::Other(message)) if message == "Timeout waiting for connection"
+        ));
+        pool.add_connection(MockConnection::new()).unwrap();
+        drop(pool.get_connection().unwrap());
+    }
+
+    #[test]
     fn test_pool_creation() {
         let config = PoolConfig::default();
-        let pool: ConnectionPool<MockConnection> = ConnectionPool::new(config).unwrap();
+        let pool: ConnectionPool<RejectFactory> =
+            ConnectionPool::new(config, RejectFactory).unwrap();
         let stats = pool.stats().unwrap();
 
         assert_eq!(stats.available, 0);
@@ -897,7 +1087,7 @@ mod tests {
     #[test]
     fn test_add_connection() {
         let config = PoolConfig::default();
-        let pool = ConnectionPool::new(config).unwrap();
+        let pool = ConnectionPool::new(config, RejectFactory).unwrap();
         let connection = MockConnection::new();
 
         pool.add_connection(connection).unwrap();
@@ -910,7 +1100,7 @@ mod tests {
     #[test]
     fn test_connection_return() {
         let config = PoolConfig::default();
-        let pool = ConnectionPool::new(config).unwrap();
+        let pool = ConnectionPool::new(config, RejectFactory).unwrap();
         let connection = MockConnection::new();
         let _reset_count_before = connection.reset_count.load(Ordering::SeqCst);
 
