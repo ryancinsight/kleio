@@ -64,6 +64,13 @@ impl Index for BPlusTreeIndex {
         self.find_primary_keys(value).map_err(map_btree_error_to_common)
     }
 
+    fn find_key_list(
+        &self,
+        value: &TraitValue,
+    ) -> Result<Option<crate::core::indexing::primary_keys::PrimaryKeyList>, CommonError> {
+        self.find_key_list(value).map_err(map_btree_error_to_common)
+    }
+
     fn save(&self) -> Result<(), CommonError> {
         // Delegate to PageManager's sync_all_files method
         self.page_manager.sync_all_files().map_err(map_btree_error_to_common)

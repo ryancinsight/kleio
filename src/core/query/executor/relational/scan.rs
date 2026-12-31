@@ -7,6 +7,7 @@ use super::eval::ColInfo;
 use crate::core::common::hex;
 use crate::core::common::OxidbError;
 use crate::core::indexing::manager::IndexManager;
+use crate::core::indexing::primary_keys::PrimaryKeyList;
 use crate::core::storage::engine::traits::KeyValueStore;
 use crate::core::types::constraints::IndexMeta;
 use crate::core::types::{DataType, Schema};
@@ -180,14 +181,8 @@ fn try_index_seek<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
             continue;
         }
         let encoded = serde_json::to_vec(&tuple).map_err(OxidbError::Json)?;
-        if let Ok(found) = mgr.find_by_index(&idx_name, &encoded) {
-            return Ok(Some(fetch_candidate_rows(
-                source,
-                table_name,
-                schema,
-                pk_cols,
-                found.unwrap_or_default(),
-            )?));
+        if let Ok(found) = mgr.find_key_list(&idx_name, &encoded) {
+            return Ok(Some(fetch_candidate_rows(source, table_name, schema, pk_cols, found)?));
         }
     }
 
@@ -201,14 +196,8 @@ fn try_index_seek<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
             continue;
         }
         let encoded = crate::core::common::serialization::serialize_data_type(val)?;
-        if let Ok(found) = mgr.find_by_index(&idx_name, &encoded) {
-            return Ok(Some(fetch_candidate_rows(
-                source,
-                table_name,
-                schema,
-                pk_cols,
-                found.unwrap_or_default(),
-            )?));
+        if let Ok(found) = mgr.find_key_list(&idx_name, &encoded) {
+            return Ok(Some(fetch_candidate_rows(source, table_name, schema, pk_cols, found)?));
         }
     }
     Ok(None)
@@ -219,21 +208,22 @@ fn fetch_candidate_rows<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
     table_name: &str,
     schema: &Schema,
     pk_cols: &[&str],
-    row_keys: Vec<Vec<u8>>,
+    row_keys: Option<PrimaryKeyList>,
 ) -> Result<Vec<EvalRow>, OxidbError> {
+    let Some(row_keys) = row_keys else { return Ok(Vec::new()) };
     let mut seen = HashSet::with_capacity(row_keys.len());
     let mut rows = Vec::with_capacity(row_keys.len());
-    for rk in row_keys {
-        if !seen.insert(rk.clone()) {
+    for rk in row_keys.iter() {
+        if !seen.insert(rk) {
             continue;
         }
-        if let Some(bytes) = source.load_visible_value(&rk)? {
+        if let Some(bytes) = source.load_visible_value(rk)? {
             let cells = decode_row_cells(
                 source.sql_parity_profile,
                 table_name,
                 schema,
                 pk_cols,
-                &rk,
+                rk,
                 &bytes,
             )?;
             rows.push(EvalRow::new(cells));

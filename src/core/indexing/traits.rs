@@ -1,4 +1,5 @@
 use crate::core::common::OxidbError; // Changed
+use crate::core::indexing::primary_keys::PrimaryKeyList;
 use crate::core::query::commands::Key as PrimaryKey; // Alias for clarity
 use crate::core::query::commands::Value; // Using Value for flexibility in indexed values
 use std::fmt::Debug; // Import Debug
@@ -54,6 +55,13 @@ pub trait Index: Debug {
     /// or `None` if the value is not in the index.
     /// Returns `OxidbError` if the lookup fails.
     fn find(&self, value: &Value) -> Result<Option<Vec<PrimaryKey>>, OxidbError>; // Changed
+
+    /// Return an owned contiguous posting-list snapshot without holding an
+    /// index lock while the caller consumes it. Existing implementations may
+    /// convert their owned result; flat providers override this method.
+    fn find_key_list(&self, value: &Value) -> Result<Option<PrimaryKeyList>, OxidbError> {
+        self.find(value).map(|keys| keys.map(PrimaryKeyList::from))
+    }
 
     /// Saves the index data to persistent storage.
     /// The specific storage mechanism (e.g., file path) should be managed by the

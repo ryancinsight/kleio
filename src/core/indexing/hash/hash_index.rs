@@ -98,6 +98,10 @@ impl Index for HashIndex {
         Ok(self.store.get(value).map(PrimaryKeyList::to_primary_keys))
     }
 
+    fn find_key_list(&self, value: &Value) -> Result<Option<PrimaryKeyList>, OxidbError> {
+        Ok(self.store.get(value).cloned())
+    }
+
     fn save(&self) -> Result<(), OxidbError> {
         static NEXT_TEMP_ID: AtomicUsize = AtomicUsize::new(0);
         struct TempFileGuard<'a>(Option<&'a Path>);
