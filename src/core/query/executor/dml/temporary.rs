@@ -1,7 +1,8 @@
 //! Build and validate the complete batch before publishing any temporary rows.
 use super::super::{relational::ast::EvalRow, ExecutionResult, QueryExecutor};
-use super::insert::{build_candidate_row, materialize_source};
+use super::insert::build_candidate_row;
 use super::parser::{InsertSource, InsertStmt};
+use super::rows::materialize_source;
 use crate::core::common::OxidbError;
 use crate::core::storage::engine::traits::KeyValueStore;
 use crate::core::types::DataType;
@@ -18,9 +19,9 @@ pub(super) fn insert<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>
         .temporary
         .schema(&stmt.table)
         .ok_or_else(|| OxidbError::TableNotFound(stmt.table.clone()))?;
-    let values = materialize_source(exec, &stmt.source, params)?;
+    let mut values = materialize_source(exec, &stmt.source, params)?;
     let mut rows = Vec::with_capacity(values.len());
-    for (i, row) in values.into_iter().enumerate() {
+    for (i, mut row) in values.iter_mut().enumerate() {
         let slots = match &stmt.source {
             InsertSource::Values(batch) => &batch[i],
             InsertSource::Select(_) => &[],
@@ -30,7 +31,7 @@ pub(super) fn insert<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>
             &stmt.table,
             &schema,
             stmt.columns.as_deref(),
-            row,
+            row.cells_mut(),
             slots,
             false,
         )?;

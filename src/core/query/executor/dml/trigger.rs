@@ -19,18 +19,19 @@ pub(super) struct Projection {
     fields: Vec<String>,
 }
 impl Projection {
-    pub(super) fn project(
-        &self,
-        row: &HashMap<Vec<u8>, DataType>,
-    ) -> Result<Vec<DataType>, OxidbError> {
-        self.fields
-            .iter()
-            .map(|k| {
-                row.get(k.as_bytes())
-                    .cloned()
-                    .ok_or_else(|| OxidbError::Storage("Missing trigger column".into()))
-            })
-            .collect()
+    pub(super) fn width(&self) -> usize {
+        self.fields.len()
+    }
+
+    pub(super) fn project<'a>(
+        &'a self,
+        row: &'a HashMap<Vec<u8>, DataType>,
+    ) -> impl Iterator<Item = Result<DataType, OxidbError>> + 'a {
+        self.fields.iter().map(|k| {
+            row.get(k.as_bytes())
+                .cloned()
+                .ok_or_else(|| OxidbError::Storage("Missing trigger column".into()))
+        })
     }
     pub(super) fn statement(self) -> InsertStmt {
         InsertStmt {

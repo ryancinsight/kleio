@@ -7,6 +7,7 @@ mod dispatch;
 mod insert;
 mod mutate;
 mod parser;
+mod rows;
 mod temporary;
 pub(crate) mod trigger;
 

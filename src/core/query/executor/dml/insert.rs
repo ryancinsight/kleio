@@ -11,11 +11,12 @@ use super::super::constraints::{
 };
 use super::super::relational::ast::ScalarExpr;
 use super::super::relational::eval::{eval_expr, eval_predicate, ColInfo, EvalCtx};
-use super::super::relational::execute_query;
 use super::mutate::project_returning;
 use super::parser::{ConflictAction, InsertSource, InsertStmt, ValueSlot};
+use super::rows::{bounded_batch, materialize_source, MaterializedRows};
 use crate::core::common::OxidbError;
 use crate::core::query::executor::{ExecutionResult, QueryExecutor};
+use crate::core::query::row_batch::RowBatch;
 use crate::core::storage::engine::traits::KeyValueStore;
 use crate::core::types::constraints::{SequenceSpec, TableConstraint};
 use crate::core::types::{DataType, Schema};
@@ -33,31 +34,47 @@ pub(super) fn exec_insert<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'st
     };
     let rows = materialize_source(executor, &stmt.source, params)?;
     let (result, projected) = insert_rows(executor, &stmt, params, rows, projection.as_ref())?;
-    if let Some(mapping) = projection {
+    if let (Some(mapping), Some(projected)) = (projection, projected) {
         if !projected.is_empty() {
-            insert_rows(executor, &mapping.statement(), &[], projected, None)?;
+            insert_rows(
+                executor,
+                &mapping.statement(),
+                &[],
+                MaterializedRows::Values(projected),
+                None,
+            )?;
         }
     }
     Ok(result)
 }
 
-type InsertResult = (ExecutionResult, Vec<Vec<DataType>>);
+type InsertResult = (ExecutionResult, Option<RowBatch<DataType>>);
 fn insert_rows<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
     executor: &mut QueryExecutor<S>,
     stmt: &InsertStmt,
     params: &[DataType],
-    rows_in: Vec<Vec<DataType>>,
+    mut rows_in: MaterializedRows,
     projection: Option<&super::trigger::Projection>,
 ) -> Result<InsertResult, OxidbError> {
     let schema = executor
         .get_table_schema(&stmt.table)?
         .ok_or_else(|| OxidbError::TableNotFound(stmt.table.clone()))?;
     let indexes = table_indexes(executor, &stmt.table)?;
-    let mut projected = Vec::new();
+    let mut projected = projection.map(|mapping| {
+        // Without a conflict rule, each successful source row projects once.
+        // With one, do not reserve for rows that may all be skipped.
+        if stmt.conflict.is_none() {
+            let rows = rows_in.len();
+            if let Some(cells) = rows.checked_mul(mapping.width()) {
+                return bounded_batch(rows, cells);
+            }
+        }
+        RowBatch::new()
+    });
     let mut returned = Vec::new();
     let mut affected = 0usize;
 
-    for (i, row_vals) in rows_in.into_iter().enumerate() {
+    for (i, mut row_vals) in rows_in.iter_mut().enumerate() {
         let defaults = match &stmt.source {
             InsertSource::Values(batch) => batch.get(i).unwrap_or_default(),
             InsertSource::Select(_) => &[],
@@ -67,7 +84,7 @@ fn insert_rows<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
             &stmt.table,
             &schema,
             stmt.columns.as_deref(),
-            row_vals,
+            row_vals.cells_mut(),
             defaults,
             stmt.overriding_system,
         )?;
@@ -117,8 +134,8 @@ fn insert_rows<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
         }
         put_raw_key(executor, key.clone(), encode_row_map(candidate.clone())?)?;
         insert_with_indexes(executor, &stmt.table, &schema, &key, &candidate, &indexes)?;
-        if let Some(mapping) = projection {
-            projected.push(mapping.project(&candidate)?);
+        if let (Some(mapping), Some(batch)) = (projection, projected.as_mut()) {
+            batch.try_push_row(mapping.project(&candidate))?;
         }
         affected += 1;
         if !stmt.returning.is_empty() {
@@ -133,43 +150,12 @@ fn insert_rows<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
     Ok((result, projected))
 }
 
-pub(super) fn materialize_source<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
-    executor: &QueryExecutor<S>,
-    source: &InsertSource,
-    params: &[DataType],
-) -> Result<Vec<Vec<DataType>>, OxidbError> {
-    match source {
-        InsertSource::Values(batch) => {
-            let empty = EvalCtx::new(&[], &[], params);
-            let mut out = Vec::with_capacity(batch.len());
-            for slots in batch {
-                let mut row = Vec::with_capacity(slots.len());
-                for slot in slots {
-                    match slot {
-                        ValueSlot::Default => row.push(DataType::Null),
-                        ValueSlot::Expr(expr) => {
-                            let mut c = 0;
-                            row.push(eval_expr(expr, &empty, &mut c)?);
-                        }
-                    }
-                }
-                out.push(row);
-            }
-            Ok(out)
-        }
-        InsertSource::Select(query) => {
-            let table = execute_query(executor, query, params, &HashMap::new())?;
-            Ok(table.rows.into_iter().map(|r| r.into_boxed().into_vec()).collect())
-        }
-    }
-}
-
 pub(super) fn build_candidate_row<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
     executor: &mut QueryExecutor<S>,
     table: &str,
     schema: &Schema,
     col_names: Option<&[String]>,
-    vals: Vec<DataType>,
+    vals: &mut [DataType],
     defaults: &[ValueSlot],
     overriding_system: bool,
 ) -> Result<HashMap<Vec<u8>, DataType>, OxidbError> {
@@ -177,7 +163,7 @@ pub(super) fn build_candidate_row<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sy
     if col_names.map_or(schema.columns.len(), <[String]>::len) != vals.len() {
         return Err(OxidbError::Execution("INSERT column/value count mismatch".into()));
     }
-    for (i, v) in vals.into_iter().enumerate() {
+    for (i, v) in vals.iter_mut().enumerate() {
         let col = if let Some(names) = col_names {
             let name = &names[i];
             if names[..i].iter().any(|s| s.eq_ignore_ascii_case(name)) {
@@ -192,7 +178,7 @@ pub(super) fn build_candidate_row<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sy
             &schema.columns[i]
         };
         if !matches!(defaults.get(i), Some(ValueSlot::Default)) {
-            row_map.insert(col.name.as_bytes().to_vec(), v);
+            row_map.insert(col.name.as_bytes().to_vec(), std::mem::replace(v, DataType::Null));
         }
     }
     for col in &schema.columns {
