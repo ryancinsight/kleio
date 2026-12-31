@@ -116,7 +116,7 @@ pub struct PoolConfig {
     /// immediate ready checkout without waiting or creating a connection.
     /// Factory callbacks run synchronously; a late factory result is not granted.
     pub connection_timeout: Duration,
-    /// Maximum time a connection can be idle before being closed.
+    /// Idle expiry, except valid connections retained at the minimum floor.
     pub max_idle_time: Duration,
     /// How often to check for expired idle connections, clamped to at least five milliseconds.
     pub cleanup_interval: Duration,
