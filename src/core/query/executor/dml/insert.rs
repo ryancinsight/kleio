@@ -59,7 +59,7 @@ fn insert_rows<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
 
     for (i, row_vals) in rows_in.into_iter().enumerate() {
         let defaults = match &stmt.source {
-            InsertSource::Values(batch) => batch.get(i).map_or(&[][..], Vec::as_slice),
+            InsertSource::Values(batch) => batch.get(i).unwrap_or_default(),
             InsertSource::Select(_) => &[],
         };
         let mut candidate = build_candidate_row(

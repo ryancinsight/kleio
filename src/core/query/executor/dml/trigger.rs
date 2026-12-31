@@ -6,6 +6,7 @@ use super::super::relational::{ast::ScalarExpr, expr_parser::Cursor, lexer::Lexe
 use super::super::{ExecutionResult, QueryExecutor};
 use super::parser::{parse_dml, DmlStmt, InsertSource, InsertStmt, ValueSlot};
 use crate::core::common::OxidbError;
+use crate::core::query::row_batch::RowBatch;
 use crate::core::storage::engine::traits::KeyValueStore;
 use crate::core::types::DataType;
 use serde::{Deserialize, Serialize};
@@ -36,7 +37,7 @@ impl Projection {
             table: self.target,
             columns: self.columns,
             overriding_system: false,
-            source: InsertSource::Values(Vec::new()),
+            source: InsertSource::Values(RowBatch::new()),
             conflict: None,
             returning: Vec::new(),
         }

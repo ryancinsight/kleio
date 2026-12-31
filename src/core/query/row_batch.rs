@@ -87,8 +87,17 @@ impl<T> RowBatch<T> {
     /// Fallibly preallocate a fixed-width shape. `rows` and `width` must be
     /// the caller's admitted bounds; this method does not publish any rows.
     pub fn try_with_shape(rows: usize, width: usize) -> Result<Self, RowBatchError<Infallible>> {
-        let offset_count = rows.checked_add(1).ok_or(RowBatchError::CapacityOverflow)?;
         let cell_count = rows.checked_mul(width).ok_or(RowBatchError::CapacityOverflow)?;
+        Self::try_with_capacity(rows, cell_count)
+    }
+
+    /// Fallibly preallocate separately admitted row and cell capacities.
+    /// No rows are published, and failed reservations release temporary storage.
+    pub fn try_with_capacity(
+        rows: usize,
+        cell_count: usize,
+    ) -> Result<Self, RowBatchError<Infallible>> {
+        let offset_count = rows.checked_add(1).ok_or(RowBatchError::CapacityOverflow)?;
         let mut offsets = Vec::new();
         let mut cells = Vec::new();
         offsets.try_reserve_exact(offset_count).map_err(RowBatchError::Reserve)?;

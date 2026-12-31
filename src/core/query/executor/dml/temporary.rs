@@ -22,7 +22,7 @@ pub(super) fn insert<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>
     let mut rows = Vec::with_capacity(values.len());
     for (i, row) in values.into_iter().enumerate() {
         let slots = match &stmt.source {
-            InsertSource::Values(batch) => batch[i].as_slice(),
+            InsertSource::Values(batch) => &batch[i],
             InsertSource::Select(_) => &[],
         };
         let mut map = build_candidate_row(
