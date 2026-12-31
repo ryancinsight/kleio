@@ -1,3 +1,5 @@
+#![cfg(not(target_arch = "wasm32"))]
+
 use kleio::{Connection, QueryResult, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -236,46 +238,32 @@ fn boundary_worker() {
     std::process::exit(0);
 }
 
-fn run_boundary_worker(root: &Path, mode: &str) {
-    use std::process::{Child, Stdio};
-    use std::time::{Duration, Instant};
-    struct ChildGuard(Option<Child>);
-    impl Drop for ChildGuard {
-        fn drop(&mut self) {
-            if let Some(child) = self.0.as_mut() {
-                let _ = child.kill();
-                let _ = child.wait();
-            }
-        }
-    }
-    let stdout = root.join("worker-stdout");
-    let stderr = root.join("worker-stderr");
-    let mut worker = ChildGuard(Some(
-        Command::new(std::env::current_exe().unwrap())
-            .args(["--ignored", "--exact", "boundary_worker", "--nocapture"])
-            .env("KLEIO_BOUNDARY_ROOT", root)
-            .env("KLEIO_BOUNDARY_MODE", mode)
-            .stdout(Stdio::from(std::fs::File::create(&stdout).unwrap()))
-            .stderr(Stdio::from(std::fs::File::create(&stderr).unwrap()))
-            .spawn()
-            .unwrap(),
-    ));
-    let start = Instant::now();
-    let status = loop {
-        if let Some(status) = worker.0.as_mut().unwrap().try_wait().unwrap() {
-            worker.0.take(); // Already reaped; do not retain or signal it.
-            break status;
-        }
-        assert!(start.elapsed() < Duration::from_secs(40), "timeout waiting for {mode} worker");
-        std::thread::sleep(Duration::from_millis(5));
-    };
-    assert!(
-        status.success(),
-        "{mode}: stdout={} stderr={}",
-        std::fs::read_to_string(stdout).unwrap(),
-        std::fs::read_to_string(stderr).unwrap()
-    );
+#[path = "fixtures/worker_process.rs"]
+mod worker_process;
+
+fn run_boundary_worker(root: &Path, mode: &str) -> Result<(), String> {
+    use moirai_transport::process::ProcessSpec;
+    use std::time::Duration;
+    // Inherit both diagnostic streams so neither pipe can fill while we wait.
+    let spec = ProcessSpec::new(std::env::current_exe().unwrap())
+        .args(["--ignored", "--exact", "boundary_worker", "--nocapture"])
+        .env("KLEIO_BOUNDARY_ROOT", root)
+        .env("KLEIO_BOUNDARY_MODE", mode);
+    let worker = worker_process::spawn(spec)?;
+    worker_process::wait_success(worker, mode, Duration::from_secs(40))
 }
+
+#[test]
+fn boundary_supervision_rejects_a_failed_worker() {
+    // A missing fixture marker fails before a worker can open a database.
+    let root = tempfile::tempdir().unwrap();
+    let err = run_boundary_worker(root.path(), "commit").unwrap_err();
+    assert!(err.contains("commit worker exited unsuccessfully"), "{err}");
+    assert_eq!(std::fs::read_dir(root.path()).unwrap().count(), 0);
+}
+
+#[path = "fixtures/boundary_controls.rs"]
+mod boundary_controls;
 
 // Include directories and every ordinary file byte. Windows' exclusive writer
 // lease bars reads of its locked root marker; verify that marker's empty-file
@@ -382,7 +370,7 @@ fn acknowledged_final_lsn_decisions_recover_after_abrupt_exit() {
         append_boundary(&wal, &seed_terminal);
         let prefix = std::fs::read(&wal).unwrap();
         assert_eq!(prefix, [ordinary.as_slice(), seed_terminal.as_slice()].concat());
-        run_boundary_worker(root, mode);
+        run_boundary_worker(root, mode).unwrap();
         let final_log = std::fs::read(&wal).unwrap();
         let commit = matches!(mode, "commit" | "named-index");
         let final_key = if mode == "named-index" {

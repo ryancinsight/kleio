@@ -46,6 +46,7 @@ wasm-bindgen = "0.2.131"
 criterion = { version = "0.8.2", features = ["html_reports"] }
 # Test binaries install the counter over System. The engine keeps its allocator.
 mnemosyne-memory = { version = "0.17.0", default-features = false, features = ["allocation-attempts"] }
+moirai-transport = { version = "0.15.0", default-features = false }
 tokio = { version = "1.55.0", features = ["macros", "rt-multi-thread"] }
 
 [dev-dependencies]
