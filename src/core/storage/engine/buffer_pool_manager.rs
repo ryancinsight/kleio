@@ -782,6 +782,9 @@ impl Drop for BufferPoolManager {
 }
 
 #[cfg(test)]
+mod ownership_tests;
+
+#[cfg(test)]
 mod tests {
     mod admission;
     use super::*;
@@ -790,7 +793,9 @@ mod tests {
     // PathBuf removed from here
 
     // Helper to create a BPM with a temporary DiskManager
-    fn setup_bpm(pool_size: usize) -> (BufferPoolManager, Arc<Mutex<DiskManager>>, NamedTempFile) {
+    pub(super) fn setup_bpm(
+        pool_size: usize,
+    ) -> (BufferPoolManager, Arc<Mutex<DiskManager>>, NamedTempFile) {
         let temp_file = NamedTempFile::new().expect("Failed to create temp file for BPM test");
         let db_path = temp_file.path().to_path_buf();
 
