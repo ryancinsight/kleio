@@ -11,9 +11,6 @@ pub use crate::core::common::types::ids::{PageId, SlotId, TransactionId};
 // Re-export common types from the common module
 pub use crate::core::common::types::{ColumnDef, ColumnType, Lsn, Row, Schema, Value};
 
-/// Maximum recursion depth for JSON comparison to prevent stack overflow
-const MAX_JSON_RECURSION_DEPTH: usize = 1000;
-
 pub mod constraints;
 pub mod schema;
 
@@ -107,9 +104,20 @@ impl std::hash::Hash for OrderedFloat {
     }
 }
 
-/// Wrapper for serde_json::Value that implements Hash and Eq
+/// A JSON value with exact structural equality and ordering.
+///
+/// Containers are compared by length first, then by elements or sorted
+/// key/value pairs. Numbers preserve the provider's representation equality.
+/// Comparison borrows descendants instead of recursively cloning.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JsonValue(pub serde_json::Value);
+
+impl std::hash::Hash for JsonValue {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        // Legacy hash representation is retained until its separate repair.
+        self.0.to_string().hash(state);
+    }
+}
 
 impl PartialEq for JsonValue {
     fn eq(&self, other: &Self) -> bool {
@@ -119,13 +127,6 @@ impl PartialEq for JsonValue {
 
 impl Eq for JsonValue {}
 
-impl std::hash::Hash for JsonValue {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        // Hash based on the JSON string representation
-        self.0.to_string().hash(state);
-    }
-}
-
 impl PartialOrd for JsonValue {
     fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
         Some(self.cmp(other))
@@ -134,8 +135,7 @@ impl PartialOrd for JsonValue {
 
 impl Ord for JsonValue {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // Use a configurable depth limit to prevent stack overflow
-        self.cmp_with_depth(other, 0, MAX_JSON_RECURSION_DEPTH)
+        json_structural::compare(&self.0, &other.0, json_structural::INLINE_DEPTH)
     }
 }
 
@@ -146,129 +146,11 @@ mod json_number;
 mod json_structural;
 
 impl JsonValue {
-    /// Compare JsonValues with recursion depth tracking
-    fn cmp_with_depth(
-        &self,
-        other: &Self,
-        current_depth: usize,
-        max_depth: usize,
-    ) -> std::cmp::Ordering {
-        use serde_json::Value;
-
-        // Prevent stack overflow by limiting recursion depth
-        if current_depth >= max_depth {
-            // Complete the same structural order without recursive descent.
-            return json_structural::compare(&self.0, &other.0, 0);
-        }
-
-        match (&self.0, &other.0) {
-            (Value::Null, Value::Null) => std::cmp::Ordering::Equal,
-            (Value::Null, _) => std::cmp::Ordering::Less,
-            (_, Value::Null) => std::cmp::Ordering::Greater,
-            (Value::Bool(a), Value::Bool(b)) => a.cmp(b),
-            (Value::Bool(_), _) => std::cmp::Ordering::Less,
-            (_, Value::Bool(_)) => std::cmp::Ordering::Greater,
-            (Value::Number(a), Value::Number(b)) => json_number::cmp(a, b),
-            (Value::Number(_), _) => std::cmp::Ordering::Less,
-            (_, Value::Number(_)) => std::cmp::Ordering::Greater,
-            (Value::String(a), Value::String(b)) => a.cmp(b),
-            (Value::String(_), _) => std::cmp::Ordering::Less,
-            (_, Value::String(_)) => std::cmp::Ordering::Greater,
-            (Value::Array(a), Value::Array(b)) => {
-                // Use iterator combinators for efficient array comparison
-                self.compare_arrays_with_iterators(a, b, current_depth, max_depth)
-            }
-            (Value::Array(_), _) => std::cmp::Ordering::Less,
-            (_, Value::Array(_)) => std::cmp::Ordering::Greater,
-            (Value::Object(a), Value::Object(b)) => {
-                // Use iterator combinators for efficient object comparison
-                self.compare_objects_with_iterators(a, b, current_depth, max_depth)
-            }
-        }
-    }
-
-    /// Compare arrays using advanced iterator patterns
-    fn compare_arrays_with_iterators(
-        &self,
-        a: &[serde_json::Value],
-        b: &[serde_json::Value],
-        current_depth: usize,
-        max_depth: usize,
-    ) -> std::cmp::Ordering {
-        // First compare lengths for early termination
-        match a.len().cmp(&b.len()) {
-            std::cmp::Ordering::Equal => {
-                // Use iterator combinators to find the first differing element
-                a.iter()
-                    .zip(b.iter())
-                    .map(|(a_item, b_item)| {
-                        JsonValue(a_item.clone()).cmp_with_depth(
-                            &JsonValue(b_item.clone()),
-                            current_depth + 1,
-                            max_depth,
-                        )
-                    })
-                    .find(|&ord| ord != std::cmp::Ordering::Equal)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            }
-            other => other,
-        }
-    }
-
-    /// Compare objects using advanced iterator patterns and sorting
-    fn compare_objects_with_iterators(
-        &self,
-        a: &serde_json::Map<String, serde_json::Value>,
-        b: &serde_json::Map<String, serde_json::Value>,
-        current_depth: usize,
-        max_depth: usize,
-    ) -> std::cmp::Ordering {
-        // First compare lengths for early termination
-        match a.len().cmp(&b.len()) {
-            std::cmp::Ordering::Equal => {
-                // Use iterator combinators to create sorted key-value pairs efficiently
-                let a_sorted = self.create_sorted_pairs(a);
-                let b_sorted = self.create_sorted_pairs(b);
-
-                // Use iterator combinators to compare sorted pairs
-                a_sorted
-                    .iter()
-                    .zip(b_sorted.iter())
-                    .map(|((k1, v1), (k2, v2))| {
-                        // First compare keys
-                        match k1.cmp(k2) {
-                            std::cmp::Ordering::Equal => {
-                                // If keys are equal, compare values recursively
-                                JsonValue((*v1).clone()).cmp_with_depth(
-                                    &JsonValue((*v2).clone()),
-                                    current_depth + 1,
-                                    max_depth,
-                                )
-                            }
-                            key_ord => key_ord,
-                        }
-                    })
-                    .find(|&ord| ord != std::cmp::Ordering::Equal)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-            }
-            other => other,
-        }
-    }
-
-    /// Create sorted key-value pairs using iterator combinators
-    fn create_sorted_pairs<'a>(
-        &self,
-        map: &'a serde_json::Map<String, serde_json::Value>,
-    ) -> Vec<(&'a String, &'a serde_json::Value)> {
-        // Use iterator combinators to collect and sort in one efficient operation
-        let mut pairs: Vec<_> = map.iter().collect();
-        pairs.sort_unstable_by_key(|(k, _)| *k);
-        pairs
-    }
-
-    /// Compare JsonValues with custom depth limit (for testing and specialized use cases)
+    /// Compare with at most `max_depth` recursive descent levels, capped
+    /// at a small fixed stack budget. Deeper containers use the same exact
+    /// order via an explicit borrowed cursor; precision never depends on depth.
     pub fn cmp_with_custom_depth(&self, other: &Self, max_depth: usize) -> std::cmp::Ordering {
-        self.cmp_with_depth(other, 0, max_depth)
+        json_structural::compare(&self.0, &other.0, max_depth)
     }
 
     /// Get the nesting depth of a JsonValue using iterators
@@ -798,19 +680,19 @@ mod json_value_tests {
     }
 
     #[test]
-    fn test_spilled_structural_comparison() {
-        // Check exact ordering when traversal spills.
+    fn test_iterative_structural_comparison() {
+        // Check exact ordering when recursion switches to iterative traversal.
         let json1 = JsonValue(json!({"a": {"b": {"c": {"d": 1}}}}));
         let json2 = JsonValue(json!({"a": {"b": {"c": {"d": 1}}}}));
         let json3 = JsonValue(json!({"a": {"b": {"c": {"d": 2}}}}));
 
-        // A low inline limit exercises the heap stack.
+        // A low custom depth exercises iterative traversal.
         assert_eq!(json1.cmp_with_custom_depth(&json2, 1), std::cmp::Ordering::Equal);
         assert_ne!(json1.cmp_with_custom_depth(&json3, 1), std::cmp::Ordering::Equal);
     }
 
     #[test]
-    fn test_large_spilled_comparison() {
+    fn test_large_iterative_comparison() {
         // Create wide structures that used to require serialization.
         let large_array: Vec<i32> = (0..1000).collect();
         let json1 = JsonValue(json!({"data": large_array.clone()}));
