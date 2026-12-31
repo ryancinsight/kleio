@@ -291,3 +291,8 @@ pub(super) fn equal(left: &Value, right: &Value) -> bool {
     node_eq(left, right)
         && (!has_children(left) || Cursor::new(left).skip(1).eq(Cursor::new(right).skip(1)))
 }
+
+#[path = "structural_hash.rs"]
+mod hashing;
+
+pub(super) use hashing::hash;

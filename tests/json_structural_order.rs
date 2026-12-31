@@ -49,3 +49,37 @@ fn directly_constructed_deep_values_preserve_exact_order() {
         drop_chain(c.0);
     }
 }
+
+#[test]
+fn provider_equal_json_values_supply_equal_hash_inputs() {
+    use std::hash::{Hash, Hasher};
+    #[derive(Default)]
+    struct Recording(Vec<u8>);
+    impl Hasher for Recording {
+        fn finish(&self) -> u64 {
+            0
+        }
+        fn write(&mut self, bytes: &[u8]) {
+            self.0.extend_from_slice(bytes);
+        }
+    }
+    fn input(value: &JsonValue) -> Vec<u8> {
+        let mut h = Recording::default();
+        value.hash(&mut h);
+        h.0
+    }
+    for depth in [0, 1, 24] {
+        let a = chain(json!(0.0), depth, false);
+        let b = chain(json!(-0.0), depth, false);
+        assert_eq!(a == b, a.0 == b.0);
+        if a == b {
+            assert_eq!(input(&a), input(&b));
+        }
+        drop_chain(a.0);
+        drop_chain(b.0);
+    }
+    let a = JsonValue(serde_json::from_str(r#"{"z":0,"a":1}"#).unwrap());
+    let b = JsonValue(serde_json::from_str(r#"{"a":1,"z":0}"#).unwrap());
+    assert_eq!(a, b);
+    assert_eq!(input(&a), input(&b));
+}

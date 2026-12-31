@@ -104,18 +104,19 @@ impl std::hash::Hash for OrderedFloat {
     }
 }
 
-/// A JSON value with exact structural equality and ordering.
+/// A JSON value with exact structural equality, ordering and hashing.
 ///
 /// Containers are compared by length first, then by elements or sorted
 /// key/value pairs. Numbers preserve the provider's representation equality.
-/// Comparison borrows descendants instead of recursively cloning.
+/// Comparison and hashing borrow descendants instead of cloning or serializing.
+/// Unsorted insertion-ordered provider maps use temporary sorted borrowed pairs.
+/// Rust hash outputs are not stable wire identifiers; do not persist them.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JsonValue(pub serde_json::Value);
 
 impl std::hash::Hash for JsonValue {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        // Legacy hash representation is retained until its separate repair.
-        self.0.to_string().hash(state);
+        json_structural::hash(&self.0, state);
     }
 }
 
