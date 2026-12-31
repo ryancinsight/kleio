@@ -14,9 +14,6 @@ pub use crate::core::common::types::{ColumnDef, ColumnType, Lsn, Row, Schema, Va
 /// Maximum recursion depth for JSON comparison to prevent stack overflow
 const MAX_JSON_RECURSION_DEPTH: usize = 1000;
 
-/// Maximum string size for JSON comparison fallback (10KB limit)
-const MAX_JSON_STRING_SIZE: usize = 10_000;
-
 pub mod constraints;
 pub mod schema;
 
@@ -111,8 +108,16 @@ impl std::hash::Hash for OrderedFloat {
 }
 
 /// Wrapper for serde_json::Value that implements Hash and Eq
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct JsonValue(pub serde_json::Value);
+
+impl PartialEq for JsonValue {
+    fn eq(&self, other: &Self) -> bool {
+        json_structural::equal(&self.0, &other.0)
+    }
+}
+
+impl Eq for JsonValue {}
 
 impl std::hash::Hash for JsonValue {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
@@ -137,6 +142,9 @@ impl Ord for JsonValue {
 #[path = "json_order/number.rs"]
 mod json_number;
 
+#[path = "json_order/structural.rs"]
+mod json_structural;
+
 impl JsonValue {
     /// Compare JsonValues with recursion depth tracking
     fn cmp_with_depth(
@@ -149,9 +157,8 @@ impl JsonValue {
 
         // Prevent stack overflow by limiting recursion depth
         if current_depth >= max_depth {
-            // Fall back to hash-based comparison for deeply nested structures
-            // This is much more efficient than string conversion
-            return self.hash_based_comparison(other);
+            // Complete the same structural order without recursive descent.
+            return json_structural::compare(&self.0, &other.0, 0);
         }
 
         match (&self.0, &other.0) {
@@ -341,55 +348,6 @@ impl JsonValue {
     /// Create an iterator over all key paths in the JSON structure
     pub fn key_paths(&self) -> impl Iterator<Item = String> + '_ {
         JsonPathIterator::new(&self.0)
-    }
-
-    /// Hash-based comparison for deeply nested structures
-    /// This is much more efficient than string conversion for large JSON values
-    fn hash_based_comparison(&self, other: &Self) -> std::cmp::Ordering {
-        use std::collections::hash_map::DefaultHasher;
-        use std::hash::{Hash, Hasher};
-
-        // First try a fast hash comparison
-        let mut hasher1 = DefaultHasher::new();
-        let mut hasher2 = DefaultHasher::new();
-
-        // Use the existing Hash implementation for JsonValue
-        self.hash(&mut hasher1);
-        other.hash(&mut hasher2);
-
-        let hash1 = hasher1.finish();
-        let hash2 = hasher2.finish();
-
-        match hash1.cmp(&hash2) {
-            std::cmp::Ordering::Equal => {
-                // Hash collision or truly equal - fall back to size-limited string comparison
-                self.size_limited_string_comparison(other)
-            }
-            other_ordering => other_ordering,
-        }
-    }
-
-    /// Size-limited string comparison as final fallback
-    /// Limits the string representation to prevent excessive memory usage
-    fn size_limited_string_comparison(&self, other: &Self) -> std::cmp::Ordering {
-        let self_str = self.to_limited_string(MAX_JSON_STRING_SIZE);
-        let other_str = other.to_limited_string(MAX_JSON_STRING_SIZE);
-
-        self_str.cmp(&other_str)
-    }
-
-    /// Convert JsonValue to a size-limited string representation
-    fn to_limited_string(&self, max_size: usize) -> String {
-        let full_string = self.0.to_string();
-
-        if full_string.len() <= max_size {
-            full_string
-        } else {
-            // Truncate and add indicator
-            let mut truncated = full_string.chars().take(max_size - 10).collect::<String>();
-            truncated.push_str("...[TRUNC]");
-            truncated
-        }
     }
 }
 
@@ -665,9 +623,9 @@ mod json_value_tests {
         let json1 = JsonValue(json!({"a": {"b": {"c": {"d": 1}}}}));
         let json2 = JsonValue(json!({"a": {"b": {"c": {"d": 2}}}}));
 
-        // With a low depth limit, should fall back to string comparison
+        // A low inline limit must retain the exact structural order.
         let result = json1.cmp_with_custom_depth(&json2, 2);
-        // String comparison of JSON representations
+        // The first differing leaf decides the order.
         assert_ne!(result, std::cmp::Ordering::Equal);
     }
 
@@ -840,26 +798,26 @@ mod json_value_tests {
     }
 
     #[test]
-    fn test_hash_based_fallback_comparison() {
-        // Test the hash-based comparison fallback for deeply nested structures
+    fn test_spilled_structural_comparison() {
+        // Check exact ordering when traversal spills.
         let json1 = JsonValue(json!({"a": {"b": {"c": {"d": 1}}}}));
         let json2 = JsonValue(json!({"a": {"b": {"c": {"d": 1}}}}));
         let json3 = JsonValue(json!({"a": {"b": {"c": {"d": 2}}}}));
 
-        // Test with very low depth limit to trigger hash-based fallback
+        // A low inline limit exercises the heap stack.
         assert_eq!(json1.cmp_with_custom_depth(&json2, 1), std::cmp::Ordering::Equal);
         assert_ne!(json1.cmp_with_custom_depth(&json3, 1), std::cmp::Ordering::Equal);
     }
 
     #[test]
-    fn test_size_limited_string_comparison() {
-        // Create large JSON structures that would exceed string size limit
+    fn test_large_spilled_comparison() {
+        // Create wide structures that used to require serialization.
         let large_array: Vec<i32> = (0..1000).collect();
         let json1 = JsonValue(json!({"data": large_array.clone()}));
         let json2 = JsonValue(json!({"data": large_array}));
         let json3 = JsonValue(json!({"data": (0..999).collect::<Vec<i32>>()}));
 
-        // These should still compare correctly even with size limits
+        // Structural comparison is exact regardless of inline capacity.
         assert_eq!(json1.cmp_with_custom_depth(&json2, 0), std::cmp::Ordering::Equal);
         assert_ne!(json1.cmp_with_custom_depth(&json3, 0), std::cmp::Ordering::Equal);
     }
