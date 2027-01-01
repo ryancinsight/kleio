@@ -14,10 +14,12 @@ OTHER = replace(POOL, target="json_join_cost_226", harness="tests/json_join_cost
 ROLES = ("baseline", "candidate")
 TESTS = (POOL, OTHER)
 ORDER = tuple((role, test.target) for role in ROLES for test in TESTS)
+FIXTURE = Path(Path.cwd().anchor) / "kleio-receipt-fixture"
+RUN = FIXTURE / "run"
 
 
 def sources():
-    return tuple(SourceBinding(role, test.target, Path("/") / role,
+    return tuple(SourceBinding(role, test.target, FIXTURE / role,
                                c * 40, c * 40, c * 40, "1" * 64, "2" * 64, "3" * 64,
                                h * 64)
                  for role, c in zip(ROLES, "ab") for test, h in zip(TESTS, "45"))
@@ -61,7 +63,7 @@ class Receipts(unittest.TestCase):
         self.addCleanup(self.proof.stop)
 
     def new_roster(self, expected=None, callback=lambda *args: True, order=ORDER):
-        return ReceiptRoster(self.evidence, object(), Path("/run"), self.run,
+        return ReceiptRoster(self.evidence, object(), RUN, self.run,
                              "fixture-host", ROLES, TESTS, sources() if expected is None else expected,
                              order, callback)
 
@@ -73,7 +75,7 @@ class Receipts(unittest.TestCase):
         return {"sha256": str(path), "file_identity": [str(path), 1]}
 
     def add(self, role, test, mutate=lambda value: None, override_root=None):
-        root = Path("/") / role if override_root is None else override_root
+        root = FIXTURE / role if override_root is None else override_root
         env = {"CARGO_TARGET_DIR": str(root / "target"),
                "CARGO_BUILD_BUILD_DIR": str(root / "intermediate")}
         log = root / test.target / "build.jsonl"
@@ -97,19 +99,19 @@ class Receipts(unittest.TestCase):
                 self.add(role, test)
 
     def raw(self, seq, role, test):
-        out = Path(f"/run/{seq}.stdout")
-        err = Path(f"/run/{seq}.stderr")
+        out = RUN / f"{seq}.stdout"
+        err = RUN / f"{seq}.stderr"
         self.evidence.raw[out] = (
             f"\nrunning 1 test\ntest {test.case} ... ok\n\n"
             "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; "
             f"{test.filtered} filtered out; finished in 0.01s\n\n").encode()
         self.evidence.raw[err] = b"raw fixture"
-        return test.invocation(Path("/") / role / test.target), out, err
+        return test.invocation(FIXTURE / role / test.target), out, err
 
     def capture(self, seq, role, test):
         cmd, out, err = self.raw(seq, role, test)
         return self.roster.record_capture(seq, role, test, cmd, out, err,
-                                          Path(f"/run/{seq}.receipt.json"))
+                                          RUN / f"{seq}.receipt.json")
 
     def test_incomplete_duplicate_and_valid_captures(self):
         self.add("baseline", POOL)
@@ -142,7 +144,7 @@ class Receipts(unittest.TestCase):
             with self.assertRaises(ValueError):
                 self.add("baseline", POOL, mutate)
         with self.assertRaises(ValueError):
-            self.add("baseline", POOL, override_root=Path("/substitute"))
+            self.add("baseline", POOL, override_root=FIXTURE / "substitute")
 
     def test_retained_receipt_changed(self):
         self.populate()
@@ -155,7 +157,7 @@ class Receipts(unittest.TestCase):
         expected = sources()
         for field, value in (("lock", "a" * 64), ("allocator", "a" * 64),
                              ("toolchain", "a" * 64), ("harness", "a" * 64),
-                             ("root", Path("/foreign")), ("tree", "d" * 40)):
+                             ("root", FIXTURE / "foreign"), ("tree", "d" * 40)):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 self.new_roster(expected=expected[:-1] + (replace(expected[-1], **{field: value}),))
         with self.assertRaises(ValueError):
@@ -213,7 +215,7 @@ class Receipts(unittest.TestCase):
             self.roster.capture_binding(0, "baseline", POOL, cmd + ["--skip", "x"], out, err)
         with self.assertRaises(ValueError):
             self.roster.record_capture(1, "baseline", OTHER, *self.raw(1, "baseline", OTHER),
-                                       Path("/run/1.receipt.json"))
+                                       RUN / "1.receipt.json")
         self.evidence.raw[out] = self.evidence.raw[out].replace(b"1 filtered", b"2 filtered")
         with self.assertRaises(ValueError):
             self.roster.capture_binding(0, "baseline", POOL, cmd, out, err)
