@@ -73,9 +73,13 @@ pub(super) fn canonicalize_value(val: &DataType) -> Option<CanonicalJoinKey> {
             m >>= tz;
             e += tz as i32;
             if e >= 0 {
+                let e_u32 = e as u32;
                 let m_bits = 64 - m.leading_zeros();
-                if (e as u32) + m_bits <= 126 {
-                    let abs = u128::from(m) << (e as u32);
+                // Any positive integer with `e + m_bits <= 127` satisfies
+                // `m * 2^e <= 2^127 - 1 = i128::MAX`, covering all Decimal(38, 0)
+                // integers (`|coeff| < 10^38 < 2^127`), including `[2^126, 2^127)`.
+                if e_u32.checked_add(m_bits).is_some_and(|total_bits| total_bits <= 127) {
+                    let abs = u128::from(m) << e_u32;
                     let signed = if neg { -(abs as i128) } else { abs as i128 };
                     return Some(CanonicalJoinKey::Int(signed));
                 } else if neg && m == 1 && e == 127 {

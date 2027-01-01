@@ -913,6 +913,103 @@ fn issue_128_hash_join_float_decimal_nan_and_on_disk_vector_reopen() {
 }
 
 #[test]
+fn issue_128_hash_join_float_decimal_pow2_126_boundary() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Connection::open_sql_transactional(dir.path().join("join_pow2_126")).unwrap();
+    db.execute("CREATE TABLE f (id INTEGER PRIMARY KEY, x FLOAT)").unwrap();
+    db.execute("CREATE TABLE f2 (id INTEGER PRIMARY KEY, x FLOAT)").unwrap();
+    db.execute("CREATE TABLE d (id INTEGER PRIMARY KEY, y DECIMAL(38, 0))").unwrap();
+
+    // 2^126 = 85070591730234615865843651857942052864 < 10^38
+    // Largest exact f64 < 10^38: 5293955920339377 * 2^74 = 99999999999999997748809823456034029568
+    // Largest exact f64 < 2^127: (2^53 - 1) * 2^74 = 2^127 - 2^74
+    let two_126 = 2.0_f64.powi(126);
+    let max_dec_f64 = 5_293_955_920_339_377.0_f64 * 2.0_f64.powi(74);
+    let max_lt_two_127 = ((1u64 << 53) - 1) as f64 * 2.0_f64.powi(74);
+    let two_127 = 2.0_f64.powi(127);
+
+    let float_rows: &[(i64, f64)] = &[
+        (1, two_126),
+        (2, -two_126),
+        (3, max_dec_f64),
+        (4, -max_dec_f64),
+        (5, max_lt_two_127),
+        (6, -max_lt_two_127),
+        (7, two_127),
+        (8, -two_127),
+        (9, f64::MAX),
+        (10, -f64::MAX),
+    ];
+    for &(id, val) in float_rows {
+        db.execute_with_params(
+            "INSERT INTO f VALUES (?, ?)",
+            &[Value::Integer(id), Value::Float(val)],
+        )
+        .unwrap();
+        db.execute_with_params(
+            "INSERT INTO f2 VALUES (?, ?)",
+            &[Value::Integer(id + 100), Value::Float(val)],
+        )
+        .unwrap();
+    }
+
+    let dec_rows: &[(i64, &str)] = &[
+        (10, "85070591730234615865843651857942052864"), // +2^126
+        (11, "-85070591730234615865843651857942052864"), // -2^126
+        (12, "85070591730234615865843651857942052865"), // +2^126 + 1 (must not match)
+        (13, "-85070591730234615865843651857942052865"), // -2^126 - 1 (must not match)
+        (14, "99999999999999997748809823456034029568"), // +max exact f64 < 10^38
+        (15, "-99999999999999997748809823456034029568"), // -max exact f64 < 10^38
+        (16, "99999999999999999999999999999999999999"), // 10^38 - 1 (must not match)
+        (17, "-99999999999999999999999999999999999999"), // -(10^38 - 1) (must not match)
+    ];
+    for &(id, lit) in dec_rows {
+        let dec = kleio::core::common::types::Decimal::parse_literal(lit).unwrap();
+        db.execute_with_params(
+            "INSERT INTO d VALUES (?, ?)",
+            &[Value::Integer(id), Value::Decimal(dec)],
+        )
+        .unwrap();
+    }
+
+    let expected = vec![
+        vec![Value::Integer(1), Value::Integer(10)],
+        vec![Value::Integer(2), Value::Integer(11)],
+        vec![Value::Integer(3), Value::Integer(14)],
+        vec![Value::Integer(4), Value::Integer(15)],
+    ];
+
+    let cross = data_rows(
+        db.query("SELECT f.id, d.id FROM f CROSS JOIN d WHERE f.x = d.y ORDER BY f.id").unwrap(),
+    );
+    let inner_fd = data_rows(
+        db.query("SELECT f.id, d.id FROM f INNER JOIN d ON f.x = d.y ORDER BY f.id").unwrap(),
+    );
+    let inner_df = data_rows(
+        db.query("SELECT f.id, d.id FROM d INNER JOIN f ON d.y = f.x ORDER BY f.id").unwrap(),
+    );
+    assert_eq!(cross, expected);
+    assert_eq!(
+        inner_fd, cross,
+        "INNER JOIN f.x = d.y must match CROSS JOIN + WHERE for +/-2^126 and [2^126, 10^38)"
+    );
+    assert_eq!(
+        inner_df, cross,
+        "INNER JOIN d.y = f.x must match CROSS JOIN + WHERE for +/-2^126 and [2^126, 10^38)"
+    );
+
+    // Self-join across the entire boundary table (including +/- (2^127 - 2^74), +/- 2^127, +/- f64::MAX).
+    let cross_ff = data_rows(
+        db.query("SELECT f.id, f2.id FROM f CROSS JOIN f2 WHERE f.x = f2.x ORDER BY f.id").unwrap(),
+    );
+    let inner_ff = data_rows(
+        db.query("SELECT f.id, f2.id FROM f INNER JOIN f2 ON f.x = f2.x ORDER BY f.id").unwrap(),
+    );
+    assert_eq!(inner_ff.len(), float_rows.len());
+    assert_eq!(inner_ff, cross_ff);
+}
+
+#[test]
 fn issue_133_all_five_profiles_bounds_unicode_and_v4_unary_arithmetic() {
     let dir = tempfile::tempdir().unwrap();
     let profiles: Vec<(&str, Connection)> = vec![
