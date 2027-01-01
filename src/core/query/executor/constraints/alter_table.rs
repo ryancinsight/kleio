@@ -108,7 +108,7 @@ pub(super) fn exec_alter_table<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync 
                         }
                     }
                     for (key, row) in rows {
-                        put_raw_key(executor, key, encode_row_map(row)?)?;
+                        put_raw_key(executor, key, encode_row_map(&row)?)?;
                     }
                 }
             }
@@ -142,7 +142,7 @@ pub(super) fn exec_alter_table<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync 
             save_schema(executor, table, &schema)?;
             for (rk, mut rmap) in rows {
                 rmap.insert(col.name.as_bytes().to_vec(), coerced.clone());
-                put_raw_key(executor, rk, encode_row_map(rmap)?)?;
+                put_raw_key(executor, rk, encode_row_map(&rmap)?)?;
             }
         }
         AlterAction::DropColumn { name, if_exists } => {
@@ -160,7 +160,7 @@ pub(super) fn exec_alter_table<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync 
             save_schema(executor, table, &schema)?;
             for (rk, mut rmap) in rows {
                 rmap.remove(col.name.as_bytes());
-                put_raw_key(executor, rk, encode_row_map(rmap)?)?;
+                put_raw_key(executor, rk, encode_row_map(&rmap)?)?;
             }
         }
         AlterAction::RenameColumn { old, new } => {
@@ -178,7 +178,7 @@ pub(super) fn exec_alter_table<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync 
                 if let Some(v) = rmap.remove(&old_key) {
                     rmap.insert(new.as_bytes().to_vec(), v);
                 }
-                put_raw_key(executor, rk, encode_row_map(rmap)?)?;
+                put_raw_key(executor, rk, encode_row_map(&rmap)?)?;
             }
         }
         AlterAction::RenameTable(new_name) => {
@@ -192,7 +192,7 @@ pub(super) fn exec_alter_table<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync 
             for (rk, rmap) in rows {
                 let new_rk = super::row_codec::encode_row_key(&new_name, &schema, &rmap)?;
                 delete_raw_key(executor, &rk)?;
-                put_raw_key(executor, new_rk, encode_row_map(rmap)?)?;
+                put_raw_key(executor, new_rk, encode_row_map(&rmap)?)?;
             }
         }
         AlterAction::AddConstraint(TableConstraint::PrimaryKey(mut cols)) => {
@@ -230,7 +230,7 @@ pub(super) fn exec_alter_table<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync 
             for (old, row) in rows {
                 let new = super::row_codec::encode_row_key(table, &schema, &row)?;
                 delete_raw_key(executor, &old)?;
-                put_raw_key(executor, new, encode_row_map(row)?)?;
+                put_raw_key(executor, new, encode_row_map(&row)?)?;
             }
             save_schema(executor, table, &schema)?;
         }

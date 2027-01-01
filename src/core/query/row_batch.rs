@@ -1,8 +1,13 @@
 //! Contiguous CSR-backed row batch for SQL `INSERT` value lists.
 
 use std::collections::TryReserveError;
-use std::convert::Infallible;
 use std::ops::Index;
+
+mod grouping;
+mod rectangular;
+mod reservation;
+
+pub(crate) use rectangular::RectangularRows;
 
 /// Contiguous row storage (`cells` + `offsets`) replacing nested `Vec<Vec<T>>` row buffers.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -20,20 +25,6 @@ pub enum RowBatchError<E> {
     TooFewCells,
     TooManyCells,
     Input(E),
-}
-
-// Vec::try_reserve may grow beyond the requested count. Choose the amortized
-// target explicitly so a successful reservation never requests more than cap.
-fn reserve_bounded<T>(
-    values: &mut Vec<T>,
-    required: usize,
-    cap: usize,
-) -> Result<(), TryReserveError> {
-    if required > values.capacity() {
-        let target = values.capacity().saturating_mul(2).min(cap).max(required);
-        values.try_reserve_exact(target - values.len())?;
-    }
-    Ok(())
 }
 
 // Keep the last published boundary authoritative even if an iterator unwinds.
@@ -82,54 +73,6 @@ impl<T> RowBatch<T> {
         let mut offsets = Vec::with_capacity(rows.saturating_add(1));
         offsets.push(0);
         Self { cells: Vec::with_capacity(cells), offsets }
-    }
-
-    /// Fallibly preallocate a fixed-width shape. `rows` and `width` must be
-    /// the caller's admitted bounds; this method does not publish any rows.
-    pub fn try_with_shape(rows: usize, width: usize) -> Result<Self, RowBatchError<Infallible>> {
-        let offset_count = rows.checked_add(1).ok_or(RowBatchError::CapacityOverflow)?;
-        let cell_count = rows.checked_mul(width).ok_or(RowBatchError::CapacityOverflow)?;
-        let mut offsets = Vec::new();
-        let mut cells = Vec::new();
-        offsets.try_reserve_exact(offset_count).map_err(RowBatchError::Reserve)?;
-        cells.try_reserve_exact(cell_count).map_err(RowBatchError::Reserve)?;
-        offsets.push(0);
-        Ok(Self { cells, offsets })
-    }
-
-    /// Append exactly `width` cells, within total row and cell limits. Reserve
-    /// both buffers before reading any input; do not trust iterator size hints.
-    /// On failure or iterator unwind, contents and row boundaries are unchanged.
-    /// Successful reservations can remain after a later error; the requested
-    /// growth is bounded, but existing capacity is not shrunk.
-    pub fn try_push_bounded_row<E>(
-        &mut self,
-        width: usize,
-        row_limit: usize,
-        cell_limit: usize,
-        row: impl IntoIterator<Item = Result<T, E>>,
-    ) -> Result<(), RowBatchError<E>> {
-        let offset_limit = row_limit.checked_add(1).ok_or(RowBatchError::CapacityOverflow)?;
-        let offsets = self.offsets.len().checked_add(1).ok_or(RowBatchError::CapacityOverflow)?;
-        let cells = self.cells.len().checked_add(width).ok_or(RowBatchError::CapacityOverflow)?;
-        if offsets > offset_limit || cells > cell_limit {
-            return Err(RowBatchError::LimitExceeded);
-        }
-        reserve_bounded(&mut self.offsets, offsets, offset_limit)
-            .map_err(RowBatchError::Reserve)?;
-        reserve_bounded(&mut self.cells, cells, cell_limit).map_err(RowBatchError::Reserve)?;
-        let pending = RowRollback::new(&mut self.cells);
-        for value in row {
-            if pending.cells.len() == cells {
-                return Err(RowBatchError::TooManyCells);
-            }
-            pending.cells.push(value.map_err(RowBatchError::Input)?);
-        }
-        if pending.cells.len() != cells {
-            return Err(RowBatchError::TooFewCells);
-        }
-        pending.publish(&mut self.offsets);
-        Ok(())
     }
 
     /// Create a batch holding a single row.
@@ -326,13 +269,13 @@ mod tests {
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let row = (0..3).map(|i| {
                 if i == 1 {
-                    panic!("synthetic row iterator failure");
+                    panic!("injected row");
                 }
                 Ok::<_, ()>(9_u8)
             });
             let _ = batch.try_push_row(row);
         }));
-        assert!(panicked.is_err());
+        assert_eq!(panicked.unwrap_err().downcast_ref::<&str>(), Some(&"injected row"));
         assert_eq!(batch.cells(), &[1]);
         assert_eq!(batch.len(), 1);
         batch.push_row([2]);
@@ -412,13 +355,13 @@ mod tests {
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             let row = (0..2).map(|i| {
                 if i == 1 {
-                    panic!("synthetic input panic");
+                    panic!("injected input");
                 }
                 Ok::<_, ()>(8)
             });
             let _ = batch.try_push_bounded_row(2, 3, 6, row);
         }));
-        assert!(panicked.is_err());
+        assert_eq!(panicked.unwrap_err().downcast_ref::<&str>(), Some(&"injected input"));
         assert_eq!(batch.cells(), &[1, 2]);
         assert_eq!(batch.len(), 1);
         batch.try_push_bounded_row(2, 3, 6, Misleading { remaining: 2 }).unwrap();
@@ -468,11 +411,12 @@ mod tests {
         assert_eq!(batch.cells().len(), 1);
         let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             batch.push_row((0..2).map(|i| {
-                assert_eq!(i, 0, "synthetic iterator unwind");
+                assert_eq!(i, 0, "injected unwind");
                 Tracked(&dropped)
             }));
         }));
-        assert!(panicked.is_err());
+        let message = panicked.unwrap_err().downcast::<String>().unwrap();
+        assert!(message.contains("injected unwind"));
         assert_eq!(dropped.get(), 3);
         assert_eq!(batch.cells().len(), 1);
         drop(batch);

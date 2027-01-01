@@ -6,6 +6,7 @@ use super::super::relational::{ast::ScalarExpr, expr_parser::Cursor, lexer::Lexe
 use super::super::{ExecutionResult, QueryExecutor};
 use super::parser::{parse_dml, DmlStmt, InsertSource, InsertStmt, ValueSlot};
 use crate::core::common::OxidbError;
+use crate::core::query::row_batch::RowBatch;
 use crate::core::storage::engine::traits::KeyValueStore;
 use crate::core::types::DataType;
 use serde::{Deserialize, Serialize};
@@ -18,25 +19,26 @@ pub(super) struct Projection {
     fields: Vec<String>,
 }
 impl Projection {
-    pub(super) fn project(
-        &self,
-        row: &HashMap<Vec<u8>, DataType>,
-    ) -> Result<Vec<DataType>, OxidbError> {
-        self.fields
-            .iter()
-            .map(|k| {
-                row.get(k.as_bytes())
-                    .cloned()
-                    .ok_or_else(|| OxidbError::Storage("Missing trigger column".into()))
-            })
-            .collect()
+    pub(super) fn width(&self) -> usize {
+        self.fields.len()
+    }
+
+    pub(super) fn project<'a>(
+        &'a self,
+        row: &'a HashMap<Vec<u8>, DataType>,
+    ) -> impl Iterator<Item = Result<DataType, OxidbError>> + 'a {
+        self.fields.iter().map(|k| {
+            row.get(k.as_bytes())
+                .cloned()
+                .ok_or_else(|| OxidbError::Storage("Missing trigger column".into()))
+        })
     }
     pub(super) fn statement(self) -> InsertStmt {
         InsertStmt {
             table: self.target,
             columns: self.columns,
             overriding_system: false,
-            source: InsertSource::Values(Vec::new()),
+            source: InsertSource::Values(RowBatch::new()),
             conflict: None,
             returning: Vec::new(),
         }

@@ -5,6 +5,7 @@ use super::super::relational::ast::{ExtQuery, ScalarExpr};
 use super::super::relational::expr_parser::Cursor;
 use super::super::relational::lexer::{Lexeme, Tok};
 use crate::core::common::OxidbError;
+use crate::core::query::row_batch::RowBatch;
 
 #[derive(Debug)]
 pub(super) enum DmlStmt {
@@ -26,7 +27,7 @@ pub(super) struct InsertStmt {
 
 #[derive(Debug)]
 pub(super) enum InsertSource {
-    Values(Vec<Vec<ValueSlot>>),
+    Values(RowBatch<ValueSlot>),
     Select(Box<ExtQuery>),
 }
 
@@ -122,6 +123,62 @@ pub(super) fn parse_dml(tokens: &[Lexeme]) -> Result<Option<DmlStmt>, OxidbError
     Ok(Some(stmt))
 }
 
+// This is a reservation hint, not a statement size limit.
+const MAX_SPECULATIVE_BYTES: usize = 1024 * 1024;
+
+// Count row delimiters once so the flat AST does not repeatedly resize. The
+// real parser still validates expressions, row shape and trailing clauses.
+fn values_capacity(tokens: &[Lexeme]) -> Option<(usize, usize)> {
+    let mut tokens = tokens.iter().peekable();
+    let (mut rows, mut cells) = (0usize, 0usize);
+    loop {
+        if !matches!(tokens.next()?.tok, Tok::LParen) {
+            return None;
+        }
+        if tokens.peek().is_some_and(|t| matches!(t.tok, Tok::RParen)) {
+            return None; // An empty VALUES row fails in the real parser.
+        }
+        let mut depth = 1usize;
+        let mut width = 1usize;
+        for token in tokens.by_ref() {
+            match token.tok {
+                Tok::LParen => depth += 1,
+                Tok::RParen => {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                }
+                Tok::Comma if depth == 1 => width += 1,
+                _ => {}
+            }
+        }
+        if depth != 0 {
+            return None;
+        }
+        rows = rows.checked_add(1)?;
+        cells = cells.checked_add(width)?;
+        let bytes = rows
+            .checked_add(1)?
+            .checked_mul(std::mem::size_of::<usize>())?
+            .checked_add(cells.checked_mul(std::mem::size_of::<ValueSlot>())?)?;
+        if bytes > MAX_SPECULATIVE_BYTES {
+            return None;
+        }
+        if !tokens.peek().is_some_and(|t| matches!(t.tok, Tok::Comma)) {
+            return Some((rows, cells));
+        }
+        tokens.next();
+    }
+}
+
+fn values_batch(
+    tokens: &[Lexeme],
+    reserve: impl FnOnce(usize, usize) -> Option<RowBatch<ValueSlot>>,
+) -> RowBatch<ValueSlot> {
+    values_capacity(tokens).and_then(|(rows, cells)| reserve(rows, cells)).unwrap_or_default()
+}
+
 fn parse_insert(cursor: &mut Cursor<'_>) -> Result<InsertStmt, OxidbError> {
     cursor.expect_kw("INTO")?;
     let table = cursor.relation_name()?;
@@ -154,24 +211,28 @@ fn parse_insert(cursor: &mut Cursor<'_>) -> Result<InsertStmt, OxidbError> {
         if columns.replace(Vec::new()).is_some() {
             return Err(OxidbError::SqlParsing("Unexpected DEFAULT VALUES column list".into()));
         }
-        InsertSource::Values(vec![Vec::new()])
+        InsertSource::Values(RowBatch::from_single(std::iter::empty()))
     } else if cursor.eat_kw("VALUES") {
-        let mut rows = Vec::new();
+        let mut rows = values_batch(&cursor.tokens[cursor.pos..], |rows, cells| {
+            RowBatch::try_with_capacity(rows, cells).ok()
+        });
         loop {
             cursor.expect_tok(&Tok::LParen, "'('")?;
-            let mut row = Vec::new();
-            loop {
-                if cursor.eat_kw("DEFAULT") {
-                    row.push(ValueSlot::Default);
+            let mut more = true;
+            // Publish each row only after all of its cells parse successfully.
+            rows.try_push_row(std::iter::from_fn(|| {
+                if !more {
+                    return None;
+                }
+                let slot = if cursor.eat_kw("DEFAULT") {
+                    Ok(ValueSlot::Default)
                 } else {
-                    row.push(ValueSlot::Expr(cursor.parse_expr()?));
-                }
-                if !cursor.eat_tok(&Tok::Comma) {
-                    break;
-                }
-            }
+                    cursor.parse_expr().map(ValueSlot::Expr)
+                };
+                more = slot.is_ok() && cursor.eat_tok(&Tok::Comma);
+                Some(slot)
+            }))?;
             cursor.expect_tok(&Tok::RParen, "')'")?;
-            rows.push(row);
             if !cursor.eat_tok(&Tok::Comma) {
                 break;
             }
@@ -314,4 +375,86 @@ fn parse_optional_returning(cursor: &mut Cursor<'_>) -> Result<Vec<ReturningItem
         }
     }
     Ok(items)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::query::executor::relational::lexer::tokenize;
+
+    fn insert(sql: &str) -> InsertStmt {
+        let Some(DmlStmt::Insert(stmt)) = parse_dml(&tokenize(sql).unwrap()).unwrap() else {
+            panic!("expected INSERT statement");
+        };
+        stmt
+    }
+
+    #[test]
+    fn extended_values_preserve_row_boundaries_and_defaults() {
+        let stmt = insert("INSERT INTO t VALUES (1, DEFAULT, 'x'), (2, 'y') RETURNING *");
+        let InsertSource::Values(rows) = stmt.source else { panic!("expected VALUES") };
+        assert_eq!(rows.len(), 2);
+        assert!(
+            matches!(&rows[0], [ValueSlot::Expr(ScalarExpr::Int(1)), ValueSlot::Default, ValueSlot::Expr(ScalarExpr::Str(value))] if value == "x")
+        );
+        assert!(
+            matches!(&rows[1], [ValueSlot::Expr(ScalarExpr::Int(2)), ValueSlot::Expr(ScalarExpr::Str(value))] if value == "y")
+        );
+        assert!(matches!(&stmt.returning[..], [ReturningItem::Wildcard]));
+
+        let stmt = insert("INSERT INTO t DEFAULT VALUES RETURNING *");
+        assert_eq!(stmt.columns, Some(Vec::new()));
+        let InsertSource::Values(rows) = stmt.source else { panic!("expected DEFAULT VALUES") };
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].is_empty());
+    }
+
+    #[test]
+    fn capacity_counts_only_top_level_values_and_ignores_conflict_and_returning() {
+        for (sql, expected) in [
+            ("(1, COALESCE(2, 3), 'a,b'), (DEFAULT, 4) RETURNING a,b", Some((2, 5))),
+            ("((SELECT MAX(a) FROM t), 1) ON CONFLICT (a,b) DO NOTHING", Some((1, 2))),
+            ("(1), (2", None),
+            ("(1),", None),
+        ] {
+            assert_eq!(values_capacity(&tokenize(sql).unwrap()), expected, "{sql}");
+        }
+    }
+
+    #[test]
+    fn speculative_reservation_is_bounded_and_failure_preserves_empty_batch() {
+        let tail = ", (0)".repeat(MAX_SPECULATIVE_BYTES / std::mem::size_of::<ValueSlot>() + 1);
+        let invalid = format!("(), (0){tail}");
+        let invalid_tokens = tokenize(&invalid).unwrap();
+        assert_eq!(values_capacity(&invalid_tokens), None);
+        let sql = format!("INSERT INTO t VALUES {invalid} RETURNING *");
+        let expected = parse_dml(&tokenize("INSERT INTO t VALUES () RETURNING *").unwrap())
+            .unwrap_err()
+            .to_string();
+        assert_eq!(parse_dml(&tokenize(&sql).unwrap()).unwrap_err().to_string(), expected);
+        let oversized = tokenize(&format!("(0){tail}")).unwrap();
+        assert_eq!(values_capacity(&oversized), None);
+        let tokens = tokenize("(1, 2), (3, 4)").unwrap();
+        let batch = values_batch(&tokens, |rows, cells| {
+            assert_eq!((rows, cells), (2, 4));
+            RowBatch::try_with_capacity(rows, usize::MAX).ok()
+        });
+        assert!(batch.is_empty());
+        assert!(batch.cells().is_empty());
+    }
+
+    #[test]
+    fn malformed_extended_values_reject_missing_cells_and_delimiters() {
+        for sql in [
+            "INSERT INTO t VALUES (1, DEFAULT), () RETURNING *",
+            "INSERT INTO t VALUES (1, DEFAULT), (2,) RETURNING *",
+            "INSERT INTO t VALUES (1, DEFAULT), (2 RETURNING *",
+            "INSERT INTO t VALUES (1, DEFAULT), RETURNING *",
+        ] {
+            assert!(
+                matches!(parse_dml(&tokenize(sql).unwrap()), Err(OxidbError::SqlParsing(_))),
+                "{sql}"
+            );
+        }
+    }
 }

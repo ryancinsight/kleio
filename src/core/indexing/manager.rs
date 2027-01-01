@@ -5,6 +5,7 @@ use std::sync::{Arc, RwLock};
 use crate::core::common::OxidbError;
 use crate::core::indexing::btree::BPlusTreeIndex; // Import BPlusTreeIndex
 use crate::core::indexing::hash::HashIndex;
+use crate::core::indexing::primary_keys::PrimaryKeyList;
 use crate::core::indexing::traits::Index; // Assumes Index trait uses common::OxidbError
 use crate::core::query::commands::{Key as PrimaryKey, Value};
 
@@ -248,12 +249,29 @@ impl IndexManager {
         index_name: &str,
         value: &Value,
     ) -> Result<Option<Vec<PrimaryKey>>, OxidbError> {
+        self.lookup_index(index_name, |index| index.find(value))
+    }
+
+    /// Return a compact owned posting-list snapshot.
+    pub fn find_key_list(
+        &self,
+        index_name: &str,
+        value: &Value,
+    ) -> Result<Option<PrimaryKeyList>, OxidbError> {
+        self.lookup_index(index_name, |index| index.find_key_list(value))
+    }
+
+    fn lookup_index<T>(
+        &self,
+        index_name: &str,
+        lookup: impl FnOnce(&(dyn Index + Send + Sync)) -> Result<T, OxidbError>,
+    ) -> Result<T, OxidbError> {
         match self.indexes.get(index_name) {
             Some(index_arc) => {
                 let index = index_arc.read().map_err(|_| {
                     OxidbError::LockTimeout("Failed to acquire read lock on index".to_string())
                 })?;
-                index.find(value)
+                lookup(&*index)
             }
             None => Err(OxidbError::Index(format!(
                 "Index '{index_name}' not found for find operation."

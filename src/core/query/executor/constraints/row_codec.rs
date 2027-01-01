@@ -104,7 +104,7 @@ pub(crate) fn decode_row_map(
 
 /// Serialize a row field map back into canonical bytes.
 pub(crate) fn encode_row_map(
-    map: std::collections::HashMap<Vec<u8>, DataType>,
+    map: &std::collections::HashMap<Vec<u8>, DataType>,
 ) -> Result<Vec<u8>, OxidbError> {
-    crate::core::common::serialization::serialize_data_type(&DataType::Map(JsonSafeMap(map)))
+    crate::core::types::serialize_json_map(map).map_err(OxidbError::Json)
 }

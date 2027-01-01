@@ -1,8 +1,14 @@
+#![cfg(not(target_arch = "wasm32"))]
+
 use kleio::core::common::types::Decimal;
 use kleio::{CommittedSnapshot, Connection, QueryResult, Value};
 use std::collections::BTreeMap;
 use std::path::Path;
-use std::time::{Duration, Instant};
+#[path = "fixtures/observer_sync.rs"]
+mod observer_sync;
+#[path = "fixtures/worker_process.rs"]
+mod worker_process;
+use observer_sync::{ObserverWriter, WriterChannel};
 
 const KEY: [u8; 32] = [0x91; 32]; // Synthetic test only, not a production key.
 
@@ -44,25 +50,13 @@ fn pending(db: &mut Connection, mode: &str, inserted: i64, memo: &str, deleted: 
     seed_row(db, mode, inserted, memo);
 }
 
-fn wait_for(path: &Path) {
-    let start = Instant::now();
-    while !path.is_file() {
-        assert!(
-            start.elapsed() < Duration::from_secs(40),
-            "timeout waiting for {}",
-            path.display()
-        );
-        std::thread::sleep(Duration::from_millis(5));
-    }
-}
-
-fn stage(db: &Connection, root: &Path, name: &str) {
+fn stage(db: &Connection, root: &Path, channel: &mut WriterChannel, name: &str) {
     let receipt = db.committed_snapshot_receipt(&KEY).unwrap();
     let tmp = root.join("ipc").join("receipt.tmp");
     let target = root.join("ipc").join(format!("{name}.receipt"));
     std::fs::write(&tmp, receipt).unwrap();
     std::fs::rename(tmp, &target).unwrap();
-    wait_for(&root.join("ipc").join(format!("{name}.ack")));
+    channel.stage(name);
 }
 
 #[test]
@@ -88,8 +82,9 @@ fn observer_writer_worker() {
     assert_eq!(root.join("ipc").canonicalize().unwrap(), root.join("ipc"));
     let profile = root.join("profile");
     assert!(!profile.exists());
+    let mut channel = WriterChannel::connect();
     if mode == "v3-growth" {
-        growth_worker(&root, &profile);
+        growth_worker(&root, &profile, &mut channel);
     }
     let mut db = connect(&profile, &mode);
     let kind = if mode == "v1" { "INTEGER" } else { "DECIMAL(20,4)" };
@@ -106,35 +101,35 @@ fn observer_writer_worker() {
     if mode == "v3" {
         db.execute("CREATE INDEX AmountIndex ON Samples (amount)").unwrap();
     }
-    stage(&db, &root, "before");
+    stage(&db, &root, &mut channel, "before");
     pending(&mut db, &mode, 5, "committed", 3);
-    stage(&db, &root, "pending");
+    stage(&db, &root, &mut channel, "pending");
     db.commit().unwrap();
-    stage(&db, &root, "committed");
+    stage(&db, &root, &mut channel, "committed");
     // Remove a different committed row and add a new NULL-free row.
     pending(&mut db, &mode, 1, "rollback", 4);
-    stage(&db, &root, "rollback_pending");
+    stage(&db, &root, &mut channel, "rollback_pending");
     db.rollback().unwrap();
-    stage(&db, &root, "rollback");
+    stage(&db, &root, &mut channel, "rollback");
     pending(&mut db, &mode, 1, "abandoned", 4);
-    stage(&db, &root, "abandon_pending");
-    eprintln!("SYNTHETIC OBSERVER WRITER {mode}");
+    stage(&db, &root, &mut channel, "abandon_pending");
+    channel.finish(&mode);
     std::process::exit(0);
 }
 
 // The public documented admission limit, independent of the implementation constant.
 const OBSERVER_PREFIX_BOUND: u64 = 16 * 1024 * 1024;
 
-fn growth_worker(root: &Path, profile: &Path) -> ! {
+fn growth_worker(root: &Path, profile: &Path, channel: &mut WriterChannel) -> ! {
     let mut db = connect(profile, "v3");
     db.execute("CREATE TABLE sample (id INTEGER PRIMARY KEY, memo TEXT)").unwrap();
     db.execute("INSERT INTO sample VALUES (1,'seed')").unwrap();
-    stage(&db, root, "growth_before");
+    stage(&db, root, channel, "growth_before");
     db.begin_transaction().unwrap();
     db.execute("UPDATE sample SET memo='committed' WHERE id=1").unwrap();
-    stage(&db, root, "growth_pending");
+    stage(&db, root, channel, "growth_pending");
     db.commit().unwrap();
-    stage(&db, root, "growth_committed");
+    stage(&db, root, channel, "growth_committed");
 
     let wal = profile.join("rows.db.wal");
     let filler = "g".repeat(256 * 1024);
@@ -156,7 +151,7 @@ fn growth_worker(root: &Path, profile: &Path) -> ! {
     db.execute("UPDATE sample SET memo='latest' WHERE id=1").unwrap();
     db.begin_transaction().unwrap();
     db.execute("UPDATE sample SET memo='abandoned' WHERE id=1").unwrap();
-    eprintln!("SYNTHETIC OBSERVER WRITER v3-growth");
+    channel.finish("v3-growth");
     std::process::exit(0);
 }
 
@@ -214,46 +209,6 @@ fn assert_snapshot(snapshot: &CommittedSnapshot, mode: &str, committed: bool) {
     }
 }
 
-struct OwnedChild(Option<std::process::Child>);
-impl Drop for OwnedChild {
-    fn drop(&mut self) {
-        if let Some(child) = self.0.as_mut() {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
-    }
-}
-impl OwnedChild {
-    fn wait_for_exit(&mut self) -> std::process::Output {
-        let start = Instant::now();
-        loop {
-            if self.0.as_mut().unwrap().try_wait().unwrap().is_some() {
-                // Only consume the child once it has actually exited.
-                // On timeout Drop still owns it and kills/reaps it.
-                return self.0.take().unwrap().wait_with_output().unwrap();
-            }
-            assert!(start.elapsed() < Duration::from_secs(40), "timeout waiting for writer exit");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-
-    fn wait_for_stage(&mut self, path: &Path) {
-        let start = Instant::now();
-        while !path.is_file() {
-            if self.0.as_mut().unwrap().try_wait().unwrap().is_some() {
-                let output = self.0.take().unwrap().wait_with_output().unwrap();
-                panic!("synthetic writer exited early: {output:?}");
-            }
-            assert!(
-                start.elapsed() < Duration::from_secs(40),
-                "timeout waiting for {}",
-                path.display()
-            );
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    }
-}
-
 #[test]
 fn separate_process_observes_exact_acknowledged_prefix_across_all_profiles() {
     for mode in ["v1", "v2", "v3"] {
@@ -262,16 +217,7 @@ fn separate_process_observes_exact_acknowledged_prefix_across_all_profiles() {
         let nonce = root.file_name().unwrap().to_str().unwrap();
         std::fs::write(root.join("fixture-marker"), nonce.as_bytes()).unwrap();
         std::fs::create_dir(root.join("ipc")).unwrap();
-        let child = std::process::Command::new(std::env::current_exe().unwrap())
-            .args(["--ignored", "--exact", "observer_writer_worker", "--nocapture"])
-            .env("KLEIO_OBSERVER_FIXTURE", root)
-            .env("KLEIO_OBSERVER_NONCE", nonce)
-            .env("KLEIO_OBSERVER_MODE", mode)
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped())
-            .spawn()
-            .unwrap();
-        let mut child = OwnedChild(Some(child));
+        let mut child = ObserverWriter::start(root, nonce, mode);
         let profile = root.join("profile");
         let mut first = Vec::new();
         let mut before_id = 0;
@@ -281,8 +227,7 @@ fn separate_process_observes_exact_acknowledged_prefix_across_all_profiles() {
             ["before", "pending", "committed", "rollback_pending", "rollback", "abandon_pending"]
         {
             let path = root.join("ipc").join(format!("{name}.receipt"));
-            child.wait_for_stage(&path);
-            assert!(child.0.as_mut().unwrap().try_wait().unwrap().is_none());
+            child.wait_for_stage(name);
             let receipt = std::fs::read(path).unwrap();
             let files = profile_bytes(&profile);
             let json: serde_json::Value = serde_json::from_slice(&receipt).unwrap();
@@ -314,12 +259,9 @@ fn separate_process_observes_exact_acknowledged_prefix_across_all_profiles() {
                 profile_bytes(&profile),
                 "observer changed profile files: {mode}/{name}"
             );
-            std::fs::write(root.join("ipc").join(format!("{name}.ack")), b"ok").unwrap();
+            child.acknowledge(name);
         }
-        let output = child.wait_for_exit();
-        assert!(output.status.success(), "{output:?}");
-        assert!(String::from_utf8_lossy(&output.stderr)
-            .contains(&format!("SYNTHETIC OBSERVER WRITER {mode}")));
+        child.wait_for_exit();
         let abandoned_receipt = std::fs::read(root.join("ipc/abandon_pending.receipt")).unwrap();
         let files = profile_bytes(&profile);
         assert!(std::fs::read(profile.join("writer.lock")).unwrap().is_empty());
@@ -352,34 +294,23 @@ fn old_bounded_receipts_and_writer_recovery_survive_abrupt_exit_after_wal_growth
     let nonce = root.file_name().unwrap().to_str().unwrap();
     std::fs::write(root.join("fixture-marker"), nonce.as_bytes()).unwrap();
     std::fs::create_dir(root.join("ipc")).unwrap();
-    let child = std::process::Command::new(std::env::current_exe().unwrap())
-        .args(["--ignored", "--exact", "observer_writer_worker", "--nocapture"])
-        .env("KLEIO_OBSERVER_FIXTURE", root)
-        .env("KLEIO_OBSERVER_NONCE", nonce)
-        .env("KLEIO_OBSERVER_MODE", "v3-growth")
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut child = OwnedChild(Some(child));
+    let mut child = ObserverWriter::start(root, nonce, "v3-growth");
     let profile = root.join("profile");
     let mut receipts = Vec::new();
     for (name, expected) in
         [("growth_before", "seed"), ("growth_pending", "seed"), ("growth_committed", "committed")]
     {
         let path = root.join("ipc").join(format!("{name}.receipt"));
-        child.wait_for_stage(&path);
+        child.wait_for_stage(name);
         let receipt = std::fs::read(path).unwrap();
         let snapshot = CommittedSnapshot::open(&profile, &receipt, &KEY).unwrap();
         assert_growth_snapshot(&snapshot, expected);
         receipts.push((receipt, expected, snapshot.transaction()));
-        std::fs::write(root.join("ipc").join(format!("{name}.ack")), b"ok").unwrap();
+        child.acknowledge(name);
     }
     assert_eq!(receipts[0].2, receipts[1].2);
     assert!(receipts[2].2 > receipts[0].2);
-    let output = child.wait_for_exit();
-    assert!(output.status.success(), "{output:?}");
-    assert!(String::from_utf8_lossy(&output.stderr).contains("SYNTHETIC OBSERVER WRITER v3-growth"));
+    child.wait_for_exit();
     assert!(std::fs::metadata(profile.join("rows.db.wal")).unwrap().len() > OBSERVER_PREFIX_BOUND);
     let physical = profile_bytes(&profile);
     for (receipt, expected, tx) in &receipts {

@@ -1,6 +1,7 @@
 //! Durable sequence persistence under `sys:seq:<table>.<col>`.
 
 use crate::core::common::OxidbError;
+use crate::core::query::row_batch::RowBatch;
 use crate::core::storage::engine::traits::KeyValueStore;
 
 pub(super) const SEQ_PREFIX: &str = "sys:seq:";
@@ -73,31 +74,71 @@ pub(crate) fn observe_seq<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'st
     Ok(())
 }
 
+/// Collected sequence keys, separated from the row keys before mutation.
+pub(super) struct TableSequenceKeys<'a> {
+    table: &'a str,
+    prefix: String,
+    keys: Option<RowBatch<u8>>,
+}
+
+impl<'a> TableSequenceKeys<'a> {
+    pub(super) fn new(table: &'a str) -> Self {
+        Self { table, prefix: format!("{SEQ_PREFIX}{table}."), keys: None }
+    }
+
+    pub(super) fn observe(&mut self, key: &[u8]) {
+        if key.starts_with(self.prefix.as_bytes()) {
+            self.keys.get_or_insert_with(RowBatch::new).push_row(key.iter().copied());
+        }
+    }
+
+    pub(super) fn delete<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
+        self,
+        executor: &mut super::super::QueryExecutor<S>,
+    ) -> Result<(), OxidbError> {
+        if let Some(keys) = self.keys {
+            for key in keys.iter() {
+                super::foreign_key::delete_raw_key(executor, key)?;
+            }
+        }
+        let mem_prefix = format!("{}.", self.table);
+        executor.auto_increment_state.retain(|k, _| !k.starts_with(&mem_prefix));
+        Ok(())
+    }
+}
+
 /// Delete sequence metadata belonging to `table`.
 pub(crate) fn drop_table_seqs<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
     executor: &mut super::super::QueryExecutor<S>,
     table: &str,
 ) -> Result<(), OxidbError> {
-    let prefix = format!("{SEQ_PREFIX}{table}.");
-    let committed = executor
-        .transaction_manager
-        .get_committed_tx_ids_snapshot()
-        .into_iter()
-        .map(|id| id.0)
-        .collect();
-    let snap = executor.transaction_manager.current_active_transaction_id().map_or(0, |id| id.0);
-    let keys: Vec<Vec<u8>> = executor
-        .store
-        .read()
-        .map_err(|e| OxidbError::LockTimeout(format!("store read: {e}")))?
-        .scan_visible(snap, &committed)?
-        .into_iter()
-        .filter_map(|(k, _)| k.starts_with(prefix.as_bytes()).then_some(k))
-        .collect();
-    for key in keys {
-        super::foreign_key::delete_raw_key(executor, &key)?;
+    let mut keys = TableSequenceKeys::new(table);
+    super::validate::visit_visible(executor, |key, _| {
+        keys.observe(key);
+        Ok(())
+    })?;
+    keys.delete(executor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collected_sequence_keys_are_exact_prefix_and_stable() {
+        let mut keys = TableSequenceKeys::new("item");
+        for key in [
+            b"sys:seq:items.id".as_slice(),
+            b"sys:seq:item.second",
+            b"item_pk_id_1",
+            b"sys:other:item.id",
+            b"sys:seq:item.first",
+        ] {
+            keys.observe(key);
+        }
+        let keys = keys.keys.unwrap();
+        assert_eq!(keys.len(), 2);
+        assert_eq!(&keys[0], b"sys:seq:item.second");
+        assert_eq!(&keys[1], b"sys:seq:item.first");
     }
-    let mem_prefix = format!("{table}.");
-    executor.auto_increment_state.retain(|k, _| !k.starts_with(&mem_prefix));
-    Ok(())
 }

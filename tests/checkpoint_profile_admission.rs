@@ -1,7 +1,17 @@
-use kleio::{Connection, Value};
+use kleio::{Connection, OxidbError, Value};
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::{Path, PathBuf};
+
+fn assert_reserved_profile<T>(result: Result<T, OxidbError>, context: &str) {
+    match result {
+        Err(OxidbError::Storage(message)) => {
+            assert_eq!(message, "Reserved transactional profile markers", "{context}");
+        }
+        Err(other) => panic!("{context}: unexpected admission error: {other}"),
+        Ok(_) => panic!("{context}: admitted a reserved transactional profile"),
+    }
+}
 
 fn snapshot(root: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
     fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Option<Vec<u8>>>) {
@@ -148,23 +158,30 @@ fn checkpoint_remnant_excludes_legacy_and_nested_import_then_restores_exactly() 
             let damaged = snapshot(&path);
             for name in ["rows.db", "child/rows.db"] {
                 let result = Connection::open(path.join(name));
-                assert!(result.is_err(), "accepted v{version} damaged profile: {name}");
+                assert_reserved_profile(result, &format!("v{version} damaged profile: {name}"));
                 assert_eq!(snapshot(&path), damaged);
             }
-            assert!(Connection::open_transactional(path.join("nested")).is_err());
+            assert_reserved_profile(
+                Connection::open_transactional(path.join("nested")),
+                "nested transactional",
+            );
             assert_eq!(snapshot(&path), damaged);
-            assert!(Connection::migrate_reviewed_legacy_snapshot(
-                &reviewed_file,
-                path.join("legacy-import"),
-            )
-            .is_err());
+            assert_reserved_profile(
+                Connection::migrate_reviewed_legacy_snapshot(
+                    &reviewed_file,
+                    path.join("legacy-import"),
+                ),
+                "nested reviewed import",
+            );
             assert_eq!(snapshot(&path), damaged);
-            assert!(Connection::migrate_vendor_logical_v1(
-                include_bytes!("fixtures/logical-migration/v1/import-manifest.json"),
-                include_bytes!("fixtures/logical-migration/v1/projection.expected.tsv"),
-                path.join("vendor-import"),
-            )
-            .is_err());
+            assert_reserved_profile(
+                Connection::migrate_vendor_logical_v1(
+                    include_bytes!("fixtures/logical-migration/v1/import-manifest.json"),
+                    include_bytes!("fixtures/logical-migration/v1/projection.expected.tsv"),
+                    path.join("vendor-import"),
+                ),
+                "nested vendor import",
+            );
             assert_eq!(snapshot(&path), damaged);
             #[cfg(any(unix, windows))]
             {
@@ -184,9 +201,9 @@ fn checkpoint_remnant_excludes_legacy_and_nested_import_then_restores_exactly() 
                         alias.join("alias-vendor"),
                     );
                     remove_directory_alias(&alias);
-                    assert!(legacy.is_err());
-                    assert!(reviewed.is_err());
-                    assert!(vendor.is_err());
+                    assert_reserved_profile(legacy, "alias legacy open");
+                    assert_reserved_profile(reviewed, "alias reviewed import");
+                    assert_reserved_profile(vendor, "alias vendor import");
                     assert!(!target.join("alias-child").exists());
                     assert!(!target.join("alias-import").exists());
                     assert!(!target.join("alias-vendor").exists());
@@ -230,7 +247,7 @@ fn each_checkpoint_marker_with_writer_lock_excludes_legacy_admission() {
                 fs::write(path.join("manifest"), b"unrecognized").unwrap();
             }
             let before = snapshot(&path);
-            assert!(Connection::open(path.join("other.db")).is_err(), "{name}");
+            assert_reserved_profile(Connection::open(path.join("other.db")), name);
             assert_eq!(snapshot(&path), before);
         }
     }

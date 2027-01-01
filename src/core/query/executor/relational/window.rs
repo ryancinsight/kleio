@@ -2,17 +2,21 @@
 //! `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`,
 //! and aggregate windows (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `STRING_AGG`).
 
+mod evaluation;
 mod frames;
 mod moving;
+mod partition;
+
+pub(super) use evaluation::eval_windows;
 
 use super::agg::AggCall;
-use super::ast::{EvalRow, OrderItem, ScalarExpr, WindowFunc, WindowSpec};
+use super::ast::{EvalRow, ScalarExpr, WindowFunc, WindowSpec};
 use super::eval::{eval_expr, resolve_column_index, values_order, ColInfo, EvalCtx};
 use super::frame::Frame;
 use crate::core::common::OxidbError;
+use crate::core::query::row_batch::RectangularRows;
 use crate::core::types::DataType;
 use std::borrow::Cow;
-use std::collections::HashMap;
 
 type OrderKey<'a> = (usize, Cow<'a, [DataType]>);
 
@@ -84,124 +88,6 @@ pub(super) fn collect_window_calls(expr: &ScalarExpr, out: &mut Vec<WindowCall>)
     }
 }
 
-/// Evaluate all `calls` across `rows`, returning `[row_idx][call_idx]`.
-pub(super) fn eval_windows(
-    rows: &[EvalRow],
-    layout: &[ColInfo],
-    params: &[DataType],
-    calls: &[WindowCall],
-) -> Result<Vec<Vec<DataType>>, OxidbError> {
-    let mut matrix = vec![vec![DataType::Null; calls.len()]; rows.len()];
-    for (call_idx, call) in calls.iter().enumerate() {
-        let frame = match &call.over.frame {
-            Some(spec) => spec.resolve(params)?,
-            None => Frame::default(),
-        };
-        if rows.is_empty() {
-            continue;
-        }
-        let partitions = partition_indices(rows, layout, params, &call.over.partition_by)?;
-        // Borrow the common single-column key from immutable input rows.
-        let slot = match call.over.order_by.as_slice() {
-            [item] => column_slot(&item.expr, layout)?,
-            _ => None,
-        };
-        for mut part in partitions {
-            let order_keys = if call.over.order_by.is_empty() {
-                None
-            } else {
-                let mut keys: Vec<OrderKey<'_>> = Vec::with_capacity(part.len());
-                for &ri in &part {
-                    let row = rows[ri].cells();
-                    if let Some(cell) = slot.and_then(|idx| row.get(idx)) {
-                        keys.push((ri, Cow::Borrowed(std::slice::from_ref(cell))));
-                        continue;
-                    }
-                    let ctx = EvalCtx::new(layout, row, params);
-                    let mut kv = Vec::with_capacity(call.over.order_by.len());
-                    for item in &call.over.order_by {
-                        let mut c = 0;
-                        kv.push(eval_expr(&item.expr, &ctx, &mut c)?);
-                    }
-                    keys.push((ri, Cow::Owned(kv)));
-                }
-                sort_partition(&mut keys, &call.over.order_by)?;
-                for (index, (ri, _)) in part.iter_mut().zip(&keys) {
-                    *index = *ri;
-                }
-                Some(keys)
-            };
-            let pctx = PartitionCtx {
-                rows,
-                layout,
-                params,
-                part: &part,
-                order_keys: order_keys.as_deref(),
-                frame: &frame,
-            };
-            compute_partition(&mut matrix, call_idx, &pctx, &call.func)?;
-        }
-    }
-    Ok(matrix)
-}
-
-fn partition_indices(
-    rows: &[EvalRow],
-    layout: &[ColInfo],
-    params: &[DataType],
-    partition_by: &[ScalarExpr],
-) -> Result<Vec<Vec<usize>>, OxidbError> {
-    if partition_by.is_empty() {
-        return Ok(vec![(0..rows.len()).collect()]);
-    }
-    let mut map: HashMap<EvalRow, usize> = HashMap::new();
-    let mut parts: Vec<Vec<usize>> = Vec::new();
-    for (ri, row) in rows.iter().enumerate() {
-        let ctx = EvalCtx::new(layout, row.cells(), params);
-        let mut cells = Vec::with_capacity(partition_by.len());
-        for expr in partition_by {
-            let mut c = 0;
-            cells.push(eval_expr(expr, &ctx, &mut c)?);
-        }
-        let key = EvalRow::new(cells);
-        if let Some(&pid) = map.get(&key) {
-            parts[pid].push(ri);
-        } else {
-            let pid = parts.len();
-            map.insert(key, pid);
-            parts.push(vec![ri]);
-        }
-    }
-    Ok(parts)
-}
-
-fn sort_partition(keys: &mut [OrderKey<'_>], order_by: &[OrderItem]) -> Result<(), OxidbError> {
-    let mut sort_err: Option<OxidbError> = None;
-    // The input index breaks all remaining ties. An unstable sort needs no scratch array.
-    keys.sort_unstable_by(|a, b| {
-        if sort_err.is_some() {
-            return std::cmp::Ordering::Equal;
-        }
-        for (i, item) in order_by.iter().enumerate() {
-            let ord = match cmp_order_val(&a.1[i], &b.1[i], item.descending, item.nulls) {
-                Ok(o) => o,
-                Err(e) => {
-                    sort_err = Some(e);
-                    return std::cmp::Ordering::Equal;
-                }
-            };
-            if !ord.is_eq() {
-                return ord;
-            }
-        }
-        a.0.cmp(&b.0)
-    });
-    match sort_err {
-        Some(e) => Err(e),
-        None => Ok(()),
-    }
-}
-
 fn cmp_order_val(
     a: &DataType,
     b: &DataType,
@@ -248,7 +134,7 @@ impl PartitionCtx<'_> {
 }
 
 fn compute_partition(
-    matrix: &mut [Vec<DataType>],
+    matrix: &mut RectangularRows<DataType>,
     call_idx: usize,
     pctx: &PartitionCtx<'_>,
     func: &WindowFunc,
@@ -257,7 +143,7 @@ fn compute_partition(
     match func {
         WindowFunc::RowNumber => {
             for (pos, &ri) in part.iter().enumerate() {
-                matrix[ri][call_idx] = DataType::Integer(pos as i64 + 1);
+                matrix.set(ri, call_idx, DataType::Integer(pos as i64 + 1));
             }
         }
         WindowFunc::Rank => {
@@ -266,7 +152,7 @@ fn compute_partition(
                 if pos > 0 && !pctx.peers(pos - 1, pos)? {
                     rank = pos as i64 + 1;
                 }
-                matrix[ri][call_idx] = DataType::Integer(rank);
+                matrix.set(ri, call_idx, DataType::Integer(rank));
             }
         }
         WindowFunc::DenseRank => {
@@ -275,19 +161,27 @@ fn compute_partition(
                 if pos > 0 && !pctx.peers(pos - 1, pos)? {
                     dense += 1;
                 }
-                matrix[ri][call_idx] = DataType::Integer(dense);
+                matrix.set(ri, call_idx, DataType::Integer(dense));
             }
         }
         WindowFunc::Lag { expr, offset, default } => {
             for (pos, &ri) in part.iter().enumerate() {
                 let target = pos as isize - *offset as isize;
-                matrix[ri][call_idx] = eval_neighbor(pctx, ri, target, expr, default.as_deref())?;
+                matrix.set(
+                    ri,
+                    call_idx,
+                    eval_neighbor(pctx, ri, target, expr, default.as_deref())?,
+                );
             }
         }
         WindowFunc::Lead { expr, offset, default } => {
             for (pos, &ri) in part.iter().enumerate() {
                 let target = pos as isize + *offset as isize;
-                matrix[ri][call_idx] = eval_neighbor(pctx, ri, target, expr, default.as_deref())?;
+                matrix.set(
+                    ri,
+                    call_idx,
+                    eval_neighbor(pctx, ri, target, expr, default.as_deref())?,
+                );
             }
         }
         WindowFunc::FirstValue(expr) | WindowFunc::LastValue(expr) => {
@@ -364,7 +258,7 @@ mod frame_tests {
             order_keys: Some(&keys),
             frame: &Frame::default(),
         };
-        let mut matrix = vec![vec![Null]; 3];
+        let mut matrix = RectangularRows::try_filled(3, 1, Null).unwrap();
         let mut ends = Vec::new();
         frames::fill_frames(&mut matrix, 0, &ctx, |view| {
             let end = view.span.end;
@@ -373,7 +267,7 @@ mod frame_tests {
         })
         .unwrap();
         assert_eq!(ends, [2, 3]);
-        assert_eq!(matrix, ["2", "2", "3"].map(|s| vec![Text(s.into())]));
+        assert_eq!(matrix.cells(), ["2", "2", "3"].map(|s| Text(s.into())));
 
         ctx.order_keys = None;
         ends.clear();
@@ -409,19 +303,19 @@ mod frame_tests {
             order_keys: Some(&keys),
             frame: &Frame::default(),
         };
-        let mut matrix = vec![vec![Null]; 4];
+        let mut matrix = RectangularRows::try_filled(4, 1, Null).unwrap();
         compute_partition(&mut matrix, 0, &ctx, &func).unwrap();
-        assert_eq!(matrix, [vec![Integer(9)], vec![Null], vec![Null], vec![Integer(9)]]);
+        assert_eq!(matrix.cells(), [Integer(9), Null, Null, Integer(9)]);
 
         compute_partition(&mut matrix, 0, &ctx, &WindowFunc::Rank).unwrap();
-        assert_eq!(matrix, [3, 1, 1, 3].map(|r| vec![Integer(r)]));
+        assert_eq!(matrix.cells(), [3, 1, 1, 3].map(Integer));
         compute_partition(&mut matrix, 0, &ctx, &WindowFunc::DenseRank).unwrap();
-        assert_eq!(matrix, [2, 1, 1, 2].map(|r| vec![Integer(r)]));
+        assert_eq!(matrix.cells(), [2, 1, 1, 2].map(Integer));
 
         ctx.order_keys = None;
         ctx.part = &[3, 2, 0, 1];
         compute_partition(&mut matrix, 0, &ctx, &func).unwrap();
-        assert_eq!(matrix, vec![vec![Integer(8)]; 4]);
+        assert_eq!(matrix.cells(), [8; 4].map(Integer));
     }
 
     #[test]
@@ -436,7 +330,7 @@ mod frame_tests {
             order_keys: Some(&keys),
             frame: &Frame::default(),
         };
-        let mut matrix = vec![vec![DataType::Null]; 4];
+        let mut matrix = RectangularRows::try_filled(4, 1, DataType::Null).unwrap();
         let mut ends = Vec::new();
         frames::fill_frames(&mut matrix, 0, &ctx, |view| {
             let end = view.span.end;
@@ -445,7 +339,7 @@ mod frame_tests {
         })
         .unwrap();
         assert_eq!(ends, [2, 4]);
-        assert_eq!(matrix, [0, 1, 0, 1].map(|id| vec![DataType::Integer(id)]));
+        assert_eq!(matrix.cells(), [0, 1, 0, 1].map(DataType::Integer));
 
         ctx.order_keys = None;
         ends.clear();
@@ -456,6 +350,6 @@ mod frame_tests {
         })
         .unwrap();
         assert_eq!(ends, [4]);
-        assert_eq!(matrix, vec![vec![DataType::Integer(1)]; 4]);
+        assert_eq!(matrix.cells(), [1; 4].map(DataType::Integer));
     }
 }

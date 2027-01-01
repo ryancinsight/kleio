@@ -2,8 +2,8 @@
 
 use super::foreign_key::{delete_raw_key, put_raw_key, referencing_fks};
 use super::indexes::drop_table_indexes;
-use super::sequences::drop_table_seqs;
-use super::validate::scan_table_maps;
+use super::sequences::TableSequenceKeys;
+use super::validate::scan_table_maps_with;
 use crate::core::common::OxidbError;
 use crate::core::storage::engine::traits::KeyValueStore;
 use crate::core::types::constraints::TableConstraint;
@@ -133,11 +133,12 @@ pub(super) fn exec_drop_table<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync +
             put_raw_key(executor, key, bytes)?;
         }
     }
-    let rows = scan_table_maps(executor, name)?;
+    let mut sequences = TableSequenceKeys::new(name);
+    let rows = scan_table_maps_with(executor, name, |key| sequences.observe(key))?;
     for (rk, _) in rows {
         delete_raw_key(executor, &rk)?;
     }
-    drop_table_seqs(executor, name)?;
+    sequences.delete(executor)?;
     drop_table_indexes(executor, name)?;
     let schema_key = super::super::QueryExecutor::<S>::schema_key(name);
     delete_raw_key(executor, &schema_key)?;

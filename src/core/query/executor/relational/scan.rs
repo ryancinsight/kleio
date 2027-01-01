@@ -1,5 +1,6 @@
-//! Zero-copy MVCC table scanning, O(1) primary-key lookups, and secondary
-//! index seeks for the extended relational engine.
+//! Zero-copy MVCC scans, O(1) primary-key lookups and secondary index seeks.
+
+mod values;
 
 use super::ast::{BinOp, EvalRow, ScalarExpr, UnOp};
 use super::engine::TableData;
@@ -7,6 +8,7 @@ use super::eval::ColInfo;
 use crate::core::common::hex;
 use crate::core::common::OxidbError;
 use crate::core::indexing::manager::IndexManager;
+use crate::core::indexing::primary_keys::PrimaryKeyList;
 use crate::core::storage::engine::traits::KeyValueStore;
 use crate::core::types::constraints::IndexMeta;
 use crate::core::types::{DataType, Schema};
@@ -26,36 +28,18 @@ pub(crate) struct RowSource<'a, S: KeyValueStore<Vec<u8>, Vec<u8>>> {
     pub(in crate::core::query::executor) temporary: Option<&'a super::super::temporary::Tables>,
 }
 
-type RawKvRows = Vec<(Vec<u8>, Vec<u8>)>;
-
-impl<'a, S: KeyValueStore<Vec<u8>, Vec<u8>>> RowSource<'a, S> {
-    pub(crate) fn scan_visible_fallback(&self) -> Result<RawKvRows, OxidbError> {
-        self.store.scan_visible(self.snapshot_id, self.committed)
-    }
-
-    pub(crate) fn load_visible_value(&self, key: &[u8]) -> Result<Option<Vec<u8>>, OxidbError> {
-        let key_vec = key.to_vec();
-        match self.store.borrowed_visible_value(&key_vec, self.snapshot_id, self.committed) {
-            Ok(val) => Ok(val.cloned()),
-            Err(OxidbError::NotImplemented { .. }) => {
-                self.store.get(&key_vec, self.snapshot_id, self.committed)
-            }
-            Err(err) => Err(err),
-        }
-    }
-}
-
 pub(super) fn scan_table_with_hint<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
     source: &RowSource<'_, S>,
     table_name: &str,
     filter_hint: Option<&ScalarExpr>,
     params: &[DataType],
 ) -> Result<TableData, OxidbError> {
-    let schema_key = format!("schema:{table_name}");
-    let schema_bytes = source
-        .load_visible_value(schema_key.as_bytes())?
+    let schema_key = format!("schema:{table_name}").into_bytes();
+    let schema: Schema = source
+        .with_visible_value(&schema_key, |bytes| {
+            serde_json::from_slice(bytes).map_err(OxidbError::Json)
+        })?
         .ok_or_else(|| OxidbError::TableNotFound(table_name.to_owned()))?;
-    let schema: Schema = serde_json::from_slice(&schema_bytes).map_err(OxidbError::Json)?;
     let layout: Vec<ColInfo> = schema
         .columns
         .iter()
@@ -71,15 +55,16 @@ pub(super) fn scan_table_with_hint<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
     if let Some(pk_col) = single_pk {
         if let Some(pk_val) = find_eq_value(&eq_preds, pk_col) {
             if let Some(row_key) = encode_single_pk_lookup(table_name, pk_col, &schema, pk_val)? {
-                if let Some(bytes) = source.load_visible_value(&row_key)? {
-                    let cells = decode_row_cells(
+                if let Some(cells) = source.with_visible_value(&row_key, |bytes| {
+                    decode_row_cells(
                         source.sql_parity_profile,
                         table_name,
                         &schema,
                         &pk_cols,
                         &row_key,
-                        &bytes,
-                    )?;
+                        bytes,
+                    )
+                })? {
                     return Ok(TableData { layout, rows: vec![EvalRow::new(cells)] });
                 }
                 if is_parity_int_pk(source.sql_parity_profile, &schema, &pk_cols) {
@@ -180,14 +165,8 @@ fn try_index_seek<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
             continue;
         }
         let encoded = serde_json::to_vec(&tuple).map_err(OxidbError::Json)?;
-        if let Ok(found) = mgr.find_by_index(&idx_name, &encoded) {
-            return Ok(Some(fetch_candidate_rows(
-                source,
-                table_name,
-                schema,
-                pk_cols,
-                found.unwrap_or_default(),
-            )?));
+        if let Ok(found) = mgr.find_key_list(&idx_name, &encoded) {
+            return Ok(Some(fetch_candidate_rows(source, table_name, schema, pk_cols, found)?));
         }
     }
 
@@ -201,14 +180,8 @@ fn try_index_seek<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
             continue;
         }
         let encoded = crate::core::common::serialization::serialize_data_type(val)?;
-        if let Ok(found) = mgr.find_by_index(&idx_name, &encoded) {
-            return Ok(Some(fetch_candidate_rows(
-                source,
-                table_name,
-                schema,
-                pk_cols,
-                found.unwrap_or_default(),
-            )?));
+        if let Ok(found) = mgr.find_key_list(&idx_name, &encoded) {
+            return Ok(Some(fetch_candidate_rows(source, table_name, schema, pk_cols, found)?));
         }
     }
     Ok(None)
@@ -219,21 +192,22 @@ fn fetch_candidate_rows<S: KeyValueStore<Vec<u8>, Vec<u8>>>(
     table_name: &str,
     schema: &Schema,
     pk_cols: &[&str],
-    row_keys: Vec<Vec<u8>>,
+    row_keys: Option<PrimaryKeyList>,
 ) -> Result<Vec<EvalRow>, OxidbError> {
+    let Some(row_keys) = row_keys else { return Ok(Vec::new()) };
     let mut seen = HashSet::with_capacity(row_keys.len());
     let mut rows = Vec::with_capacity(row_keys.len());
-    for rk in row_keys {
-        if !seen.insert(rk.clone()) {
+    for rk in row_keys.iter() {
+        if !seen.insert(rk) {
             continue;
         }
-        if let Some(bytes) = source.load_visible_value(&rk)? {
+        if let Some(bytes) = source.load_visible_value(rk)? {
             let cells = decode_row_cells(
                 source.sql_parity_profile,
                 table_name,
                 schema,
                 pk_cols,
-                &rk,
+                rk,
                 &bytes,
             )?;
             rows.push(EvalRow::new(cells));

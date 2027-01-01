@@ -45,6 +45,27 @@ fn eval_order_keys(
     Ok(EvalRow::new(keys))
 }
 
+fn projection_windows(items: &[SelectItem]) -> (Vec<WindowCall>, Vec<(usize, usize)>) {
+    let mut calls = Vec::new();
+    let mut ranges = Vec::new();
+    for (index, item) in items.iter().enumerate() {
+        let start = calls.len();
+        if let SelectItem::Expr { expr, .. } = item {
+            collect_window_calls(expr, &mut calls);
+        }
+        if !calls.is_empty() {
+            // Ordinary projections never allocate window ranges. If a later
+            // item introduces a window, preserve the empty preceding spans.
+            if ranges.is_empty() {
+                ranges = Vec::with_capacity(items.len());
+                ranges.resize(index, (0, 0));
+            }
+            ranges.push((start, calls.len()));
+        }
+    }
+    (calls, ranges)
+}
+
 pub(super) fn project_flat(
     data: &TableData,
     items: &[SelectItem],
@@ -53,26 +74,18 @@ pub(super) fn project_flat(
     outer: Option<&OuterScope<'_>>,
     subquery_runner: Option<&SubqueryRunner<'_>>,
 ) -> Result<TableData, OxidbError> {
-    let mut win_calls: Vec<WindowCall> = Vec::new();
-    let mut win_ranges: Vec<(usize, usize)> = Vec::with_capacity(items.len());
-    for item in items {
-        let start = win_calls.len();
-        if let SelectItem::Expr { expr, .. } = item {
-            collect_window_calls(expr, &mut win_calls);
-        }
-        win_ranges.push((start, win_calls.len()));
-    }
+    let (win_calls, win_ranges) = projection_windows(items);
     let win_matrix = if win_calls.is_empty() {
-        Vec::new()
+        None
     } else {
-        eval_windows(&data.rows, &data.layout, params, &win_calls)?
+        Some(eval_windows(&data.rows, &data.layout, params, &win_calls)?)
     };
     let out_layout = build_output_layout(&data.layout, items)?;
     let mut out_rows = Vec::with_capacity(data.rows.len());
     let mut sort_keys = Vec::with_capacity(if order_by.is_empty() { 0 } else { data.rows.len() });
     for (row_idx, row) in data.rows.iter().enumerate() {
         let mut cells = Vec::with_capacity(out_layout.len());
-        for (item, (ws, we)) in items.iter().zip(&win_ranges) {
+        for (item_idx, item) in items.iter().enumerate() {
             match item {
                 SelectItem::Wildcard => {
                     for (c, value) in data.layout.iter().zip(row.cells()) {
@@ -92,8 +105,9 @@ pub(super) fn project_flat(
                     let mut ctx = EvalCtx::new(&data.layout, row.cells(), params);
                     ctx.outer = outer;
                     ctx.subquery_runner = subquery_runner;
-                    if !win_matrix.is_empty() {
-                        ctx.window_values = Some(&win_matrix[row_idx][*ws..*we]);
+                    if let Some(matrix) = &win_matrix {
+                        let (ws, we) = win_ranges[item_idx];
+                        ctx.window_values = Some(&matrix[row_idx][ws..we]);
                     }
                     let mut cursor = 0;
                     cells.push(eval_expr(expr, &ctx, &mut cursor)?);
@@ -265,4 +279,42 @@ fn build_output_layout(
         }
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::ast::{WindowFunc, WindowSpec};
+    use super::*;
+
+    fn scalar(n: i64) -> SelectItem {
+        SelectItem::Expr { expr: ScalarExpr::Int(n), alias: None }
+    }
+
+    fn window() -> SelectItem {
+        SelectItem::Expr {
+            expr: ScalarExpr::Window {
+                func: Box::new(WindowFunc::RowNumber),
+                over: WindowSpec { partition_by: Box::new([]), order_by: Vec::new(), frame: None },
+            },
+            alias: None,
+        }
+    }
+
+    #[test]
+    fn ordinary_projection_has_no_window_allocation() {
+        let items = [SelectItem::Wildcard, scalar(1), SelectItem::QualifiedWildcard("w".into())];
+        let (calls, ranges) = projection_windows(&items);
+        assert_eq!((calls.capacity(), ranges.capacity()), (0, 0));
+    }
+
+    #[test]
+    fn later_windows_preserve_every_projection_span() {
+        let items = [scalar(1), SelectItem::Wildcard, window(), scalar(2), window(), scalar(3)];
+        let (calls, ranges) = projection_windows(&items);
+        assert_eq!(calls.len(), 2);
+        assert_eq!(ranges, [(0, 0), (0, 0), (0, 1), (1, 1), (1, 2), (2, 2)]);
+        let (calls, ranges) = projection_windows(&[window(), scalar(1)]);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(ranges, [(0, 1), (1, 1)]);
+    }
 }

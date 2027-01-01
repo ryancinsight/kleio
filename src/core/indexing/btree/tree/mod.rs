@@ -117,11 +117,18 @@ impl BPlusTreeIndex {
     }
 
     pub fn find_primary_keys(&self, key: &KeyType) -> Result<Option<Vec<PrimaryKey>>, OxidbError> {
+        self.find_key_list(key).map(|keys| keys.map(|list| list.to_primary_keys()))
+    }
+
+    pub(super) fn find_key_list(
+        &self,
+        key: &KeyType,
+    ) -> Result<Option<crate::core::indexing::primary_keys::PrimaryKeyList>, OxidbError> {
         let mut path = Vec::new();
         let leaf_node = self.find_leaf_node_path(key, &mut path)?;
         match leaf_node {
-            BPlusTreeNode::Leaf { keys, values, .. } => match keys.binary_search(key) {
-                Ok(idx) => Ok(Some(values[idx].to_primary_keys())),
+            BPlusTreeNode::Leaf { keys, mut values, .. } => match keys.binary_search(key) {
+                Ok(idx) => Ok(Some(values.swap_remove(idx))),
                 Err(_) => Ok(None),
             },
             _ => unreachable!("find_leaf_node_path should always return a Leaf node"),

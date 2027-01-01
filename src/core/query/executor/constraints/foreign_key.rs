@@ -98,7 +98,7 @@ pub(crate) fn enforce_fk_on_delete<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + S
                         }
                         crow.insert(cc.as_bytes().to_vec(), DataType::Null);
                     }
-                    let encoded = encode_row_map(crow.clone())?;
+                    let encoded = encode_row_map(&crow)?;
                     put_raw_key(executor, ckey.clone(), encoded)?;
                     super::indexes::update_row_in_table_indexes(
                         executor,
@@ -173,7 +173,7 @@ pub(crate) fn enforce_fk_on_update<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + S
                     if new_key != old_key {
                         delete_raw_key(executor, &old_key)?;
                     }
-                    put_raw_key(executor, new_key.clone(), encode_row_map(crow.clone())?)?;
+                    put_raw_key(executor, new_key.clone(), encode_row_map(&crow)?)?;
                     super::indexes::update_row_in_table_indexes(
                         executor,
                         &child_table,
@@ -190,7 +190,7 @@ pub(crate) fn enforce_fk_on_update<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + S
                     for cc in &fk.columns {
                         crow.insert(cc.as_bytes().to_vec(), DataType::Null);
                     }
-                    put_raw_key(executor, ckey.clone(), encode_row_map(crow.clone())?)?;
+                    put_raw_key(executor, ckey.clone(), encode_row_map(&crow)?)?;
                     super::indexes::update_row_in_table_indexes(
                         executor,
                         &child_table,
