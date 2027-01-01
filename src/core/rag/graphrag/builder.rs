@@ -6,14 +6,29 @@ use super::engine::GraphRAGEngineImpl;
 use super::types::GraphRAGConfig;
 use crate::core::common::OxidbError;
 use crate::core::graph::GraphStore;
+use crate::core::rag::embedder::EmbeddingModel;
 use std::sync::{Arc, Mutex};
 
-/// Builder for GraphRAG engines
-#[derive(Default)]
-pub struct GraphRAGEngineBuilder {
-    graph_store: Option<Arc<Mutex<Box<dyn GraphStore>>>>,
-    embedder: Option<Arc<dyn crate::core::rag::embedder::EmbeddingModel + Send + Sync>>,
+/// Builder for GraphRAG engines.
+///
+/// Defaults `E` to `dyn EmbeddingModel + Send + Sync` and `G` to `Box<dyn GraphStore>`
+/// for backwards compatibility while monomorphizing automatically when concrete stores
+/// or embedders are supplied via [`Self::with_graph_store`] / [`Self::with_embedder`].
+pub struct GraphRAGEngineBuilder<
+    E: EmbeddingModel + Send + Sync + ?Sized = dyn EmbeddingModel + Send + Sync,
+    G: GraphStore = Box<dyn GraphStore>,
+> {
+    graph_store: Option<Arc<Mutex<G>>>,
+    embedder: Option<Arc<E>>,
     config: GraphRAGConfig,
+}
+
+impl<E: EmbeddingModel + Send + Sync + ?Sized, G: GraphStore> Default
+    for GraphRAGEngineBuilder<E, G>
+{
+    fn default() -> Self {
+        Self { graph_store: None, embedder: None, config: GraphRAGConfig::default() }
+    }
 }
 
 impl GraphRAGEngineBuilder {
@@ -21,21 +36,41 @@ impl GraphRAGEngineBuilder {
     pub fn new() -> Self {
         Self::default()
     }
+}
 
-    /// Set the graph store
-    pub fn with_graph_store<T: GraphStore + 'static>(mut self, store: T) -> Self {
-        // Wrap the store in a Mutex for thread-safe access
-        self.graph_store = Some(Arc::new(Mutex::new(Box::new(store))));
-        self
+impl<E: EmbeddingModel + Send + Sync + ?Sized, G: GraphStore> GraphRAGEngineBuilder<E, G> {
+    /// Set the graph store, monomorphizing the resulting engine over `T`.
+    pub fn with_graph_store<T: GraphStore>(self, store: T) -> GraphRAGEngineBuilder<E, T> {
+        GraphRAGEngineBuilder {
+            graph_store: Some(Arc::new(Mutex::new(store))),
+            embedder: self.embedder,
+            config: self.config,
+        }
     }
 
-    /// Set the embedding model
-    pub fn with_embedder(
-        mut self,
-        embedder: Arc<dyn crate::core::rag::embedder::EmbeddingModel + Send + Sync>,
-    ) -> Self {
-        self.embedder = Some(embedder);
-        self
+    /// Set a shared graph store handle, monomorphizing the resulting engine over `T`.
+    pub fn with_shared_graph_store<T: GraphStore>(
+        self,
+        store: Arc<Mutex<T>>,
+    ) -> GraphRAGEngineBuilder<E, T> {
+        GraphRAGEngineBuilder {
+            graph_store: Some(store),
+            embedder: self.embedder,
+            config: self.config,
+        }
+    }
+
+    /// Set the embedding model, monomorphizing over `E2` (accepts both concrete
+    /// `Arc<ConcreteEmbedder>` and `Arc<dyn EmbeddingModel + Send + Sync>`).
+    pub fn with_embedder<E2: EmbeddingModel + Send + Sync + ?Sized>(
+        self,
+        embedder: Arc<E2>,
+    ) -> GraphRAGEngineBuilder<E2, G> {
+        GraphRAGEngineBuilder {
+            graph_store: self.graph_store,
+            embedder: Some(embedder),
+            config: self.config,
+        }
     }
 
     /// Set the similarity threshold
@@ -57,7 +92,7 @@ impl GraphRAGEngineBuilder {
     }
 
     /// Build the GraphRAG engine
-    pub fn build(self) -> Result<GraphRAGEngineImpl, OxidbError> {
+    pub fn build(self) -> Result<GraphRAGEngineImpl<E, G>, OxidbError> {
         let graph_store = self
             .graph_store
             .ok_or_else(|| OxidbError::Configuration("Graph store not configured".to_string()))?;
@@ -66,6 +101,6 @@ impl GraphRAGEngineBuilder {
             OxidbError::Configuration("Embedding model not configured".to_string())
         })?;
 
-        Ok(GraphRAGEngineImpl::new(graph_store, embedder, self.config))
+        Ok(GraphRAGEngineImpl::with_store_and_embedder(graph_store, embedder, self.config))
     }
 }

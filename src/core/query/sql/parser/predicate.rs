@@ -7,6 +7,7 @@ use crate::core::query::sql::errors::SqlParseError;
 use crate::core::query::sql::tokenizer::Token;
 
 const MAX_PREDICATE_DEPTH: usize = 64;
+const MAX_PREDICATE_CHAIN_DEPTH: usize = crate::core::query::commands::SqlConditionTree::MAX_DEPTH;
 
 impl SqlParser {
     pub(super) fn parse_predicate_factor(
@@ -54,7 +55,16 @@ impl SqlParser {
         depth: usize,
     ) -> Result<ConditionTree, SqlParseError> {
         let mut left = self.parse_predicate_factor(depth)?;
+        let mut chain = 0usize;
         while self.peek_is_identifier_str("AND") {
+            chain += 1;
+            if depth.saturating_add(chain) > MAX_PREDICATE_CHAIN_DEPTH {
+                return Err(SqlParseError::UnexpectedToken {
+                    expected: "expression within nesting limit".to_string(),
+                    found: "AND".to_string(),
+                    position: self.current_token_pos(),
+                });
+            }
             self.consume_any().ok_or(SqlParseError::UnexpectedEOF)?;
             let right = self.parse_predicate_factor(depth)?;
             left = ConditionTree::And(Box::new(left), Box::new(right));
@@ -67,7 +77,16 @@ impl SqlParser {
         depth: usize,
     ) -> Result<ConditionTree, SqlParseError> {
         let mut left = self.parse_predicate_and(depth)?;
+        let mut chain = 0usize;
         while self.peek_is_identifier_str("OR") {
+            chain += 1;
+            if depth.saturating_add(chain) > MAX_PREDICATE_CHAIN_DEPTH {
+                return Err(SqlParseError::UnexpectedToken {
+                    expected: "expression within nesting limit".to_string(),
+                    found: "OR".to_string(),
+                    position: self.current_token_pos(),
+                });
+            }
             self.consume_any().ok_or(SqlParseError::UnexpectedEOF)?;
             let right = self.parse_predicate_and(depth)?;
             left = ConditionTree::Or(Box::new(left), Box::new(right));

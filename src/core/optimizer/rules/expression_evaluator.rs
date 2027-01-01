@@ -27,116 +27,112 @@ impl OptimizationRule for ExpressionEvaluator {
 }
 
 impl ExpressionEvaluator {
-    /// Recursively evaluate constants in condition tree
+    /// Iteratively evaluate constants in a condition tree without risking call-stack overflow.
     fn evaluate_condition_tree(
         &self,
         condition: &ConditionTree,
     ) -> Result<ConditionTree, OxidbError> {
-        match condition {
-            ConditionTree::And(left, right) => {
-                let evaluated_left = self.evaluate_condition_tree(left)?;
-                let evaluated_right = self.evaluate_condition_tree(right)?;
-
-                // Boolean short-circuit evaluation
-                // If left is false, entire AND is false
-                if self.try_evaluate_to_boolean(&evaluated_left)? == Some(false) {
-                    return Ok(self.create_boolean_literal(false));
-                }
-
-                // If right is false, entire AND is false
-                if self.try_evaluate_to_boolean(&evaluated_right)? == Some(false) {
-                    return Ok(self.create_boolean_literal(false));
-                }
-
-                // If left is true, result is right
-                if self.try_evaluate_to_boolean(&evaluated_left)? == Some(true) {
-                    return Ok(evaluated_right);
-                }
-
-                // If right is true, result is left
-                if self.try_evaluate_to_boolean(&evaluated_right)? == Some(true) {
-                    return Ok(evaluated_left);
-                }
-
-                // If both sides evaluate to boolean constants, fold the AND
-                if let (Some(left_val), Some(right_val)) = (
-                    self.try_evaluate_to_boolean(&evaluated_left)?,
-                    self.try_evaluate_to_boolean(&evaluated_right)?,
-                ) {
-                    return Ok(self.create_boolean_literal(left_val && right_val));
-                }
-
-                Ok(ConditionTree::And(Box::new(evaluated_left), Box::new(evaluated_right)))
-            }
-
-            ConditionTree::Or(left, right) => {
-                let evaluated_left = self.evaluate_condition_tree(left)?;
-                let evaluated_right = self.evaluate_condition_tree(right)?;
-
-                // Boolean short-circuit evaluation
-                // If left is true, entire OR is true
-                if self.try_evaluate_to_boolean(&evaluated_left)? == Some(true) {
-                    return Ok(self.create_boolean_literal(true));
-                }
-
-                // If right is true, entire OR is true
-                if self.try_evaluate_to_boolean(&evaluated_right)? == Some(true) {
-                    return Ok(self.create_boolean_literal(true));
-                }
-
-                // If left is false, result is right
-                if self.try_evaluate_to_boolean(&evaluated_left)? == Some(false) {
-                    return Ok(evaluated_right);
-                }
-
-                // If right is false, result is left
-                if self.try_evaluate_to_boolean(&evaluated_right)? == Some(false) {
-                    return Ok(evaluated_left);
-                }
-
-                // If both sides evaluate to boolean constants, fold the OR
-                if let (Some(left_val), Some(right_val)) = (
-                    self.try_evaluate_to_boolean(&evaluated_left)?,
-                    self.try_evaluate_to_boolean(&evaluated_right)?,
-                ) {
-                    return Ok(self.create_boolean_literal(left_val || right_val));
-                }
-
-                Ok(ConditionTree::Or(Box::new(evaluated_left), Box::new(evaluated_right)))
-            }
-
-            ConditionTree::Not(inner) => {
-                let evaluated_inner = self.evaluate_condition_tree(inner)?;
-
-                // If inner evaluates to a boolean constant, fold the NOT
-                if let Some(inner_val) = self.try_evaluate_to_boolean(&evaluated_inner)? {
-                    return Ok(self.create_boolean_literal(!inner_val));
-                }
-
-                // Double negation elimination: NOT(NOT(x)) -> x
-                if let ConditionTree::Not(inner_inner) = &evaluated_inner {
-                    return Ok(inner_inner.as_ref().clone());
-                }
-
-                Ok(ConditionTree::Not(Box::new(evaluated_inner)))
-            }
-
-            ConditionTree::Comparison(comp) => {
-                // Try to evaluate constant comparisons
-                if let Some(result) = self.evaluate_comparison(comp)? {
-                    return Ok(self.create_boolean_literal(result));
-                }
-
-                // Try to simplify the comparison
-                let simplified_comp = self.simplify_comparison(comp)?;
-                Ok(ConditionTree::Comparison(simplified_comp))
-            }
-            ConditionTree::InList { .. }
-            | ConditionTree::Between { .. }
-            | ConditionTree::Like { .. }
-            | ConditionTree::IsDistinctFrom { .. }
-            | ConditionTree::BooleanLiteral(_) => Ok(condition.clone()),
+        enum Frame<'a> {
+            Visit(&'a ConditionTree),
+            BuildAnd,
+            BuildOr,
+            BuildNot,
         }
+
+        let mut work = vec![Frame::Visit(condition)];
+        let mut results: Vec<ConditionTree> = Vec::new();
+
+        while let Some(frame) = work.pop() {
+            match frame {
+                Frame::Visit(node) => match node {
+                    ConditionTree::And(left, right) => {
+                        work.push(Frame::BuildAnd);
+                        work.push(Frame::Visit(right));
+                        work.push(Frame::Visit(left));
+                    }
+                    ConditionTree::Or(left, right) => {
+                        work.push(Frame::BuildOr);
+                        work.push(Frame::Visit(right));
+                        work.push(Frame::Visit(left));
+                    }
+                    ConditionTree::Not(inner) => {
+                        work.push(Frame::BuildNot);
+                        work.push(Frame::Visit(inner));
+                    }
+                    ConditionTree::Comparison(comp) => {
+                        if let Some(result) = self.evaluate_comparison(comp)? {
+                            results.push(self.create_boolean_literal(result));
+                        } else {
+                            let simplified_comp = self.simplify_comparison(comp)?;
+                            results.push(ConditionTree::Comparison(simplified_comp));
+                        }
+                    }
+                    ConditionTree::InList { .. }
+                    | ConditionTree::Between { .. }
+                    | ConditionTree::Like { .. }
+                    | ConditionTree::IsDistinctFrom { .. }
+                    | ConditionTree::BooleanLiteral(_) => results.push(node.clone()),
+                },
+                Frame::BuildAnd => {
+                    let evaluated_right = results.pop().ok_or_else(|| {
+                        OxidbError::Internal("ExpressionEvaluator stack underflow".to_string())
+                    })?;
+                    let evaluated_left = results.pop().ok_or_else(|| {
+                        OxidbError::Internal("ExpressionEvaluator stack underflow".to_string())
+                    })?;
+                    let left_bool = self.try_evaluate_to_boolean(&evaluated_left)?;
+                    let right_bool = self.try_evaluate_to_boolean(&evaluated_right)?;
+                    let folded = if left_bool == Some(false) || right_bool == Some(false) {
+                        self.create_boolean_literal(false)
+                    } else if left_bool == Some(true) {
+                        evaluated_right
+                    } else if right_bool == Some(true) {
+                        evaluated_left
+                    } else {
+                        ConditionTree::And(Box::new(evaluated_left), Box::new(evaluated_right))
+                    };
+                    results.push(folded);
+                }
+                Frame::BuildOr => {
+                    let evaluated_right = results.pop().ok_or_else(|| {
+                        OxidbError::Internal("ExpressionEvaluator stack underflow".to_string())
+                    })?;
+                    let evaluated_left = results.pop().ok_or_else(|| {
+                        OxidbError::Internal("ExpressionEvaluator stack underflow".to_string())
+                    })?;
+                    let left_bool = self.try_evaluate_to_boolean(&evaluated_left)?;
+                    let right_bool = self.try_evaluate_to_boolean(&evaluated_right)?;
+                    let folded = if left_bool == Some(true) || right_bool == Some(true) {
+                        self.create_boolean_literal(true)
+                    } else if left_bool == Some(false) {
+                        evaluated_right
+                    } else if right_bool == Some(false) {
+                        evaluated_left
+                    } else {
+                        ConditionTree::Or(Box::new(evaluated_left), Box::new(evaluated_right))
+                    };
+                    results.push(folded);
+                }
+                Frame::BuildNot => {
+                    let evaluated_inner = results.pop().ok_or_else(|| {
+                        OxidbError::Internal("ExpressionEvaluator stack underflow".to_string())
+                    })?;
+                    let folded =
+                        if let Some(inner_val) = self.try_evaluate_to_boolean(&evaluated_inner)? {
+                            self.create_boolean_literal(!inner_val)
+                        } else if let ConditionTree::Not(inner_inner) = evaluated_inner {
+                            *inner_inner
+                        } else {
+                            ConditionTree::Not(Box::new(evaluated_inner))
+                        };
+                    results.push(folded);
+                }
+            }
+        }
+
+        results.pop().ok_or_else(|| {
+            OxidbError::Internal("ExpressionEvaluator produced no result".to_string())
+        })
     }
 
     /// Evaluate a comparison if it involves only constants

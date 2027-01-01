@@ -133,6 +133,91 @@ pub enum Command {
     },
 }
 
+impl SqlConditionTree {
+    /// Maximum supported nesting depth for programmatically constructed
+    /// `SqlConditionTree` predicates. Guards both validation and downstream
+    /// recursive AST conversion / filter evaluation against stack overflow.
+    pub(crate) const MAX_DEPTH: usize = 256;
+
+    fn validate_value(value: &ConditionValue) -> Result<(), crate::core::common::OxidbError> {
+        if matches!(value, ConditionValue::Literal(DataType::Map(_))) {
+            return Err(crate::core::common::OxidbError::NotImplemented {
+                feature: "Cannot convert Map DataType to AstLiteralValue for SQL conditions"
+                    .to_string(),
+            });
+        }
+        Ok(())
+    }
+
+    /// Validate predicate operator, NULL-test operand shapes, and nesting depth
+    /// iteratively up front so malformed or pathologically deep direct commands
+    /// fail before starting transactions or scanning empty tables.
+    pub(crate) fn validate_shape(&self) -> Result<(), crate::core::common::OxidbError> {
+        let mut stack = vec![(self, 0usize)];
+        while let Some((node, depth)) = stack.pop() {
+            if depth > Self::MAX_DEPTH {
+                return Err(crate::core::common::OxidbError::InvalidInput {
+                    message: format!(
+                        "SQL predicate nesting depth exceeds maximum supported depth ({})",
+                        Self::MAX_DEPTH
+                    ),
+                });
+            }
+            match node {
+                Self::Comparison(cond) => {
+                    Self::validate_value(&cond.value)?;
+                    match cond.operator.as_str() {
+                        "IS NULL" | "IS NOT NULL" => {
+                            if !matches!(cond.value, ConditionValue::Literal(DataType::Null)) {
+                                return Err(crate::core::common::OxidbError::InvalidInput {
+                                    message: format!(
+                                        "{} predicate requires a literal NULL operand",
+                                        cond.operator
+                                    ),
+                                });
+                            }
+                        }
+                        "=" | "!=" | "<>" | "<" | ">" | "<=" | ">=" | "<=>" => {}
+                        other => {
+                            return Err(crate::core::common::OxidbError::NotImplemented {
+                                feature: format!(
+                                    "Operator '{other}' not implemented in CompareOp."
+                                ),
+                            });
+                        }
+                    }
+                }
+                Self::And(left, right) | Self::Or(left, right) => {
+                    // Push right first so left is validated first (left-to-right error order).
+                    stack.push((right, depth + 1));
+                    stack.push((left, depth + 1));
+                }
+                Self::Not(inner) => {
+                    stack.push((inner, depth + 1));
+                }
+                Self::InList { values, .. } => {
+                    for value in values {
+                        Self::validate_value(value)?;
+                    }
+                }
+                Self::Between { low, high, .. } => {
+                    Self::validate_value(low)?;
+                    Self::validate_value(high)?;
+                }
+                Self::Like { pattern, .. } => {
+                    Self::validate_value(pattern)?;
+                }
+                Self::IsDistinctFrom { left, right, .. } => {
+                    Self::validate_value(left)?;
+                    Self::validate_value(right)?;
+                }
+                Self::BooleanLiteral(_) => {}
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Command {
     /// This command representation carries order and limit for compatibility,
     /// Only the explicitly admitted Decimal profile supports a bounded ORDER BY.
@@ -145,6 +230,12 @@ impl Command {
             return Err(crate::core::common::OxidbError::NotImplemented {
                 feature: "SELECT ORDER BY/LIMIT execution".into(),
             });
+        }
+        match self {
+            Self::Select { condition: Some(cond), .. }
+            | Self::Update { condition: Some(cond), .. }
+            | Self::SqlDelete { condition: Some(cond), .. } => cond.validate_shape()?,
+            _ => {}
         }
         Ok(())
     }

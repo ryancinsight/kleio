@@ -6,6 +6,7 @@ use crate::core::common::types::Decimal;
 use crate::core::common::OxidbError;
 
 const MAX_EXPR_DEPTH: usize = 64;
+const MAX_EXPR_CHAIN: usize = 128;
 
 pub(crate) use crate::core::query::sql::parser::Cursor;
 
@@ -17,7 +18,9 @@ impl Cursor<'_> {
     fn parse_or(&mut self, depth: usize) -> Result<ScalarExpr, OxidbError> {
         check_depth(depth)?;
         let mut left = self.parse_and(depth + 1)?;
+        let mut chain = 0usize;
         while self.eat_kw("OR") {
+            check_chain(&mut chain)?;
             let right = self.parse_and(depth + 1)?;
             left =
                 ScalarExpr::Binary { op: BinOp::Or, left: Box::new(left), right: Box::new(right) };
@@ -28,7 +31,9 @@ impl Cursor<'_> {
     fn parse_and(&mut self, depth: usize) -> Result<ScalarExpr, OxidbError> {
         check_depth(depth)?;
         let mut left = self.parse_not(depth + 1)?;
+        let mut chain = 0usize;
         while self.eat_kw("AND") {
+            check_chain(&mut chain)?;
             let right = self.parse_not(depth + 1)?;
             left =
                 ScalarExpr::Binary { op: BinOp::And, left: Box::new(left), right: Box::new(right) };
@@ -61,8 +66,10 @@ impl Cursor<'_> {
     fn parse_comparison(&mut self, depth: usize) -> Result<ScalarExpr, OxidbError> {
         check_depth(depth)?;
         let mut expr = self.parse_concat(depth + 1)?;
+        let mut chain = 0usize;
         loop {
             if self.eat_kw("IS") {
+                check_chain(&mut chain)?;
                 let negated = self.eat_kw("NOT");
                 if self.eat_kw("NULL") {
                     expr = ScalarExpr::IsNull { expr: Box::new(expr), negated };
@@ -100,6 +107,7 @@ impl Cursor<'_> {
                 false
             };
             if self.eat_kw("BETWEEN") {
+                check_chain(&mut chain)?;
                 let low = self.parse_concat(depth + 1)?;
                 self.expect_kw("AND")?;
                 let high = self.parse_concat(depth + 1)?;
@@ -112,6 +120,7 @@ impl Cursor<'_> {
                 continue;
             }
             if self.eat_kw("IN") {
+                check_chain(&mut chain)?;
                 self.expect_tok(&Tok::LParen, "'('")?;
                 if self.is_kw("SELECT") || self.is_kw("WITH") {
                     let query = self.parse_query()?;
@@ -137,6 +146,7 @@ impl Cursor<'_> {
                 continue;
             }
             if self.eat_kw("SIMILAR") {
+                check_chain(&mut chain)?;
                 self.expect_kw("TO")?;
                 let pattern = self.parse_concat(depth + 1)?;
                 expr = ScalarExpr::Func { name: "SIMILAR TO".into(), args: vec![expr, pattern] };
@@ -146,6 +156,7 @@ impl Cursor<'_> {
                 continue;
             }
             if self.eat_kw("REGEXP") {
+                check_chain(&mut chain)?;
                 let pattern = self.parse_concat(depth + 1)?;
                 expr = ScalarExpr::Binary {
                     op: if negated { BinOp::RegexNotMatch } else { BinOp::RegexMatch },
@@ -155,6 +166,7 @@ impl Cursor<'_> {
                 continue;
             }
             if self.eat_kw("LIKE") {
+                check_chain(&mut chain)?;
                 let pattern = self.parse_concat(depth + 1)?;
                 expr = ScalarExpr::Like {
                     expr: Box::new(expr),
@@ -165,6 +177,7 @@ impl Cursor<'_> {
                 continue;
             }
             if self.eat_kw("ILIKE") {
+                check_chain(&mut chain)?;
                 let pattern = self.parse_concat(depth + 1)?;
                 expr = ScalarExpr::Like {
                     expr: Box::new(expr),
@@ -190,6 +203,7 @@ impl Cursor<'_> {
                 _ => None,
             };
             if let Some(op) = op {
+                check_chain(&mut chain)?;
                 self.pos += 1;
                 let right = self.parse_concat(depth + 1)?;
                 expr = ScalarExpr::Binary { op, left: Box::new(expr), right: Box::new(right) };
@@ -203,7 +217,9 @@ impl Cursor<'_> {
     pub(super) fn parse_concat(&mut self, depth: usize) -> Result<ScalarExpr, OxidbError> {
         check_depth(depth)?;
         let mut left = self.parse_additive(depth + 1)?;
+        let mut chain = 0usize;
         while self.eat_tok(&Tok::Concat) {
+            check_chain(&mut chain)?;
             let right = self.parse_additive(depth + 1)?;
             left = ScalarExpr::Binary {
                 op: BinOp::Concat,
@@ -217,12 +233,14 @@ impl Cursor<'_> {
     fn parse_additive(&mut self, depth: usize) -> Result<ScalarExpr, OxidbError> {
         check_depth(depth)?;
         let mut left = self.parse_multiplicative(depth + 1)?;
+        let mut chain = 0usize;
         loop {
             let op = match self.peek().map(|l| &l.tok) {
                 Some(Tok::Plus) => BinOp::Add,
                 Some(Tok::Minus) => BinOp::Sub,
                 _ => break,
             };
+            check_chain(&mut chain)?;
             self.pos += 1;
             let right = self.parse_multiplicative(depth + 1)?;
             left = ScalarExpr::Binary { op, left: Box::new(left), right: Box::new(right) };
@@ -233,6 +251,7 @@ impl Cursor<'_> {
     fn parse_multiplicative(&mut self, depth: usize) -> Result<ScalarExpr, OxidbError> {
         check_depth(depth)?;
         let mut left = self.parse_unary(depth + 1)?;
+        let mut chain = 0usize;
         loop {
             let op = match self.peek().map(|l| &l.tok) {
                 Some(Tok::Star) => BinOp::Mul,
@@ -240,6 +259,7 @@ impl Cursor<'_> {
                 Some(Tok::Percent) => BinOp::Mod,
                 _ => break,
             };
+            check_chain(&mut chain)?;
             self.pos += 1;
             let right = self.parse_unary(depth + 1)?;
             left = ScalarExpr::Binary { op, left: Box::new(left), right: Box::new(right) };
@@ -250,6 +270,16 @@ impl Cursor<'_> {
     fn parse_unary(&mut self, depth: usize) -> Result<ScalarExpr, OxidbError> {
         check_depth(depth)?;
         if self.eat_tok(&Tok::Minus) {
+            if matches!(
+                self.peek().map(|l| &l.tok),
+                Some(Tok::Num(raw)) if raw.trim_start_matches('0') == "9223372036854775808"
+            ) && !matches!(
+                self.tokens.get(self.pos + 1).map(|l| &l.tok),
+                Some(Tok::DoubleColon | Tok::Arrow | Tok::ArrowText)
+            ) {
+                self.pos += 1;
+                return Ok(ScalarExpr::Int(i64::MIN));
+            }
             return Ok(ScalarExpr::Unary {
                 op: UnOp::Neg,
                 expr: Box::new(self.parse_unary(depth + 1)?),
@@ -266,11 +296,14 @@ impl Cursor<'_> {
 
     fn parse_postfix(&mut self, depth: usize) -> Result<ScalarExpr, OxidbError> {
         let mut expr = self.parse_primary(depth + 1)?;
+        let mut chain = 0usize;
         loop {
             if self.eat_tok(&Tok::DoubleColon) {
+                check_chain(&mut chain)?;
                 let target = self.parse_cast_type()?;
                 expr = ScalarExpr::Cast { expr: Box::new(expr), target };
             } else if self.eat_tok(&Tok::Arrow) {
+                check_chain(&mut chain)?;
                 let key = self.parse_primary(depth + 1)?;
                 expr = ScalarExpr::Binary {
                     op: BinOp::JsonArrow,
@@ -278,6 +311,7 @@ impl Cursor<'_> {
                     right: Box::new(key),
                 };
             } else if self.eat_tok(&Tok::ArrowText) {
+                check_chain(&mut chain)?;
                 let key = self.parse_primary(depth + 1)?;
                 expr = ScalarExpr::Binary {
                     op: BinOp::JsonArrowText,
@@ -423,9 +457,19 @@ impl Cursor<'_> {
     }
 }
 
+#[inline]
 fn check_depth(depth: usize) -> Result<(), OxidbError> {
     if depth > MAX_EXPR_DEPTH {
         return Err(OxidbError::SqlParsing("Expression nesting depth exceeded".into()));
+    }
+    Ok(())
+}
+
+#[inline]
+fn check_chain(chain: &mut usize) -> Result<(), OxidbError> {
+    *chain += 1;
+    if *chain > MAX_EXPR_CHAIN {
+        return Err(OxidbError::SqlParsing("Expression operator chain depth exceeded".into()));
     }
     Ok(())
 }

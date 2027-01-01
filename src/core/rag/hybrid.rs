@@ -63,23 +63,33 @@ pub struct HybridRAGResult {
     pub related_entities: Vec<String>,
 }
 
-/// Hybrid RAG engine combining vector and graph approaches
-pub struct HybridRAGEngine<E: EmbeddingModel + Send + Sync> {
+/// Hybrid RAG engine combining vector and graph approaches.
+///
+/// Defaults `R` and `G` to `dyn Retriever` and `dyn GraphRAGEngine` so dynamic
+/// callers keep working unchanged while concrete retrievers and graph engines
+/// monomorphize without virtual dispatch.
+pub struct HybridRAGEngine<
+    E: EmbeddingModel + Send + Sync,
+    R: Retriever + ?Sized = dyn Retriever,
+    G: GraphRAGEngine + ?Sized = dyn GraphRAGEngine,
+> {
     /// Vector retriever for similarity search
-    vector_retriever: Arc<dyn Retriever>,
+    vector_retriever: Arc<R>,
     /// Graph RAG engine for relationship-based retrieval
-    graph_engine: Arc<dyn GraphRAGEngine>,
+    graph_engine: Arc<G>,
     /// Embedding model for query processing
     embedding_model: Arc<E>,
     /// Configuration
     config: HybridRAGConfig,
 }
 
-impl<E: EmbeddingModel + Send + Sync> HybridRAGEngine<E> {
+impl<E: EmbeddingModel + Send + Sync, R: Retriever + ?Sized, G: GraphRAGEngine + ?Sized>
+    HybridRAGEngine<E, R, G>
+{
     /// Create a new hybrid RAG engine
     pub fn new(
-        vector_retriever: Arc<dyn Retriever>,
-        graph_engine: Arc<dyn GraphRAGEngine>,
+        vector_retriever: Arc<R>,
+        graph_engine: Arc<G>,
         embedding_model: Arc<E>,
         config: HybridRAGConfig,
     ) -> Self {
@@ -152,8 +162,8 @@ impl<E: EmbeddingModel + Send + Sync> HybridRAGEngine<E> {
 
         // Filter vector results by entities if specified
         if !entity_ids.is_empty() {
-            let entity_set: HashSet<_> = entity_ids.iter().cloned().collect();
-            vector_results.retain(|doc| entity_set.contains(&doc.id));
+            let entity_set: HashSet<&str> = entity_ids.iter().map(String::as_str).collect();
+            vector_results.retain(|doc| entity_set.contains(doc.id.as_str()));
         }
 
         // Perform graph traversal from specified entities when enabled
@@ -186,13 +196,15 @@ impl<E: EmbeddingModel + Send + Sync> HybridRAGEngine<E> {
         graph_result: GraphRAGResult,
         query_embedding: &[f32],
     ) -> Result<Vec<HybridRAGResult>, OxidbError> {
-        let mut hybrid_results: HashMap<String, HybridRAGResult> = HashMap::new();
-        let query_emb = Embedding { vector: query_embedding.to_vec() };
+        let mut hybrid_results: HashMap<String, HybridRAGResult> =
+            HashMap::with_capacity(vector_results.len() + graph_result.documents.len());
 
-        // Process vector results using actual cosine similarity (never fabricated rank scores)
+        // Process vector results using SIMD cosine similarity (never fabricated rank scores)
         for doc in vector_results {
-            let vector_score =
-                doc.embedding.as_ref().map(|e| self.calculate_similarity(&query_emb, e));
+            let vector_score = doc
+                .embedding
+                .as_ref()
+                .map(|e| Self::calculate_slice_similarity(query_embedding, e.as_slice()));
             if vector_score.is_some_and(|s| s.is_nan() || s < self.config.min_similarity) {
                 continue;
             }
@@ -210,14 +222,27 @@ impl<E: EmbeddingModel + Send + Sync> HybridRAGEngine<E> {
             );
         }
 
+        // Index graph document content and first matching reasoning path by NodeId once
+        // so both path and related-entity lookups are O(1).
+        let node_contents: HashMap<_, &str> =
+            graph_result.documents.iter().map(|n| (n.id, n.content.as_str())).collect();
+        let mut first_path_by_node: HashMap<_, &crate::core::rag::graphrag::ReasoningPath> =
+            HashMap::new();
+        for path in &graph_result.reasoning_paths {
+            for &nid in &path.nodes {
+                first_path_by_node.entry(nid).or_insert(path);
+            }
+        }
+
         // Process graph results - convert KnowledgeNode to Document
         for (idx, node) in graph_result.documents.iter().enumerate() {
             let node_id = node.id.to_string();
             let graph_score = graph_result.scores.get(idx).map(|&s| s as f32);
-            let node_sim =
-                node.embedding.as_ref().map(|e| self.calculate_similarity(&query_emb, e));
-            let matching_path =
-                graph_result.reasoning_paths.iter().find(|p| p.nodes.contains(&node.id));
+            let node_sim = node
+                .embedding
+                .as_ref()
+                .map(|e| Self::calculate_slice_similarity(query_embedding, e.as_slice()));
+            let matching_path = first_path_by_node.get(&node.id).copied();
             let graph_path =
                 matching_path.map(|p| p.nodes.iter().map(ToString::to_string).collect());
             let related_entities = matching_path
@@ -225,13 +250,7 @@ impl<E: EmbeddingModel + Send + Sync> HybridRAGEngine<E> {
                     p.nodes
                         .iter()
                         .filter(|&&nid| nid != node.id)
-                        .filter_map(|nid| {
-                            graph_result
-                                .documents
-                                .iter()
-                                .find(|n| n.id == *nid)
-                                .map(|n| n.content.clone())
-                        })
+                        .filter_map(|nid| node_contents.get(nid).map(|&c| c.to_string()))
                         .collect()
                 })
                 .unwrap_or_default();
@@ -271,41 +290,37 @@ impl<E: EmbeddingModel + Send + Sync> HybridRAGEngine<E> {
             }
         }
 
-        // Sort results by hybrid score
+        // Select top max_vector_results by hybrid score in O(N + k log k).
         let mut results: Vec<_> = hybrid_results.into_values().collect();
-        results.sort_by(|a, b| match (a.hybrid_score.is_nan(), b.hybrid_score.is_nan()) {
+        let cmp_desc = |a: &HybridRAGResult, b: &HybridRAGResult| match (
+            a.hybrid_score.is_nan(),
+            b.hybrid_score.is_nan(),
+        ) {
             (true, true) => std::cmp::Ordering::Equal,
             (true, false) => std::cmp::Ordering::Greater,
             (false, true) => std::cmp::Ordering::Less,
             (false, false) => b.hybrid_score.total_cmp(&a.hybrid_score),
-        });
-
-        // Limit results
-        results.truncate(self.config.max_vector_results);
+        };
+        let limit = self.config.max_vector_results;
+        if limit == 0 {
+            results.clear();
+        } else if limit < results.len() {
+            results.select_nth_unstable_by(limit, cmp_desc);
+            results.truncate(limit);
+        }
+        results.sort_unstable_by(cmp_desc);
 
         Ok(results)
+    }
+
+    fn calculate_slice_similarity(vec1: &[f32], vec2: &[f32]) -> f32 {
+        crate::core::vector::similarity::cosine_similarity(vec1, vec2).unwrap_or(0.0)
     }
 
     /// Calculate similarity between two embeddings
     #[allow(dead_code)]
     fn calculate_similarity(&self, embedding1: &Embedding, embedding2: &Embedding) -> f32 {
-        let vec1 = embedding1.as_slice();
-        let vec2 = embedding2.as_slice();
-
-        if vec1.len() != vec2.len() {
-            return 0.0;
-        }
-
-        // Cosine similarity
-        let dot_product: f32 = vec1.iter().zip(vec2.iter()).map(|(a, b)| a * b).sum();
-        let norm1: f32 = vec1.iter().map(|x| x * x).sum::<f32>().sqrt();
-        let norm2: f32 = vec2.iter().map(|x| x * x).sum::<f32>().sqrt();
-
-        if norm1 == 0.0 || norm2 == 0.0 {
-            0.0
-        } else {
-            dot_product / (norm1 * norm2)
-        }
+        Self::calculate_slice_similarity(embedding1.as_slice(), embedding2.as_slice())
     }
 
     /// Calculate graph-based score
@@ -370,14 +385,20 @@ impl<E: EmbeddingModel + Send + Sync> HybridRAGEngine<E> {
 }
 
 /// Builder for HybridRAGEngine
-pub struct HybridRAGEngineBuilder<E: EmbeddingModel> {
-    vector_retriever: Option<Arc<dyn Retriever>>,
-    graph_engine: Option<Arc<dyn GraphRAGEngine>>,
+pub struct HybridRAGEngineBuilder<
+    E: EmbeddingModel,
+    R: Retriever + ?Sized = dyn Retriever,
+    G: GraphRAGEngine + ?Sized = dyn GraphRAGEngine,
+> {
+    vector_retriever: Option<Arc<R>>,
+    graph_engine: Option<Arc<G>>,
     embedding_model: Option<Arc<E>>,
     config: HybridRAGConfig,
 }
 
-impl<E: EmbeddingModel> Default for HybridRAGEngineBuilder<E> {
+impl<E: EmbeddingModel, R: Retriever + ?Sized, G: GraphRAGEngine + ?Sized> Default
+    for HybridRAGEngineBuilder<E, R, G>
+{
     fn default() -> Self {
         Self {
             vector_retriever: None,
@@ -392,15 +413,33 @@ impl<E: EmbeddingModel> HybridRAGEngineBuilder<E> {
     pub fn new() -> Self {
         Self::default()
     }
+}
 
-    pub fn with_vector_retriever(mut self, retriever: Arc<dyn Retriever>) -> Self {
-        self.vector_retriever = Some(retriever);
-        self
+impl<E: EmbeddingModel, R: Retriever + ?Sized, G: GraphRAGEngine + ?Sized>
+    HybridRAGEngineBuilder<E, R, G>
+{
+    pub fn with_vector_retriever<R2: Retriever + ?Sized>(
+        self,
+        retriever: Arc<R2>,
+    ) -> HybridRAGEngineBuilder<E, R2, G> {
+        HybridRAGEngineBuilder {
+            vector_retriever: Some(retriever),
+            graph_engine: self.graph_engine,
+            embedding_model: self.embedding_model,
+            config: self.config,
+        }
     }
 
-    pub fn with_graph_engine(mut self, engine: Arc<dyn GraphRAGEngine>) -> Self {
-        self.graph_engine = Some(engine);
-        self
+    pub fn with_graph_engine<G2: GraphRAGEngine + ?Sized>(
+        self,
+        engine: Arc<G2>,
+    ) -> HybridRAGEngineBuilder<E, R, G2> {
+        HybridRAGEngineBuilder {
+            vector_retriever: self.vector_retriever,
+            graph_engine: Some(engine),
+            embedding_model: self.embedding_model,
+            config: self.config,
+        }
     }
 
     pub fn with_embedding_model(mut self, model: Arc<E>) -> Self {
@@ -419,7 +458,7 @@ impl<E: EmbeddingModel> HybridRAGEngineBuilder<E> {
         self
     }
 
-    pub fn build(self) -> Result<HybridRAGEngine<E>, OxidbError> {
+    pub fn build(self) -> Result<HybridRAGEngine<E, R, G>, OxidbError> {
         let vector_retriever = self
             .vector_retriever
             .ok_or_else(|| OxidbError::Configuration("Vector retriever not set".to_string()))?;

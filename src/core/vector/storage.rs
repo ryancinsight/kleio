@@ -87,6 +87,32 @@ pub trait VectorStore {
     fn exists(&self, id: &str) -> Result<bool, OxidbError>;
 }
 
+impl<T: VectorStore + ?Sized> VectorStore for Box<T> {
+    fn store(&mut self, entry: VectorEntry) -> Result<(), OxidbError> {
+        (**self).store(entry)
+    }
+
+    fn retrieve(&self, id: &str) -> Result<Option<VectorEntry>, OxidbError> {
+        (**self).retrieve(id)
+    }
+
+    fn delete(&mut self, id: &str) -> Result<bool, OxidbError> {
+        (**self).delete(id)
+    }
+
+    fn list_ids(&self) -> Result<Vec<String>, OxidbError> {
+        (**self).list_ids()
+    }
+
+    fn count(&self) -> Result<usize, OxidbError> {
+        (**self).count()
+    }
+
+    fn exists(&self, id: &str) -> Result<bool, OxidbError> {
+        (**self).exists(id)
+    }
+}
+
 /// In-memory vector store implementation
 /// Follows the Single Responsibility Principle - only handles in-memory storage
 #[derive(Debug, Default)]

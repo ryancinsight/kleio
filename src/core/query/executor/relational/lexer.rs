@@ -172,19 +172,29 @@ pub(crate) fn tokenize(sql: &str) -> Result<Vec<Lexeme>, OxidbError> {
             i = end;
             continue;
         }
-        // Numeric literal
-        if ch.is_ascii_digit() {
+        // Numeric literal (including leading-dot decimals like `.5` / `.5e2`)
+        if ch.is_ascii_digit() || (ch == '.' && chars.get(i + 1).is_some_and(char::is_ascii_digit))
+        {
             let start = i;
             let mut has_dot = false;
             let mut has_exp = false;
-            while i < chars.len() && chars[i].is_ascii_digit() {
-                i += 1;
-            }
-            if chars.get(i) == Some(&'.') && chars.get(i + 1).is_some_and(char::is_ascii_digit) {
+            if ch == '.' {
                 has_dot = true;
                 i += 1;
                 while i < chars.len() && chars[i].is_ascii_digit() {
                     i += 1;
+                }
+            } else {
+                while i < chars.len() && chars[i].is_ascii_digit() {
+                    i += 1;
+                }
+                if chars.get(i) == Some(&'.') && chars.get(i + 1).is_some_and(char::is_ascii_digit)
+                {
+                    has_dot = true;
+                    i += 1;
+                    while i < chars.len() && chars[i].is_ascii_digit() {
+                        i += 1;
+                    }
                 }
             }
             if matches!(chars.get(i), Some('e' | 'E')) {

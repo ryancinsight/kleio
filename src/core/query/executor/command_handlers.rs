@@ -458,18 +458,43 @@ fn condition_has_decimal(c: &crate::core::query::commands::SqlConditionTree) -> 
     use crate::core::query::commands::{ConditionValue, SqlConditionTree};
     use crate::core::types::DataType;
     let is_dec = |v: &ConditionValue| matches!(v, ConditionValue::Literal(DataType::Decimal(_)));
-    match c {
-        SqlConditionTree::Comparison(c) => is_dec(&c.value),
-        SqlConditionTree::And(a, b) | SqlConditionTree::Or(a, b) => {
-            condition_has_decimal(a) || condition_has_decimal(b)
+    let mut stack = vec![c];
+    while let Some(node) = stack.pop() {
+        match node {
+            SqlConditionTree::Comparison(c) => {
+                if is_dec(&c.value) {
+                    return true;
+                }
+            }
+            SqlConditionTree::And(a, b) | SqlConditionTree::Or(a, b) => {
+                stack.push(b);
+                stack.push(a);
+            }
+            SqlConditionTree::Not(inner) => stack.push(inner),
+            SqlConditionTree::InList { values, .. } => {
+                if values.iter().any(is_dec) {
+                    return true;
+                }
+            }
+            SqlConditionTree::Between { low, high, .. } => {
+                if is_dec(low) || is_dec(high) {
+                    return true;
+                }
+            }
+            SqlConditionTree::Like { pattern, .. } => {
+                if is_dec(pattern) {
+                    return true;
+                }
+            }
+            SqlConditionTree::IsDistinctFrom { left, right, .. } => {
+                if is_dec(left) || is_dec(right) {
+                    return true;
+                }
+            }
+            SqlConditionTree::BooleanLiteral(_) => {}
         }
-        SqlConditionTree::Not(c) => condition_has_decimal(c),
-        SqlConditionTree::InList { values, .. } => values.iter().any(is_dec),
-        SqlConditionTree::Between { low, high, .. } => is_dec(low) || is_dec(high),
-        SqlConditionTree::Like { pattern, .. } => is_dec(pattern),
-        SqlConditionTree::IsDistinctFrom { left, right, .. } => is_dec(left) || is_dec(right),
-        SqlConditionTree::BooleanLiteral(_) => false,
     }
+    false
 }
 
 fn contains_sql_decimal(command: &Command) -> bool {

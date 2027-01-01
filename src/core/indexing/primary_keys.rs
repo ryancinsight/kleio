@@ -9,7 +9,7 @@ use std::io::{Read, Write};
 
 const MAX_PRIMARY_KEY_BYTES: usize = 1_000_000_000;
 const INITIAL_PREALLOC_KEYS: usize = 1024;
-const READ_CHUNK_BYTES: usize = 64 * 1024;
+const READ_CHUNK_BYTES: usize = 8192;
 
 /// Flat byte-buffer storage for a list of primary keys (`data` + `offsets`).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -215,6 +215,68 @@ impl Serialize for PrimaryKeyList {
     }
 }
 
+const SMALL_PK_READ_CHUNK_BYTES: usize = 128;
+
+fn read_pk_chunked<const CHUNK: usize, R: Read>(
+    reader: &mut R,
+    pk_len: usize,
+    is_last_entry: bool,
+    bytes: &mut Vec<u8>,
+) -> Result<(), OxidbError> {
+    let mut chunk = [0u8; CHUNK];
+    let mut remaining = pk_len;
+    while remaining > 0 {
+        let to_read = remaining.min(CHUNK);
+        match reader.read(&mut chunk[..to_read]) {
+            Ok(0) => {
+                return Err(OxidbError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "Unexpected EOF while deserializing PrimaryKeyList entry",
+                )));
+            }
+            Ok(n) => {
+                if bytes.capacity() - bytes.len() < n {
+                    if is_last_entry && n == remaining {
+                        bytes.try_reserve_exact(n).map_err(|e| {
+                            OxidbError::Deserialization(format!(
+                                "Cannot reserve PrimaryKeyList bytes: {e}"
+                            ))
+                        })?;
+                    } else if is_last_entry {
+                        let grow = n.max(bytes.len()).min(remaining);
+                        bytes.try_reserve(grow).map_err(|e| {
+                            OxidbError::Deserialization(format!(
+                                "Cannot reserve PrimaryKeyList bytes: {e}"
+                            ))
+                        })?;
+                    } else {
+                        bytes.try_reserve(n).map_err(|e| {
+                            OxidbError::Deserialization(format!(
+                                "Cannot reserve PrimaryKeyList bytes: {e}"
+                            ))
+                        })?;
+                    }
+                }
+                bytes.extend_from_slice(&chunk[..n]);
+                remaining -= n;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(OxidbError::Io(e)),
+        }
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn read_pk_large<R: Read>(
+    reader: &mut R,
+    pk_len: usize,
+    is_last_entry: bool,
+    bytes: &mut Vec<u8>,
+) -> Result<(), OxidbError> {
+    read_pk_chunked::<READ_CHUNK_BYTES, R>(reader, pk_len, is_last_entry, bytes)
+}
+
 impl Deserialize for PrimaryKeyList {
     fn deserialize<R: Read>(reader: &mut R) -> Result<Self, OxidbError> {
         let len_u64 = u64::deserialize(reader)?;
@@ -223,11 +285,16 @@ impl Deserialize for PrimaryKeyList {
                 "PrimaryKeyList length {len_u64} exceeds usize capabilities"
             ))
         })?;
-        let mut list = Self::new();
-        list.offsets.try_reserve(len.min(INITIAL_PREALLOC_KEYS)).map_err(|e| {
-            OxidbError::Storage(format!("Cannot reserve PrimaryKeyList offsets: {e}"))
-        })?;
-        for _ in 0..len {
+        if len == 0 {
+            return Ok(Self::new());
+        }
+
+        // Defer all heap allocations until bytes/keys are actually read from `reader`
+        // so malformed length prefixes allocate 0 bytes before hitting EOF.
+        let mut bytes: Vec<u8> = Vec::new();
+        let mut offsets: Vec<usize> = Vec::new();
+
+        for idx in 0..len {
             let pk_len_u64 = u64::deserialize(reader)?;
             let pk_len = usize::try_from(pk_len_u64).map_err(|_| {
                 OxidbError::Deserialization(format!(
@@ -239,22 +306,56 @@ impl Deserialize for PrimaryKeyList {
                     "PrimaryKey length {pk_len} exceeds maximum allowed size of {MAX_PRIMARY_KEY_BYTES} bytes"
                 )));
             }
-            let mut remaining = pk_len;
-            while remaining > 0 {
-                let step = remaining.min(READ_CHUNK_BYTES);
-                let offset = list.bytes.len();
-                list.bytes.try_reserve(step).map_err(|e| {
-                    OxidbError::Storage(format!("Cannot reserve PrimaryKeyList bytes: {e}"))
-                })?;
-                list.bytes.resize(offset + step, 0);
-                reader
-                    .read_exact(&mut list.bytes[offset..offset + step])
-                    .map_err(OxidbError::Io)?;
-                remaining -= step;
+
+            if pk_len > 0 {
+                let is_last_entry = idx + 1 == len;
+                if pk_len <= SMALL_PK_READ_CHUNK_BYTES {
+                    read_pk_chunked::<SMALL_PK_READ_CHUNK_BYTES, R>(
+                        reader,
+                        pk_len,
+                        is_last_entry,
+                        &mut bytes,
+                    )?;
+                } else {
+                    read_pk_large(reader, pk_len, is_last_entry, &mut bytes)?;
+                }
             }
-            list.offsets.push(list.bytes.len());
+
+            if offsets.is_empty() {
+                if len == 1 {
+                    offsets.try_reserve_exact(2).map_err(|e| {
+                        OxidbError::Deserialization(format!(
+                            "Cannot reserve PrimaryKeyList offsets: {e}"
+                        ))
+                    })?;
+                } else {
+                    offsets.try_reserve(2).map_err(|e| {
+                        OxidbError::Deserialization(format!(
+                            "Cannot reserve PrimaryKeyList offsets: {e}"
+                        ))
+                    })?;
+                }
+                offsets.push(0);
+            } else if offsets.len() == offsets.capacity() {
+                let remaining_entries = len - idx;
+                let extra = offsets.len().min(remaining_entries);
+                if extra == remaining_entries {
+                    offsets.try_reserve_exact(extra).map_err(|e| {
+                        OxidbError::Deserialization(format!(
+                            "Cannot reserve PrimaryKeyList offsets: {e}"
+                        ))
+                    })?;
+                } else {
+                    offsets.try_reserve(extra).map_err(|e| {
+                        OxidbError::Deserialization(format!(
+                            "Cannot reserve PrimaryKeyList offsets: {e}"
+                        ))
+                    })?;
+                }
+            }
+            offsets.push(bytes.len());
         }
-        Ok(list)
+        Ok(Self { bytes, offsets })
     }
 }
 

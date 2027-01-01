@@ -165,21 +165,21 @@ pub(crate) fn eval_expr(
                 OxidbError::Execution("Subquery not allowed in this context".into())
             })?;
             let scope = OuterScope { layout: ctx.layout, row: ctx.row };
-            eval_exists(query, *negated, &|q| runner(q, Some(&scope)))
+            eval_exists(query, *negated, |q| runner(q, Some(&scope)))
         }
         ScalarExpr::InSubquery { expr, query, negated } => {
             let runner = ctx.subquery_runner.ok_or_else(|| {
                 OxidbError::Execution("Subquery not allowed in this context".into())
             })?;
             let scope = OuterScope { layout: ctx.layout, row: ctx.row };
-            eval_in_subquery(expr, query, *negated, ctx, agg_cursor, &|q| runner(q, Some(&scope)))
+            eval_in_subquery(expr, query, *negated, ctx, agg_cursor, |q| runner(q, Some(&scope)))
         }
         ScalarExpr::ScalarSubquery(query) => {
             let runner = ctx.subquery_runner.ok_or_else(|| {
                 OxidbError::Execution("Subquery not allowed in this context".into())
             })?;
             let scope = OuterScope { layout: ctx.layout, row: ctx.row };
-            eval_scalar_subquery(query, &|q| runner(q, Some(&scope)))
+            eval_scalar_subquery(query, |q| runner(q, Some(&scope)))
         }
         ScalarExpr::Unary { op, expr } => eval_unary(*op, expr, ctx, agg_cursor),
         ScalarExpr::Binary { op, left, right } => eval_binary(*op, left, right, ctx, agg_cursor),

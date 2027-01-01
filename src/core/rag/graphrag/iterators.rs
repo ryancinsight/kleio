@@ -5,16 +5,16 @@
 
 use super::types::KnowledgeNode;
 use crate::core::graph::NodeId;
-use crate::core::vector::similarity::cosine_similarity;
+use crate::core::vector::similarity::PreparedCosineQuery;
 use std::collections::hash_map;
 
 /// Custom iterator for efficient similarity calculations without intermediate collections
 ///
 /// This iterator follows zero-cost abstraction principles by computing similarities
-/// on-demand without caching, avoiding allocations and maintaining efficiency.
+/// on-demand without caching, precomputing the query L2 norm once on construction.
 pub struct SimilarityIterator<'a> {
     entities: hash_map::Iter<'a, NodeId, KnowledgeNode>,
-    query_embedding: &'a [f32],
+    prepared_query: PreparedCosineQuery<'a>,
     threshold: f64,
 }
 
@@ -26,7 +26,7 @@ impl<'a> SimilarityIterator<'a> {
         query_embedding: &'a [f32],
         threshold: f64,
     ) -> Self {
-        Self { entities, query_embedding, threshold }
+        Self { entities, prepared_query: PreparedCosineQuery::new(query_embedding), threshold }
     }
 }
 
@@ -41,7 +41,7 @@ impl Iterator for SimilarityIterator<'_> {
         // in the current implementation.
         self.entities.find_map(|(node_id, entity)| {
             entity.embedding.as_ref().and_then(|embedding| {
-                match cosine_similarity(self.query_embedding, &embedding.vector) {
+                match self.prepared_query.similarity(&embedding.vector) {
                     Ok(similarity) => {
                         let similarity_f64 = f64::from(similarity);
                         if similarity_f64 >= self.threshold {

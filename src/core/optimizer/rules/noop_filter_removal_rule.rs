@@ -63,59 +63,76 @@ fn eval_literal_eq(left: &Expression, right: &Expression) -> Option<bool> {
     }
 }
 
-/// Checks if an expression always evaluates to true
-fn is_always_true(expr: &Expression) -> bool {
-    match expr {
-        // Check for literal true
-        Expression::Literal(DataType::Boolean(true)) => true,
-        // Check for expressions like "1 = 1" (both BinaryOp and CompareOp).
-        Expression::BinaryOp { left, op, right } | Expression::CompareOp { left, op, right }
-            if op == "=" =>
-        {
-            eval_literal_eq(left, right) == Some(true)
+/// Iteratively checks whether `expr` always evaluates to `want_true`.
+fn eval_always(root: &Expression, want_true: bool) -> bool {
+    enum Frame<'a> {
+        AnyRight(&'a Expression, bool),
+        AllRight(&'a Expression, bool),
+    }
+
+    let mut stack: Vec<Frame<'_>> = Vec::new();
+    let mut current = root;
+    let mut target = want_true;
+
+    'eval: loop {
+        let val = loop {
+            match current {
+                Expression::UnaryOp { op, expr } if op == "NOT" => {
+                    target = !target;
+                    current = expr;
+                }
+                Expression::Literal(DataType::Boolean(b)) => break *b == target,
+                Expression::BinaryOp { left, op, right }
+                | Expression::CompareOp { left, op, right }
+                    if op == "=" =>
+                {
+                    break eval_literal_eq(left, right) == Some(target);
+                }
+                Expression::BinaryOp { left, op, right }
+                | Expression::CompareOp { left, op, right }
+                    if op == "!=" =>
+                {
+                    break eval_literal_eq(left, right) == Some(!target);
+                }
+                Expression::BinaryOp { left, op, right } if target && op == "OR" => {
+                    stack.push(Frame::AnyRight(right, true));
+                    current = left;
+                }
+                Expression::BinaryOp { left, op, right } if !target && op == "AND" => {
+                    stack.push(Frame::AnyRight(right, false));
+                    current = left;
+                }
+                Expression::BinaryOp { left, op, right } if !target && op == "OR" => {
+                    stack.push(Frame::AllRight(right, false));
+                    current = left;
+                }
+                _ => break false,
+            }
+        };
+
+        while let Some(frame) = stack.pop() {
+            match frame {
+                Frame::AnyRight(right, right_target) => {
+                    if !val {
+                        current = right;
+                        target = right_target;
+                        continue 'eval;
+                    }
+                }
+                Frame::AllRight(right, right_target) => {
+                    if val {
+                        current = right;
+                        target = right_target;
+                        continue 'eval;
+                    }
+                }
+            }
         }
-        Expression::BinaryOp { left, op, right } | Expression::CompareOp { left, op, right }
-            if op == "!=" =>
-        {
-            eval_literal_eq(left, right) == Some(false)
-        }
-        // Check for "OR" expressions where at least one side is always true
-        Expression::BinaryOp { left, op, right } if op == "OR" => {
-            is_always_true(left) || is_always_true(right)
-        }
-        // Check for "NOT" expressions where the inner expression is always false
-        Expression::UnaryOp { op, expr } if op == "NOT" => is_always_false(expr),
-        _ => false,
+        return val;
     }
 }
 
-/// Checks if an expression always evaluates to false
-fn is_always_false(expr: &Expression) -> bool {
-    match expr {
-        // Check for literal false
-        Expression::Literal(DataType::Boolean(false)) => true,
-        // Check for expressions like "1 = 2" (both BinaryOp and CompareOp).
-        // NULL comparisons stay `None` so `NOT (NULL = x)` is never folded to true.
-        Expression::BinaryOp { left, op, right } | Expression::CompareOp { left, op, right }
-            if op == "=" =>
-        {
-            eval_literal_eq(left, right) == Some(false)
-        }
-        Expression::BinaryOp { left, op, right } | Expression::CompareOp { left, op, right }
-            if op == "!=" =>
-        {
-            eval_literal_eq(left, right) == Some(true)
-        }
-        // Check for "AND" expressions where at least one side is always false
-        Expression::BinaryOp { left, op, right } if op == "AND" => {
-            is_always_false(left) || is_always_false(right)
-        }
-        // Check for "OR" expressions where both sides are always false
-        Expression::BinaryOp { left, op, right } if op == "OR" => {
-            is_always_false(left) && is_always_false(right)
-        }
-        // Check for "NOT" expressions where the inner expression is always true
-        Expression::UnaryOp { op, expr } if op == "NOT" => is_always_true(expr),
-        _ => false,
-    }
+/// Checks if an expression always evaluates to true
+fn is_always_true(expr: &Expression) -> bool {
+    eval_always(expr, true)
 }

@@ -1,6 +1,6 @@
 mod three_valued;
 
-use crate::core::common::types::value::cmp_signed_float;
+use crate::core::common::types::value::{cmp_decimal_float, cmp_signed_float};
 use crate::core::common::OxidbError;
 use crate::core::execution::{ExecutionOperator, Tuple};
 use crate::core::optimizer::Expression;
@@ -42,6 +42,12 @@ pub(crate) fn order(left: &DataType, right: &DataType, op: &str) -> Result<Order
         (DataType::Integer(a), DataType::Float(b)) => {
             Ok(cmp_signed_float(*a, b.0).unwrap_or(Ordering::Less))
         }
+        (DataType::Decimal(a), DataType::Float(b)) => {
+            Ok(cmp_decimal_float(*a, b.0).unwrap_or(Ordering::Less))
+        }
+        (DataType::Float(a), DataType::Decimal(b)) => {
+            Ok(cmp_decimal_float(*b, a.0).map_or(Ordering::Greater, Ordering::reverse))
+        }
         _ => Err(OxidbError::Type(format!("Type mismatch for '{op}' operator"))),
     }
 }
@@ -55,6 +61,12 @@ pub(crate) fn equal(left: &DataType, right: &DataType, op: &str) -> Result<bool,
         (DataType::Float(a), DataType::Integer(b)) => {
             Ok(cmp_signed_float(*b, a.0).is_some_and(Ordering::is_eq))
         }
+        (DataType::Decimal(a), DataType::Float(b)) => {
+            Ok(cmp_decimal_float(*a, b.0).is_some_and(Ordering::is_eq))
+        }
+        (DataType::Float(a), DataType::Decimal(b)) => {
+            Ok(cmp_decimal_float(*b, a.0).is_some_and(Ordering::is_eq))
+        }
         _ if std::mem::discriminant(left) == std::mem::discriminant(right) => Ok(left == right),
         _ => Err(OxidbError::Type(format!("Type mismatch for '{op}' operator"))),
     }
@@ -63,40 +75,42 @@ pub(crate) fn equal(left: &DataType, right: &DataType, op: &str) -> Result<bool,
 /// Ensure every column referenced in `expr` exists in `schema` so unknown columns
 /// fail explicitly even when the input table is empty.
 fn validate_predicate_columns(expr: &Expression, schema: &Schema) -> Result<(), OxidbError> {
-    match expr {
-        Expression::Column(col_name) => {
-            if schema.get_column_index(col_name).is_none() {
-                return Err(OxidbError::InvalidInput {
-                    message: format!("Column '{col_name}' not found in schema"),
-                });
+    let mut stack = vec![expr];
+    while let Some(node) = stack.pop() {
+        match node {
+            Expression::Column(col_name) => {
+                if schema.get_column_index(col_name).is_none() {
+                    return Err(OxidbError::InvalidInput {
+                        message: format!("Column '{col_name}' not found in schema"),
+                    });
+                }
             }
-            Ok(())
-        }
-        Expression::CompareOp { left, right, .. }
-        | Expression::BinaryOp { left, right, .. }
-        | Expression::IsDistinctFrom { left, right, .. } => {
-            validate_predicate_columns(left, schema)?;
-            validate_predicate_columns(right, schema)
-        }
-        Expression::InList { expr, list, .. } => {
-            validate_predicate_columns(expr, schema)?;
-            for item in list {
-                validate_predicate_columns(item, schema)?;
+            Expression::CompareOp { left, right, .. }
+            | Expression::BinaryOp { left, right, .. }
+            | Expression::IsDistinctFrom { left, right, .. } => {
+                stack.push(right);
+                stack.push(left);
             }
-            Ok(())
+            Expression::InList { expr, list, .. } => {
+                for item in list.iter().rev() {
+                    stack.push(item);
+                }
+                stack.push(expr);
+            }
+            Expression::Between { expr, low, high, .. } => {
+                stack.push(high);
+                stack.push(low);
+                stack.push(expr);
+            }
+            Expression::Like { expr, pattern, .. } => {
+                stack.push(pattern);
+                stack.push(expr);
+            }
+            Expression::UnaryOp { expr, .. } => stack.push(expr),
+            Expression::Literal(_) => {}
         }
-        Expression::Between { expr, low, high, .. } => {
-            validate_predicate_columns(expr, schema)?;
-            validate_predicate_columns(low, schema)?;
-            validate_predicate_columns(high, schema)
-        }
-        Expression::Like { expr, pattern, .. } => {
-            validate_predicate_columns(expr, schema)?;
-            validate_predicate_columns(pattern, schema)
-        }
-        Expression::UnaryOp { expr, .. } => validate_predicate_columns(expr, schema),
-        Expression::Literal(_) => Ok(()),
     }
+    Ok(())
 }
 
 impl FilterOperator {
@@ -201,10 +215,8 @@ impl FilterOperator {
                     }
                     match &tuple[1] { // Check tuple[1] for the map
                         DataType::Map(map_data) => {
-                            let key_bytes = col_name.as_bytes().to_vec();
-
-                            // Direct lookup with raw bytes - this should work since INSERT stores column names as raw bytes
-                            if let Some(data_type_value) = map_data.0.get(&key_bytes) {
+                            // Direct borrowed lookup with raw bytes - avoids allocating a temporary Vec<u8>.
+                            if let Some(data_type_value) = map_data.0.get(col_name.as_bytes()) {
                                 return Ok(Cow::Borrowed(data_type_value));
                             }
 

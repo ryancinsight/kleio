@@ -12,6 +12,41 @@ use std::io::{Read, Write};
 
 /// Error message constants
 const VECTOR_SIZE_EXCEEDED_MSG: &str = "Vector length exceeds maximum size";
+/// Existing upper bound on deserialized `Vec<f32>` elements (256M elements = 1 GiB).
+const MAX_F32_ELEMENTS: u64 = 256 * 1024 * 1024;
+/// Stack chunk buffer size for small `Vec<u8>` reads (avoids zeroing 8 KiB on small keys/strings).
+const SMALL_BYTE_READ_CHUNK_SIZE: usize = 128;
+/// Stack chunk buffer size for large incremental `Vec<u8>` reads without speculative allocation.
+const BYTE_READ_CHUNK_SIZE: usize = 8192;
+
+#[inline]
+fn checked_len(len: u64) -> Result<usize, OxidbError> {
+    usize::try_from(len)
+        .map_err(|_| OxidbError::Deserialization(VECTOR_SIZE_EXCEEDED_MSG.to_string()))
+}
+
+#[inline]
+fn try_push_bounded<T>(
+    vec: &mut Vec<T>,
+    item: T,
+    remaining_after: usize,
+) -> Result<(), OxidbError> {
+    if vec.len() == vec.capacity() {
+        let remaining_total = remaining_after.saturating_add(1);
+        let extra = vec.len().max(1).min(remaining_total);
+        if extra == remaining_total {
+            vec.try_reserve_exact(extra).map_err(|e| {
+                OxidbError::Deserialization(format!("Failed to grow deserialized vector: {e}"))
+            })?;
+        } else {
+            vec.try_reserve(extra).map_err(|e| {
+                OxidbError::Deserialization(format!("Failed to grow deserialized vector: {e}"))
+            })?;
+        }
+    }
+    vec.push(item);
+    Ok(())
+}
 
 /// Serialize a value to a writer in bincode-compatible format
 ///
@@ -128,14 +163,65 @@ impl Serialize for Vec<u8> {
     }
 }
 
+fn read_bytes_chunked<const CHUNK: usize, R: Read>(
+    reader: &mut R,
+    expected_len: usize,
+) -> Result<Vec<u8>, OxidbError> {
+    let mut data = Vec::new();
+    let mut remaining = expected_len;
+    let mut chunk = [0u8; CHUNK];
+    while remaining > 0 {
+        let to_read = remaining.min(CHUNK);
+        match reader.read(&mut chunk[..to_read]) {
+            Ok(0) => {
+                return Err(OxidbError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "Unexpected EOF while deserializing byte vector",
+                )));
+            }
+            Ok(n) => {
+                if data.capacity() - data.len() < n {
+                    if n == remaining {
+                        data.try_reserve_exact(n).map_err(|e| {
+                            OxidbError::Deserialization(format!(
+                                "Failed to allocate {n} bytes for byte vector: {e}"
+                            ))
+                        })?;
+                    } else {
+                        let grow = n.max(data.len()).min(remaining);
+                        data.try_reserve(grow).map_err(|e| {
+                            OxidbError::Deserialization(format!(
+                                "Failed to allocate buffer for byte vector: {e}"
+                            ))
+                        })?;
+                    }
+                }
+                data.extend_from_slice(&chunk[..n]);
+                remaining -= n;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(OxidbError::Io(e)),
+        }
+    }
+    Ok(data)
+}
+
+#[inline(never)]
+fn read_bytes_large<R: Read>(reader: &mut R, expected_len: usize) -> Result<Vec<u8>, OxidbError> {
+    read_bytes_chunked::<BYTE_READ_CHUNK_SIZE, R>(reader, expected_len)
+}
+
 impl Deserialize for Vec<u8> {
     fn deserialize<R: Read>(reader: &mut R) -> Result<Self, OxidbError> {
-        // Read length
-        let len = u64::deserialize(reader)? as usize;
-        // Read data
-        let mut data = vec![0u8; len];
-        reader.read_exact_oxidb(&mut data)?;
-        Ok(data)
+        let expected_len = checked_len(u64::deserialize(reader)?)?;
+        if expected_len == 0 {
+            return Ok(Vec::new());
+        }
+        if expected_len <= SMALL_BYTE_READ_CHUNK_SIZE {
+            read_bytes_chunked::<SMALL_BYTE_READ_CHUNK_SIZE, R>(reader, expected_len)
+        } else {
+            read_bytes_large(reader, expected_len)
+        }
     }
 }
 
@@ -199,14 +285,11 @@ impl Serialize for Vec<ActiveTransactionInfo> {
 
 impl Deserialize for Vec<ActiveTransactionInfo> {
     fn deserialize<R: Read>(reader: &mut R) -> Result<Self, OxidbError> {
-        let len = u64::deserialize(reader)?;
-        if len > usize::MAX as u64 {
-            return Err(OxidbError::Deserialization(VECTOR_SIZE_EXCEEDED_MSG.to_string()));
-        }
-        let len = len as usize;
-        let mut vec = Vec::with_capacity(len);
-        for _ in 0..len {
-            vec.push(ActiveTransactionInfo::deserialize(reader)?);
+        let len = checked_len(u64::deserialize(reader)?)?;
+        let mut vec = Vec::new();
+        for idx in 0..len {
+            let item = ActiveTransactionInfo::deserialize(reader)?;
+            try_push_bounded(&mut vec, item, len - idx - 1)?;
         }
         Ok(vec)
     }
@@ -225,14 +308,11 @@ impl Serialize for Vec<DirtyPageInfo> {
 
 impl Deserialize for Vec<DirtyPageInfo> {
     fn deserialize<R: Read>(reader: &mut R) -> Result<Self, OxidbError> {
-        let len = u64::deserialize(reader)?;
-        if len > usize::MAX as u64 {
-            return Err(OxidbError::Deserialization(VECTOR_SIZE_EXCEEDED_MSG.to_string()));
-        }
-        let len = len as usize;
-        let mut vec = Vec::with_capacity(len);
-        for _ in 0..len {
-            vec.push(DirtyPageInfo::deserialize(reader)?);
+        let len = checked_len(u64::deserialize(reader)?)?;
+        let mut vec = Vec::new();
+        for idx in 0..len {
+            let item = DirtyPageInfo::deserialize(reader)?;
+            try_push_bounded(&mut vec, item, len - idx - 1)?;
         }
         Ok(vec)
     }
@@ -251,21 +331,17 @@ impl Serialize for Vec<f32> {
 
 impl Deserialize for Vec<f32> {
     fn deserialize<R: Read>(reader: &mut R) -> Result<Self, OxidbError> {
-        let len = u64::deserialize(reader)?;
-        if len > usize::MAX as u64 {
-            return Err(OxidbError::Deserialization(VECTOR_SIZE_EXCEEDED_MSG.to_string()));
-        }
-        // Additional safety check: prevent excessive allocations (1GB limit for f32 vec)
-        const MAX_ELEMENTS: u64 = 256 * 1024 * 1024; // 256M elements = 1GB for f32
-        if len > MAX_ELEMENTS {
+        let len_u64 = u64::deserialize(reader)?;
+        if len_u64 > MAX_F32_ELEMENTS {
             return Err(OxidbError::Deserialization(format!(
-                "Vector length {len} exceeds maximum allowed elements {MAX_ELEMENTS}"
+                "Vector length {len_u64} exceeds maximum allowed elements {MAX_F32_ELEMENTS}"
             )));
         }
-        let len = len as usize;
-        let mut vec = Vec::with_capacity(len);
-        for _ in 0..len {
-            vec.push(f32::deserialize(reader)?);
+        let len = checked_len(len_u64)?;
+        let mut vec = Vec::new();
+        for idx in 0..len {
+            let item = f32::deserialize(reader)?;
+            try_push_bounded(&mut vec, item, len - idx - 1)?;
         }
         Ok(vec)
     }
@@ -303,14 +379,11 @@ impl Serialize for Vec<Value> {
 
 impl Deserialize for Vec<Value> {
     fn deserialize<R: Read>(reader: &mut R) -> Result<Self, OxidbError> {
-        let len = u64::deserialize(reader)?;
-        if len > usize::MAX as u64 {
-            return Err(OxidbError::Deserialization(VECTOR_SIZE_EXCEEDED_MSG.to_string()));
-        }
-        let len = len as usize;
-        let mut vec = Vec::with_capacity(len);
-        for _ in 0..len {
-            vec.push(Value::deserialize(reader)?);
+        let len = checked_len(u64::deserialize(reader)?)?;
+        let mut vec = Vec::new();
+        for idx in 0..len {
+            let item = Value::deserialize(reader)?;
+            try_push_bounded(&mut vec, item, len - idx - 1)?;
         }
         Ok(vec)
     }
@@ -590,14 +663,29 @@ where
 {
     fn deserialize<R: Read>(reader: &mut R) -> Result<Self, OxidbError> {
         // Read the number of entries
-        let len = u64::deserialize(reader)? as usize;
+        let len = checked_len(u64::deserialize(reader)?)?;
 
-        let mut map = HashMap::with_capacity(len);
+        let mut map = HashMap::new();
 
-        // Read each key-value pair
-        for _ in 0..len {
+        // Read each key-value pair before growing storage so truncated prefixes
+        // never speculatively allocate, and duplicate keys at capacity update
+        // in place without triggering a reservation or rehash.
+        for idx in 0..len {
             let key = K::deserialize(reader)?;
             let value = V::deserialize(reader)?;
+            if map.len() == map.capacity() {
+                if !map.is_empty() {
+                    if let Some(existing) = map.get_mut(&key) {
+                        *existing = value;
+                        continue;
+                    }
+                }
+                let remaining = len - idx;
+                let extra = map.len().max(1).min(remaining);
+                map.try_reserve(extra).map_err(|e| {
+                    OxidbError::Deserialization(format!("Failed to grow deserialized map: {e}"))
+                })?;
+            }
             map.insert(key, value);
         }
 
@@ -652,5 +740,70 @@ mod tests {
         let serialized2 = serialize_to_vec(&value2).unwrap();
         let deserialized2: Option<u64> = deserialize(&mut &serialized2[..]).unwrap();
         assert_eq!(value2, deserialized2);
+    }
+
+    #[test]
+    fn test_malformed_lengths_rejected_without_oom() {
+        for bad_len in [u64::MAX, u64::MAX / 2, 10_000_000_u64] {
+            let bytes = bad_len.to_le_bytes();
+            assert!(deserialize::<_, Vec<u8>>(&mut &bytes[..]).is_err());
+            assert!(deserialize::<_, String>(&mut &bytes[..]).is_err());
+            assert!(deserialize::<_, Vec<f32>>(&mut &bytes[..]).is_err());
+            assert!(deserialize::<_, Vec<Value>>(&mut &bytes[..]).is_err());
+            assert!(deserialize::<_, Vec<ActiveTransactionInfo>>(&mut &bytes[..]).is_err());
+            assert!(deserialize::<_, Vec<DirtyPageInfo>>(&mut &bytes[..]).is_err());
+            assert!(deserialize::<_, HashMap<Vec<u8>, Vec<u8>>>(&mut &bytes[..]).is_err());
+        }
+        // Existing f32 cap error message preserved.
+        let over_f32_cap = (MAX_F32_ELEMENTS + 1).to_le_bytes();
+        let err = deserialize::<_, Vec<f32>>(&mut &over_f32_cap[..]).unwrap_err();
+        assert!(
+            matches!(err, OxidbError::Deserialization(msg) if msg.contains("maximum allowed elements"))
+        );
+    }
+
+    #[test]
+    fn test_vec_u8_retries_interrupted_and_handles_multi_chunk_payload() {
+        struct FlakyReader<'a> {
+            data: &'a [u8],
+            pos: usize,
+            interrupt_every_other: bool,
+        }
+        impl Read for FlakyReader<'_> {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                self.interrupt_every_other = !self.interrupt_every_other;
+                if self.interrupt_every_other {
+                    return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "retry"));
+                }
+                let remaining = &self.data[self.pos..];
+                if remaining.is_empty() {
+                    return Ok(0);
+                }
+                let n = remaining.len().min(buf.len()).min(1024);
+                buf[..n].copy_from_slice(&remaining[..n]);
+                self.pos += n;
+                Ok(n)
+            }
+        }
+
+        let payload: Vec<u8> =
+            (0..(BYTE_READ_CHUNK_SIZE * 2 + 123)).map(|i| (i % 251) as u8).collect();
+        let encoded = serialize_to_vec(&payload).unwrap();
+        let mut reader = FlakyReader { data: &encoded, pos: 0, interrupt_every_other: false };
+        let decoded: Vec<u8> = deserialize(&mut reader).unwrap();
+        assert_eq!(decoded, payload);
+    }
+
+    #[test]
+    fn test_hashmap_duplicate_key_overwrite_preserved() {
+        let mut encoded = Vec::new();
+        2u64.serialize(&mut encoded).unwrap();
+        b"k".to_vec().serialize(&mut encoded).unwrap();
+        b"first".to_vec().serialize(&mut encoded).unwrap();
+        b"k".to_vec().serialize(&mut encoded).unwrap();
+        b"second".to_vec().serialize(&mut encoded).unwrap();
+        let decoded: HashMap<Vec<u8>, Vec<u8>> = deserialize(&mut &encoded[..]).unwrap();
+        assert_eq!(decoded.len(), 1);
+        assert_eq!(decoded.get(b"k".as_slice()), Some(&b"second".to_vec()));
     }
 }

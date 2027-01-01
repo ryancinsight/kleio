@@ -54,6 +54,7 @@ impl ValueConverter {
             AstLiteralValue::Boolean(b) => Ok(DataType::Boolean(*b)),
             AstLiteralValue::Null => Ok(DataType::Null),
             AstLiteralValue::Decimal(value) => Ok(DataType::Decimal(*value)),
+            AstLiteralValue::Float(value) => Ok(DataType::Float(*value)),
             AstLiteralValue::Vector(_) => {
                 Err(OxidbError::NotImplemented { feature: "Vector literal conversion".to_string() })
             }

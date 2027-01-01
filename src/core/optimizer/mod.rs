@@ -221,119 +221,170 @@ impl Optimizer {
         }
     }
 
-    /// Convert a simple AST condition to an optimizer expression
-    /// This is a basic implementation that handles simple equality conditions
+    /// Convert a simple AST condition to an optimizer expression iteratively so
+    /// deeply nested predicates stay stack-safe even in unoptimized debug builds.
     fn convert_simple_condition_to_expression(
         &self,
         condition: &crate::core::query::sql::ast::ConditionTree,
     ) -> Result<Expression, crate::core::common::error::OxidbError> {
         use crate::core::query::sql::ast::{AstExpressionValue, AstLiteralValue, ConditionTree};
 
-        match condition {
-            ConditionTree::Comparison(cond) => {
-                // Handle simple column = value conditions
-                match &cond.value {
-                    AstExpressionValue::Literal(literal_value) => {
-                        // Convert the literal to a DataType
-                        let data_type = match literal_value {
-                            AstLiteralValue::Number(n) => {
-                                crate::core::query::sql::translator::parse_sql_number_literal(n)?
-                            }
-                            AstLiteralValue::String(s) => {
-                                crate::core::types::DataType::String(s.clone())
-                            }
-                            AstLiteralValue::Boolean(b) => {
-                                crate::core::types::DataType::Boolean(*b)
-                            }
-                            AstLiteralValue::Null => crate::core::types::DataType::Null,
-                            AstLiteralValue::Decimal(v) => {
-                                crate::core::types::DataType::Decimal(*v)
-                            }
-                            AstLiteralValue::Vector(_) => {
-                                // Vector literals in WHERE clauses are not yet supported
-                                // Returning a placeholder that evaluates to true (1=1) would be dangerous
-                                // as it could cause DELETE/UPDATE to affect all rows unintentionally
-                                return Err(OxidbError::NotImplemented {
-                                    feature: "Vector literals in WHERE clauses".to_string(),
-                                });
-                            }
-                        };
+        enum Frame<'a> {
+            Visit(&'a ConditionTree),
+            BuildAnd,
+            BuildOr,
+            BuildNot,
+        }
 
-                        Ok(Expression::CompareOp {
-                            left: Box::new(Expression::Column(cond.column.clone())),
-                            op: cond.operator.clone(),
-                            right: Box::new(Expression::Literal(data_type)),
-                        })
+        let mut work = vec![Frame::Visit(condition)];
+        let mut results: Vec<Expression> = Vec::new();
+
+        while let Some(frame) = work.pop() {
+            match frame {
+                Frame::Visit(node) => match node {
+                    ConditionTree::Comparison(cond) => {
+                        let expr = match &cond.value {
+                            AstExpressionValue::Literal(literal_value) => {
+                                let data_type = match literal_value {
+                                    AstLiteralValue::Number(n) => {
+                                        crate::core::query::sql::translator::parse_sql_number_literal(n)?
+                                    }
+                                    AstLiteralValue::String(s) => {
+                                        crate::core::types::DataType::String(s.clone())
+                                    }
+                                    AstLiteralValue::Boolean(b) => {
+                                        crate::core::types::DataType::Boolean(*b)
+                                    }
+                                    AstLiteralValue::Null => crate::core::types::DataType::Null,
+                                    AstLiteralValue::Decimal(v) => {
+                                        crate::core::types::DataType::Decimal(*v)
+                                    }
+                                    AstLiteralValue::Float(v) => {
+                                        crate::core::types::DataType::Float(*v)
+                                    }
+                                    AstLiteralValue::Vector(_) => {
+                                        return Err(OxidbError::NotImplemented {
+                                            feature: "Vector literals in WHERE clauses".to_string(),
+                                        });
+                                    }
+                                };
+
+                                Expression::CompareOp {
+                                    left: Box::new(Expression::Column(cond.column.clone())),
+                                    op: cond.operator.clone(),
+                                    right: Box::new(Expression::Literal(data_type)),
+                                }
+                            }
+                            AstExpressionValue::ColumnIdentifier(col_name) => {
+                                Expression::CompareOp {
+                                    left: Box::new(Expression::Column(cond.column.clone())),
+                                    op: cond.operator.clone(),
+                                    right: Box::new(Expression::Column(col_name.clone())),
+                                }
+                            }
+                            AstExpressionValue::Parameter(_param_index) => Expression::CompareOp {
+                                left: Box::new(Expression::Column(cond.column.clone())),
+                                op: cond.operator.clone(),
+                                right: Box::new(Expression::Literal(
+                                    crate::core::types::DataType::Null,
+                                )),
+                            },
+                        };
+                        results.push(expr);
                     }
-                    AstExpressionValue::ColumnIdentifier(col_name) => Ok(Expression::CompareOp {
-                        left: Box::new(Expression::Column(cond.column.clone())),
-                        op: cond.operator.clone(),
-                        right: Box::new(Expression::Column(col_name.clone())),
-                    }),
-                    AstExpressionValue::Parameter(_param_index) => {
-                        // Parameters should be resolved at execution time
-                        // For optimizer purposes, create a placeholder expression
-                        // The actual parameter substitution will happen during execution
-                        Ok(Expression::CompareOp {
-                            left: Box::new(Expression::Column(cond.column.clone())),
-                            op: cond.operator.clone(),
-                            right: Box::new(Expression::Literal(
-                                crate::core::types::DataType::Null,
-                            )), // Placeholder
-                        })
+                    ConditionTree::And(left, right) => {
+                        work.push(Frame::BuildAnd);
+                        work.push(Frame::Visit(right));
+                        work.push(Frame::Visit(left));
                     }
+                    ConditionTree::Or(left, right) => {
+                        work.push(Frame::BuildOr);
+                        work.push(Frame::Visit(right));
+                        work.push(Frame::Visit(left));
+                    }
+                    ConditionTree::Not(inner) => {
+                        work.push(Frame::BuildNot);
+                        work.push(Frame::Visit(inner));
+                    }
+                    ConditionTree::InList { column, values, negated } => {
+                        let mut list = Vec::with_capacity(values.len());
+                        for val in values {
+                            list.push(Self::convert_ast_operand(val)?);
+                        }
+                        results.push(Expression::InList {
+                            expr: Box::new(Expression::Column(column.clone())),
+                            list,
+                            negated: *negated,
+                        });
+                    }
+                    ConditionTree::Between { column, low, high, negated } => {
+                        results.push(Expression::Between {
+                            expr: Box::new(Expression::Column(column.clone())),
+                            low: Box::new(Self::convert_ast_operand(low)?),
+                            high: Box::new(Self::convert_ast_operand(high)?),
+                            negated: *negated,
+                        });
+                    }
+                    ConditionTree::Like { column, pattern, case_insensitive, negated } => {
+                        results.push(Expression::Like {
+                            expr: Box::new(Expression::Column(column.clone())),
+                            pattern: Box::new(Self::convert_ast_operand(pattern)?),
+                            case_insensitive: *case_insensitive,
+                            negated: *negated,
+                        });
+                    }
+                    ConditionTree::IsDistinctFrom { left, right, negated } => {
+                        results.push(Expression::IsDistinctFrom {
+                            left: Box::new(Self::convert_ast_operand(left)?),
+                            right: Box::new(Self::convert_ast_operand(right)?),
+                            negated: *negated,
+                        });
+                    }
+                    ConditionTree::BooleanLiteral(value) => {
+                        results.push(Expression::Literal(crate::core::types::DataType::Boolean(
+                            *value,
+                        )));
+                    }
+                },
+                Frame::BuildAnd => {
+                    let right = results.pop().ok_or_else(|| {
+                        OxidbError::Internal("Expression conversion stack underflow".to_string())
+                    })?;
+                    let left = results.pop().ok_or_else(|| {
+                        OxidbError::Internal("Expression conversion stack underflow".to_string())
+                    })?;
+                    results.push(Expression::BinaryOp {
+                        left: Box::new(left),
+                        op: "AND".to_string(),
+                        right: Box::new(right),
+                    });
                 }
-            }
-            ConditionTree::And(left, right) => Ok(Expression::BinaryOp {
-                left: Box::new(self.convert_simple_condition_to_expression(left)?),
-                op: "AND".to_string(),
-                right: Box::new(self.convert_simple_condition_to_expression(right)?),
-            }),
-            ConditionTree::Or(left, right) => Ok(Expression::BinaryOp {
-                left: Box::new(self.convert_simple_condition_to_expression(left)?),
-                op: "OR".to_string(),
-                right: Box::new(self.convert_simple_condition_to_expression(right)?),
-            }),
-            ConditionTree::Not(inner) => Ok(Expression::UnaryOp {
-                op: "NOT".to_string(),
-                expr: Box::new(self.convert_simple_condition_to_expression(inner)?),
-            }),
-            ConditionTree::InList { column, values, negated } => {
-                let mut list = Vec::with_capacity(values.len());
-                for val in values {
-                    list.push(Self::convert_ast_operand(val)?);
+                Frame::BuildOr => {
+                    let right = results.pop().ok_or_else(|| {
+                        OxidbError::Internal("Expression conversion stack underflow".to_string())
+                    })?;
+                    let left = results.pop().ok_or_else(|| {
+                        OxidbError::Internal("Expression conversion stack underflow".to_string())
+                    })?;
+                    results.push(Expression::BinaryOp {
+                        left: Box::new(left),
+                        op: "OR".to_string(),
+                        right: Box::new(right),
+                    });
                 }
-                Ok(Expression::InList {
-                    expr: Box::new(Expression::Column(column.clone())),
-                    list,
-                    negated: *negated,
-                })
-            }
-            ConditionTree::Between { column, low, high, negated } => Ok(Expression::Between {
-                expr: Box::new(Expression::Column(column.clone())),
-                low: Box::new(Self::convert_ast_operand(low)?),
-                high: Box::new(Self::convert_ast_operand(high)?),
-                negated: *negated,
-            }),
-            ConditionTree::Like { column, pattern, case_insensitive, negated } => {
-                Ok(Expression::Like {
-                    expr: Box::new(Expression::Column(column.clone())),
-                    pattern: Box::new(Self::convert_ast_operand(pattern)?),
-                    case_insensitive: *case_insensitive,
-                    negated: *negated,
-                })
-            }
-            ConditionTree::IsDistinctFrom { left, right, negated } => {
-                Ok(Expression::IsDistinctFrom {
-                    left: Box::new(Self::convert_ast_operand(left)?),
-                    right: Box::new(Self::convert_ast_operand(right)?),
-                    negated: *negated,
-                })
-            }
-            ConditionTree::BooleanLiteral(value) => {
-                Ok(Expression::Literal(crate::core::types::DataType::Boolean(*value)))
+                Frame::BuildNot => {
+                    let inner = results.pop().ok_or_else(|| {
+                        OxidbError::Internal("Expression conversion stack underflow".to_string())
+                    })?;
+                    results
+                        .push(Expression::UnaryOp { op: "NOT".to_string(), expr: Box::new(inner) });
+                }
             }
         }
+
+        results.pop().ok_or_else(|| {
+            OxidbError::Internal("Expression conversion produced no result".to_string())
+        })
     }
 
     fn convert_ast_operand(
@@ -350,6 +401,7 @@ impl Optimizer {
                     AstLiteralValue::Boolean(b) => DataType::Boolean(*b),
                     AstLiteralValue::Null => DataType::Null,
                     AstLiteralValue::Decimal(v) => DataType::Decimal(*v),
+                    AstLiteralValue::Float(v) => DataType::Float(*v),
                     AstLiteralValue::Vector(_) => {
                         return Err(OxidbError::NotImplemented {
                             feature: "Vector literals in WHERE clauses".to_string(),
