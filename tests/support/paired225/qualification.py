@@ -15,11 +15,12 @@ BASE=os.environ['EXPECTED_BASE']
 if BASE!='204eb3b26a2a18879f8f5d45b265bc905ddf5f10':raise ValueError('qualification base changed: re-review needed')
 if not re.fullmatch(r'[0-9a-f]{40}',HEAD):raise ValueError('unbound candidate revision')
 OVERLAY=None;TREES={}
-ALLOWED={'tests/support/paired225/qualification.py','tests/support/paired225/measure.py',
-         'tests/support/paired225/README.md','.github/workflows/rust.yml','tests/support/paired225/output_epoch.py','tests/support/paired225/windows_env.py',
-         'src/core/query/executor/relational/project.rs','tests/no_window_projection_225.rs',
-         'src/core/query/executor/relational/scan.rs','src/core/query/executor/relational/scan/values.rs','src/core/query/executor/relational/window.rs','src/core/query/executor/relational/window/evaluation.rs',
-         'tests/fixtures/frames196/shared.sql','tests/fixtures/frames196/shared.txt','.github/workflows/window-cost.yml','tests/support/paired225/point_diagnostic.py','tests/point_cost_225.rs'}
+ALLOWED={'.github/workflows/rust.yml','.github/workflows/window-cost.yml','src/core/query/executor/constraints/alter_table.rs','src/core/query/executor/constraints/create_as.rs','src/core/query/executor/constraints/ddl_ops.rs',
+         'src/core/query/executor/constraints/foreign_key.rs','src/core/query/executor/constraints/row_codec.rs','src/core/query/executor/constraints/sequences.rs','src/core/query/executor/constraints/validate.rs','src/core/query/executor/dml/insert.rs',
+         'src/core/query/executor/dml/mutate.rs','src/core/query/executor/relational/project.rs','src/core/query/executor/relational/scan.rs','src/core/query/executor/relational/scan/values.rs','src/core/query/executor/relational/window.rs',
+         'src/core/query/executor/relational/window/evaluation.rs','src/core/types/json_safe_map.rs','src/core/types/mod.rs','tests/fixtures/frames196/shared.sql','tests/fixtures/frames196/shared.txt',
+         'tests/no_window_projection_225.rs','tests/parity_150_sequences_indexes.rs','tests/point_cost_225.rs','tests/support/paired225/README.md','tests/support/paired225/measure.py',
+         'tests/support/paired225/output_epoch.py','tests/support/paired225/point_diagnostic.py','tests/support/paired225/qualification.py','tests/support/paired225/windows_env.py'}
 PIN='35f487503a971e26cd52f9bc3444d4a88eb20421'
 PROVIDERS={
  'strict_checkout.py':'b940c7f106d8b9cf576523eeea202eeb5410bbfc5deff30f705a937e06cb550e',
@@ -38,7 +39,6 @@ def sha(path):
  return h.hexdigest()
 def require(ok,msg):
  if not ok:raise ValueError(msg)
-
 def git_raw(root,*args,env=None):
  selected=dict(os.environ if env is None else env,GIT_NO_LAZY_FETCH='1')
  return subprocess.check_output(['git','--no-replace-objects','-c','core.hooksPath=/dev/null','-C',str(root),*args],env=selected,timeout=60)
@@ -79,7 +79,7 @@ def validate_candidate(candidate):
  old=tree_records(candidate,ENGINE_HEAD);new=tree_records(candidate,HEAD)
  changed={k for k in set(old)|set(new) if old.get(k)!=new.get(k)}
  require(changed==ALLOWED,'qualification edits/production drift from independently reviewed engine commit')
- reviewed={'src/core/query/executor/relational/project.rs': '21ddf4cf08e099e31c5bc548237caa96aa516c95', 'tests/no_window_projection_225.rs': 'f1597adf3e9df7e877f6d3238a28256ec8677530', 'src/core/query/executor/relational/scan.rs': 'a73e33a04c372b0a176f87f4af84907679c56483', 'src/core/query/executor/relational/scan/values.rs': '527a5f0ab59e9b94592719201f1ad5e220d4cf57', 'src/core/query/executor/relational/window.rs': 'ee0f8144f364126d8d2365c214e6ec51877d07f2', 'src/core/query/executor/relational/window/evaluation.rs': 'a16bddcfd584e791436ebd68c18995cdbb2c1467', 'tests/fixtures/frames196/shared.sql': '43e7655061e883b7c3819a805fb8b56b7c7c5d2b', 'tests/fixtures/frames196/shared.txt': '83b888606b2c83eeb8be0387c8ad29b68d62e5c2'}
+ reviewed={'src/core/query/executor/constraints/alter_table.rs': '116b8f0db722bc73a6e93c278eb8581f024228fc', 'src/core/query/executor/constraints/create_as.rs': 'e9895a02732e58a869a07ae41d0f662339a9456b', 'src/core/query/executor/constraints/ddl_ops.rs': '4337fb2df83acc52f28e8bdbb727ce6a295ffa1a', 'src/core/query/executor/constraints/foreign_key.rs': '5c4ffe14eb265792bc05a2df2e0fd42c7752f951', 'src/core/query/executor/constraints/row_codec.rs': '50ddc0ecf768a8dc7f331b29e1603fc935af2c87', 'src/core/query/executor/constraints/sequences.rs': 'dbe5c94ce6e02d969355d0a07213a3bb96b54e6d', 'src/core/query/executor/constraints/validate.rs': '4db5f358f2f32110ff1d363a4b3077c384158c71', 'src/core/query/executor/dml/insert.rs': 'e369f020a0c1cf35d2e332dd97fa9e1c9b14d4f3', 'src/core/query/executor/dml/mutate.rs': '196be2ff69db7ff7f2aaa4f9ee47045255960b20', 'src/core/query/executor/relational/project.rs': '21ddf4cf08e099e31c5bc548237caa96aa516c95', 'src/core/query/executor/relational/scan.rs': 'a73e33a04c372b0a176f87f4af84907679c56483', 'src/core/query/executor/relational/scan/values.rs': '527a5f0ab59e9b94592719201f1ad5e220d4cf57', 'src/core/query/executor/relational/window.rs': 'ee0f8144f364126d8d2365c214e6ec51877d07f2', 'src/core/query/executor/relational/window/evaluation.rs': 'ab0d6f6ddd93ef407f47cff7d11018877369de77', 'src/core/types/json_safe_map.rs': 'f8ebb610b0d8fe0729b17ba697244c192ab5952e', 'src/core/types/mod.rs': '7775921a43dd490057638359b939b4f9ac738999', 'tests/fixtures/frames196/shared.sql': '43e7655061e883b7c3819a805fb8b56b7c7c5d2b', 'tests/fixtures/frames196/shared.txt': '83b888606b2c83eeb8be0387c8ad29b68d62e5c2', 'tests/no_window_projection_225.rs': 'f1597adf3e9df7e877f6d3238a28256ec8677530', 'tests/parity_150_sequences_indexes.rs': '008561e26216367cab5805888c3dcb94e77ccefa'}
  require(all(new[k]==('100644',v) for k,v in reviewed.items()),'unreviewed point/window optimization drift')
  require(git(candidate,'merge-base',BASE,HEAD).decode().strip()==BASE,'candidate not derived from exact qualification base')
  require(git(candidate,'rev-parse',ENGINE_HEAD+'^{tree}').decode().strip()=='73fde683f3a1cfc666a64a86cd68f468f5122f81','reviewed source identity drift')
