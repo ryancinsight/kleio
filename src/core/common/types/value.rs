@@ -117,6 +117,88 @@ pub(crate) fn cmp_unsigned_float(a: u64, b: f64) -> Option<Ordering> {
     }
 }
 
+/// Exact ordering between a `Decimal` and an `f64`. Returns `None` if `b` is NaN.
+#[must_use]
+pub(crate) fn cmp_decimal_float(a: super::Decimal, b: f64) -> Option<Ordering> {
+    if b.is_nan() {
+        return None;
+    }
+    let coeff = a.coefficient();
+    if coeff == 0 {
+        return 0.0_f64.partial_cmp(&b);
+    }
+    if b == 0.0 {
+        return Some(if coeff > 0 { Ordering::Greater } else { Ordering::Less });
+    }
+    let a_neg = coeff < 0;
+    let b_neg = b.is_sign_negative();
+    if a_neg != b_neg {
+        return Some(if a_neg { Ordering::Less } else { Ordering::Greater });
+    }
+    if b.is_infinite() {
+        return Some(if b_neg { Ordering::Greater } else { Ordering::Less });
+    }
+
+    // Both values are finite and share the same sign; compare exact magnitudes.
+    let c: u128 = coeff.unsigned_abs();
+    let scale = a.scale();
+    let bits = b.abs().to_bits();
+    let exp_bits = ((bits >> 52) & 0x7ff) as i32;
+    let frac = bits & ((1u64 << 52) - 1);
+    let (m, e) =
+        if exp_bits == 0 { (frac, -1074i32) } else { ((1u64 << 52) | frac, exp_bits - 1075) };
+
+    // Decimal magnitude satisfies 10^-38 <= |a| < 10^38 (~ 2^126.23).
+    let mag_ord = if e + 52 >= 127 {
+        Ordering::Less
+    } else if e + 53 <= -127 {
+        Ordering::Greater
+    } else {
+        // Exact comparison of `c * 10^-scale` vs `m * 2^e` <=> `c` vs `m * 5^scale * 2^(e + scale)`.
+        // Within bounds, -180 <= e <= 74 and 0 <= scale <= 38, so both sides fit in 320 bits.
+        fn shl320(mut limbs: [u64; 5], shift: u32) -> [u64; 5] {
+            let word_shift = (shift / 64) as usize;
+            let bit_shift = shift % 64;
+            if word_shift > 0 {
+                for i in (word_shift..5).rev() {
+                    limbs[i] = limbs[i - word_shift];
+                }
+                for limb in &mut limbs[..word_shift.min(5)] {
+                    *limb = 0;
+                }
+            }
+            if bit_shift > 0 {
+                let mut carry = 0u64;
+                for limb in &mut limbs {
+                    let next_carry = *limb >> (64 - bit_shift);
+                    *limb = (*limb << bit_shift) | carry;
+                    carry = next_carry;
+                }
+            }
+            limbs
+        }
+
+        fn mul_u128_u64_to_320(x: u128, y: u64) -> [u64; 5] {
+            let lo = u128::from(x as u64) * u128::from(y);
+            let hi = (x >> 64) * u128::from(y) + (lo >> 64);
+            [lo as u64, hi as u64, (hi >> 64) as u64, 0, 0]
+        }
+
+        let five_pow = 5u128.pow(u32::from(scale));
+        let mut lhs = [c as u64, (c >> 64) as u64, 0, 0, 0];
+        let mut rhs = mul_u128_u64_to_320(five_pow, m);
+        let p = e + i32::from(scale);
+        if p >= 0 {
+            rhs = shl320(rhs, p as u32);
+        } else {
+            lhs = shl320(lhs, (-p) as u32);
+        }
+        lhs.iter().rev().cmp(rhs.iter().rev())
+    };
+
+    Some(if a_neg { mag_ord.reverse() } else { mag_ord })
+}
+
 impl PartialOrd for Value {
     /// Compare exact numerical values before representation for mixed numerics.
     /// The tie-break preserves variant-specific equality without losing precision

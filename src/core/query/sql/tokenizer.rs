@@ -136,14 +136,12 @@ impl<'a> Tokenizer<'a> {
             input,
             chars: input.char_indices().peekable(),
             current_pos: 0,
-            signed_literals: false,
+            signed_literals: true,
         }
     }
 
     pub(crate) fn new_decimal_profile(input: &'a str) -> Self {
-        let mut tokenizer = Self::new(input);
-        tokenizer.signed_literals = true;
-        tokenizer
+        Self::new(input)
     }
 
     fn skip_whitespace(&mut self) {
@@ -234,7 +232,7 @@ impl<'a> Tokenizer<'a> {
         let mut escaped = false;
         self.chars.next(); // Consume the opening quote
 
-        for (idx, ch) in self.chars.by_ref() {
+        while let Some((idx, ch)) = self.chars.next() {
             self.current_pos = idx;
             if escaped {
                 value.push(ch);
@@ -242,7 +240,15 @@ impl<'a> Tokenizer<'a> {
             } else if ch == '\\' {
                 escaped = true;
             } else if ch == quote_char {
-                return Ok(Token::StringLiteral(value));
+                // Standard SQL escapes an embedded quote by doubling it (`''` / `""`).
+                if self.chars.peek().is_some_and(|&(_, next_ch)| next_ch == quote_char) {
+                    if let Some((next_idx, _)) = self.chars.next() {
+                        self.current_pos = next_idx;
+                    }
+                    value.push(quote_char);
+                } else {
+                    return Ok(Token::StringLiteral(value));
+                }
             } else {
                 value.push(ch);
             }

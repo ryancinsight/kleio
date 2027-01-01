@@ -1,6 +1,77 @@
 // src/core/vector/similarity.rs
 
 use crate::core::common::OxidbError;
+use hermes_simd::{vectorize, LaneKernel, Simd, SimdArch, SimdKernel, SimdStorage, Vector};
+
+struct CosineMomentsKernel<'a> {
+    v1: &'a [f32],
+    v2: &'a [f32],
+}
+
+impl LaneKernel<f32> for CosineMomentsKernel<'_> {
+    type Output = (f32, f32, f32);
+
+    #[inline(always)]
+    fn call<A: SimdArch + SimdKernel<f32>>(self, simd: Simd<f32, A>) -> Self::Output {
+        let lanes = <A as SimdStorage<f32>>::LANE_COUNT;
+        let chunks = self.v1.len() / lanes;
+        let a = simd.view(self.v1);
+        let b = simd.view(self.v2);
+
+        let mut dot_acc = simd.splat(0.0);
+        let mut norm1_acc = simd.splat(0.0);
+        let mut norm2_acc = simd.splat(0.0);
+        for chunk in 0..chunks {
+            let va = Vector::from_view_chunk(&a, chunk);
+            let vb = Vector::from_view_chunk(&b, chunk);
+            dot_acc = va.mul_add(vb, dot_acc);
+            norm1_acc = va.mul_add(va, norm1_acc);
+            norm2_acc = vb.mul_add(vb, norm2_acc);
+        }
+
+        let mut dot = dot_acc.sum_reduce();
+        let mut norm1 = norm1_acc.sum_reduce();
+        let mut norm2 = norm2_acc.sum_reduce();
+        let tail = chunks * lanes;
+        for (&x, &y) in self.v1[tail..].iter().zip(&self.v2[tail..]) {
+            dot = x.mul_add(y, dot);
+            norm1 = x.mul_add(x, norm1);
+            norm2 = y.mul_add(y, norm2);
+        }
+        (dot, norm1, norm2)
+    }
+}
+
+struct SquaredL2Kernel<'a> {
+    v1: &'a [f32],
+    v2: &'a [f32],
+}
+
+impl LaneKernel<f32> for SquaredL2Kernel<'_> {
+    type Output = f32;
+
+    #[inline(always)]
+    fn call<A: SimdArch + SimdKernel<f32>>(self, simd: Simd<f32, A>) -> Self::Output {
+        let lanes = <A as SimdStorage<f32>>::LANE_COUNT;
+        let chunks = self.v1.len() / lanes;
+        let a = simd.view(self.v1);
+        let b = simd.view(self.v2);
+
+        let mut acc = simd.splat(0.0);
+        for chunk in 0..chunks {
+            let diff = Vector::from_view_chunk(&a, chunk) - Vector::from_view_chunk(&b, chunk);
+            acc = diff.mul_add(diff, acc);
+        }
+
+        let mut sum_sq = acc.sum_reduce();
+        let tail = chunks * lanes;
+        for (&x, &y) in self.v1[tail..].iter().zip(&self.v2[tail..]) {
+            let d = x - y;
+            sum_sq = d.mul_add(d, sum_sq);
+        }
+        sum_sq
+    }
+}
 
 /// Enumeration of supported similarity metrics
 /// Following the Open/Closed Principle - open for extension, closed for modification
@@ -75,9 +146,7 @@ pub fn cosine_similarity(v1: &[f32], v2: &[f32]) -> Result<f32, OxidbError> {
         return Err(OxidbError::VectorDimensionMismatch { dim1: v1.len(), dim2: v2.len() });
     }
 
-    let dot_prod = dot_product(v1, v2)?;
-    let norm_sq_v1 = dot_product(v1, v1)?;
-    let norm_sq_v2 = dot_product(v2, v2)?;
+    let (dot_prod, norm_sq_v1, norm_sq_v2) = vectorize(CosineMomentsKernel { v1, v2 });
 
     // Fast path for normal finite magnitudes; fall back to f64 scaling if
     // intermediate f32 squares overflow to infinity or underflow to zero.
@@ -123,9 +192,22 @@ pub fn euclidean_distance(v1: &[f32], v2: &[f32]) -> Result<f32, OxidbError> {
         return Err(OxidbError::VectorDimensionMismatch { dim1: v1.len(), dim2: v2.len() });
     }
 
-    let sum_sq_diff: f32 = v1.iter().zip(v2.iter()).map(|(a, b)| (a - b).powi(2)).sum();
+    let sum_sq_diff = vectorize(SquaredL2Kernel { v1, v2 });
+    if sum_sq_diff.is_finite() {
+        return Ok(sum_sq_diff.sqrt());
+    }
 
-    Ok(sum_sq_diff.sqrt())
+    // Fall back to f64 accumulation when intermediate f32 squares overflow while
+    // inputs are finite (e.g., large coordinates around 1e20).
+    let sum_sq_f64: f64 = v1
+        .iter()
+        .zip(v2.iter())
+        .map(|(&a, &b)| {
+            let d = f64::from(a) - f64::from(b);
+            d * d
+        })
+        .sum();
+    Ok(sum_sq_f64.sqrt() as f32)
 }
 
 /// Computes similarity scores between `query` and each candidate vector in order.
@@ -250,5 +332,59 @@ mod tests {
             Err(OxidbError::VectorMagnitudeZero) => {} // Or handle as 1.0 or error, depending on definition for empty vectors
             _ => panic!("Expected VectorMagnitudeZero for empty vectors or specific handling"),
         }
+    }
+
+    #[test]
+    fn test_cosine_and_euclidean_simd_wide_with_tail() {
+        // 37 elements exercises multi-chunk SIMD paths (4/8/16 lanes) plus scalar tail.
+        let v1: Vec<f32> = (0..37).map(|i| (i as f32) * 0.25 - 4.0).collect();
+        let v2: Vec<f32> = (0..37).map(|i| ((i * 3 % 11) as f32) * 0.5 - 2.0).collect();
+
+        let ref_dot: f64 = v1.iter().zip(&v2).map(|(&a, &b)| f64::from(a) * f64::from(b)).sum();
+        let ref_n1: f64 = v1.iter().map(|&a| f64::from(a) * f64::from(a)).sum();
+        let ref_n2: f64 = v2.iter().map(|&b| f64::from(b) * f64::from(b)).sum();
+        let ref_cos = (ref_dot / (ref_n1.sqrt() * ref_n2.sqrt())) as f32;
+        let ref_l2: f32 = v1
+            .iter()
+            .zip(&v2)
+            .map(|(&a, &b)| {
+                let d = f64::from(a) - f64::from(b);
+                d * d
+            })
+            .sum::<f64>()
+            .sqrt() as f32;
+
+        assert_relative_eq!(cosine_similarity(&v1, &v2).unwrap(), ref_cos, epsilon = 1e-5);
+        assert_relative_eq!(euclidean_distance(&v1, &v2).unwrap(), ref_l2, epsilon = 1e-5);
+    }
+
+    #[test]
+    fn test_euclidean_distance_edge_cases() {
+        assert_eq!(euclidean_distance(&[], &[]).unwrap(), 0.0);
+        assert!(matches!(
+            euclidean_distance(&[1.0], &[1.0, 2.0]),
+            Err(OxidbError::VectorDimensionMismatch { dim1: 1, dim2: 2 })
+        ));
+        assert_relative_eq!(
+            euclidean_distance(&[0.0, 0.0], &[3.0, 4.0]).unwrap(),
+            5.0,
+            epsilon = 1e-6
+        );
+        // Intermediate f32 squares overflow (~1e40 > f32::MAX), f64 fallback stays finite.
+        let big_a = [1.0e20_f32; 16];
+        let big_b = [0.0_f32; 16];
+        assert_relative_eq!(
+            euclidean_distance(&big_a, &big_b).unwrap(),
+            4.0e20_f32,
+            epsilon = 1e15
+        );
+    }
+
+    #[test]
+    fn test_cosine_similarity_overflow_and_underflow_fallback() {
+        let big = [1.0e20_f32; 17];
+        assert_relative_eq!(cosine_similarity(&big, &big).unwrap(), 1.0, epsilon = 1e-6);
+        let tiny = [1.0e-25_f32; 17];
+        assert_relative_eq!(cosine_similarity(&tiny, &tiny).unwrap(), 1.0, epsilon = 1e-6);
     }
 }

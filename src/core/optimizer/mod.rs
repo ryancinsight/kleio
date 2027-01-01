@@ -249,6 +249,7 @@ impl Optimizer {
                             AstLiteralValue::Decimal(v) => {
                                 crate::core::types::DataType::Decimal(*v)
                             }
+                            AstLiteralValue::Float(v) => crate::core::types::DataType::Float(*v),
                             AstLiteralValue::Vector(_) => {
                                 // Vector literals in WHERE clauses are not yet supported
                                 // Returning a placeholder that evaluates to true (1=1) would be dangerous
@@ -350,6 +351,7 @@ impl Optimizer {
                     AstLiteralValue::Boolean(b) => DataType::Boolean(*b),
                     AstLiteralValue::Null => DataType::Null,
                     AstLiteralValue::Decimal(v) => DataType::Decimal(*v),
+                    AstLiteralValue::Float(v) => DataType::Float(*v),
                     AstLiteralValue::Vector(_) => {
                         return Err(OxidbError::NotImplemented {
                             feature: "Vector literals in WHERE clauses".to_string(),

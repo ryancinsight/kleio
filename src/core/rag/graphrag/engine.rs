@@ -57,10 +57,18 @@ pub trait GraphRAGEngine: Send + Sync {
     async fn clear(&mut self) -> Result<(), OxidbError>;
 }
 
-/// Implementation of the GraphRAG engine
-pub struct GraphRAGEngineImpl {
+/// Implementation of the GraphRAG engine.
+///
+/// Defaults to `dyn EmbeddingModel + Send + Sync` for backwards compatibility
+/// while allowing concrete embedders to monomorphize via
+/// [`GraphRAGEngineImpl::with_embedder`].
+pub struct GraphRAGEngineImpl<
+    E: crate::core::rag::embedder::EmbeddingModel + Send + Sync + ?Sized = dyn crate::core::rag::embedder::EmbeddingModel
+        + Send
+        + Sync,
+> {
     graph_store: Arc<Mutex<Box<dyn GraphStore>>>,
-    embedder: Arc<dyn crate::core::rag::embedder::EmbeddingModel + Send + Sync>,
+    embedder: Arc<E>,
     #[allow(dead_code)]
     config: GraphRAGConfig,
     entities: HashMap<NodeId, KnowledgeNode>,
@@ -74,6 +82,17 @@ impl GraphRAGEngineImpl {
     pub fn new(
         graph_store: Arc<Mutex<Box<dyn GraphStore>>>,
         embedder: Arc<dyn crate::core::rag::embedder::EmbeddingModel + Send + Sync>,
+        config: GraphRAGConfig,
+    ) -> Self {
+        Self::with_embedder(graph_store, embedder, config)
+    }
+}
+
+impl<E: crate::core::rag::embedder::EmbeddingModel + Send + Sync + ?Sized> GraphRAGEngineImpl<E> {
+    /// Create a new GraphRAG engine monomorphized over a concrete or dynamic embedder.
+    pub fn with_embedder(
+        graph_store: Arc<Mutex<Box<dyn GraphStore>>>,
+        embedder: Arc<E>,
         config: GraphRAGConfig,
     ) -> Self {
         Self {
@@ -93,13 +112,24 @@ impl GraphRAGEngineImpl {
 }
 
 #[async_trait]
-impl GraphRAGEngine for GraphRAGEngineImpl {
+impl<E: crate::core::rag::embedder::EmbeddingModel + Send + Sync + ?Sized> GraphRAGEngine
+    for GraphRAGEngineImpl<E>
+{
     async fn query(&self, context: &GraphRAGContext) -> Result<GraphRAGResult, OxidbError> {
+        if context.max_results == 0 {
+            return Ok(GraphRAGResult {
+                documents: Vec::new(),
+                reasoning_paths: Vec::new(),
+                scores: Vec::new(),
+                metadata: HashMap::new(),
+            });
+        }
+
         // Retrieve nodes based on query embedding similarity
         let query_embedding = self.embedder.embed(&context.query).await?;
 
-        // Collect all matching documents with their scores using zero-cost iterator chains
-        let mut matching_docs: Vec<(KnowledgeNode, f64)> = self
+        // Score references first so only the top `max_results` nodes are cloned.
+        let mut matching_docs: Vec<(&KnowledgeNode, f64)> = self
             .entities
             .values()
             .filter_map(|node| {
@@ -111,7 +141,7 @@ impl GraphRAGEngine for GraphRAGEngineImpl {
                         Ok(similarity) => {
                             let similarity_f64 = f64::from(similarity);
                             if similarity_f64 >= context.similarity_threshold {
-                                Some((node.clone(), similarity_f64))
+                                Some((node, similarity_f64))
                             } else {
                                 None
                             }
@@ -122,14 +152,21 @@ impl GraphRAGEngine for GraphRAGEngineImpl {
             })
             .collect();
 
-        // Sort by score descending (NaN goes to the end)
+        // Select top max_results in O(N + k log k) before cloning winners.
+        if context.max_results < matching_docs.len() {
+            matching_docs
+                .select_nth_unstable_by(context.max_results, |a, b| cmp_score_desc(a.1, b.1));
+            matching_docs.truncate(context.max_results);
+        }
         matching_docs.sort_unstable_by(|a, b| cmp_score_desc(a.1, b.1));
 
-        // Take only the top max_results
-        matching_docs.truncate(context.max_results);
-
-        // Separate documents and scores
-        let (documents, scores): (Vec<KnowledgeNode>, Vec<f64>) = matching_docs.into_iter().unzip();
+        // Clone only the surviving top-k nodes.
+        let mut documents = Vec::with_capacity(matching_docs.len());
+        let mut scores = Vec::with_capacity(matching_docs.len());
+        for (node, score) in matching_docs {
+            documents.push(node.clone());
+            scores.push(score);
+        }
 
         Ok(GraphRAGResult {
             documents,
@@ -197,11 +234,11 @@ impl GraphRAGEngine for GraphRAGEngineImpl {
                 "Failed to acquire graph_store lock (possibly poisoned)".to_string(),
             )
         })?;
-        let _edge_id = store.add_edge(source, target, relationship, edge_data)?;
+        let edge_id = store.add_edge(source, target, relationship, edge_data)?;
 
-        // Store knowledge edge
+        // Store knowledge edge with the real edge ID from the graph store
         let edge = KnowledgeEdge {
-            id: 0,
+            id: edge_id,
             source,
             target,
             relationship_type: relationship_type.to_string(),
@@ -315,9 +352,30 @@ impl GraphRAGEngine for GraphRAGEngineImpl {
     }
 }
 
-impl GraphRAGEngineImpl {
+impl<E: crate::core::rag::embedder::EmbeddingModel + Send + Sync + ?Sized> GraphRAGEngineImpl<E> {
+    fn lookup_edge_for_hop(
+        &self,
+        nodes: &[NodeId],
+        hop_index: usize,
+        edge_id: EdgeId,
+    ) -> Option<&KnowledgeEdge> {
+        if let (Some(&src), Some(&dst)) = (nodes.get(hop_index), nodes.get(hop_index + 1)) {
+            if let Some(edge) =
+                self.relationships.get(&(src, dst)).filter(|edge| edge.id == edge_id)
+            {
+                return Some(edge);
+            }
+            if let Some(edge) =
+                self.relationships.get(&(dst, src)).filter(|edge| edge.id == edge_id)
+            {
+                return Some(edge);
+            }
+        }
+        self.relationships.values().find(|r| r.id == edge_id)
+    }
+
     /// Calculate score for a reasoning path based on path length and edge weights
-    fn calculate_path_score(&self, _nodes: &[NodeId], edges: &[EdgeId]) -> f64 {
+    fn calculate_path_score(&self, nodes: &[NodeId], edges: &[EdgeId]) -> f64 {
         if edges.is_empty() {
             return 1.0;
         }
@@ -327,11 +385,8 @@ impl GraphRAGEngineImpl {
         let mut total_weight = 0.0;
         let mut valid_edges = 0;
 
-        for edge_id in edges {
-            // Find the relationship with this edge ID
-            if let Some((_key, relationship)) =
-                self.relationships.iter().find(|(_k, r)| &r.id == edge_id)
-            {
+        for (i, &edge_id) in edges.iter().enumerate() {
+            if let Some(relationship) = self.lookup_edge_for_hop(nodes, i, edge_id) {
                 total_weight += relationship.weight;
                 valid_edges += 1;
             }
@@ -361,10 +416,7 @@ impl GraphRAGEngineImpl {
                 description.push_str(" → ");
             }
 
-            // Find the relationship for this edge ID
-            if let Some((_key, relationship)) =
-                self.relationships.iter().find(|(_k, r)| r.id == edge_id)
-            {
+            if let Some(relationship) = self.lookup_edge_for_hop(nodes, i, edge_id) {
                 let source_name = self
                     .entities
                     .get(&relationship.source)

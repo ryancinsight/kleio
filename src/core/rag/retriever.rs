@@ -2,16 +2,8 @@
 
 use super::document::{Document, Embedding};
 use crate::core::common::OxidbError;
-use crate::core::vector::similarity::{cosine_similarity, dot_product};
+pub use crate::core::vector::similarity::SimilarityMetric;
 use async_trait::async_trait; // Assuming these are pub
-
-/// Defines the type of similarity metric to use for retrieval.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SimilarityMetric {
-    Cosine,
-    DotProduct,
-    // Euclidean, // Example for future extension
-}
 
 /// Trait for retrieving relevant documents based on a query embedding.
 #[async_trait]
@@ -57,36 +49,32 @@ impl Retriever for InMemoryRetriever {
             return Ok(Vec::new());
         }
 
-        let mut scored_documents: Vec<(f32, &Document)> = Vec::new();
+        let mut scored_documents: Vec<(f32, &Document)> = Vec::with_capacity(self.documents.len());
 
         for doc in &self.documents {
             if let Some(doc_embedding) = &doc.embedding {
-                let score = match metric {
-                    SimilarityMetric::Cosine => {
-                        cosine_similarity(query_embedding.as_slice(), doc_embedding.as_slice())?
-                    }
-                    SimilarityMetric::DotProduct => {
-                        dot_product(query_embedding.as_slice(), doc_embedding.as_slice())?
-                    }
-                };
+                let score =
+                    metric.calculate(query_embedding.as_slice(), doc_embedding.as_slice())?;
                 scored_documents.push((score, doc));
             }
         }
 
-        // Sort by score. For cosine and dot product, higher is better.
-        // If adding Euclidean, lower would be better, so sorting logic would need adjustment.
-        scored_documents.sort_by(|a, b| match (a.0.is_nan(), b.0.is_nan()) {
-            (true, true) => std::cmp::Ordering::Equal,
-            (true, false) => std::cmp::Ordering::Greater,
-            (false, true) => std::cmp::Ordering::Less,
-            (false, false) => b.0.total_cmp(&a.0),
-        });
+        let cmp_desc =
+            |a: &(f32, &Document), b: &(f32, &Document)| match (a.0.is_nan(), b.0.is_nan()) {
+                (true, true) => std::cmp::Ordering::Equal,
+                (true, false) => std::cmp::Ordering::Greater,
+                (false, true) => std::cmp::Ordering::Less,
+                (false, false) => b.0.total_cmp(&a.0),
+            };
 
-        Ok(scored_documents
-            .into_iter()
-            .take(top_k)
-            .map(|(_, doc)| doc.clone()) // Clone the document to return owned instances
-            .collect())
+        // Select top_k in O(N + k log k) before cloning only the winning documents.
+        if top_k < scored_documents.len() {
+            scored_documents.select_nth_unstable_by(top_k, cmp_desc);
+            scored_documents.truncate(top_k);
+        }
+        scored_documents.sort_unstable_by(cmp_desc);
+
+        Ok(scored_documents.into_iter().map(|(_, doc)| doc.clone()).collect())
     }
 }
 
@@ -95,6 +83,7 @@ mod tests {
     use super::*;
     use crate::core::rag::document::Embedding; // Ensure Embedding is in scope
     use crate::core::rag::embedder::{EmbeddingModel, MockEmbeddingModel}; // For generating embeddings
+    use crate::core::vector::similarity::cosine_similarity;
     use eunomia::assert_relative_eq;
 
     async fn setup_retriever() -> InMemoryRetriever {

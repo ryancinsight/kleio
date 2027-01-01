@@ -73,8 +73,64 @@ pub enum DataType {
 
 /// An `f64` with a total order: every NaN equals every other and follows all
 /// numbers, and the two zeros are equal. Equality and hashing agree with it.
-#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+///
+/// Finite values serialize as ordinary JSON numbers so existing on-disk files
+/// remain byte-for-byte compatible; non-finite values serialize as canonical
+/// `"NaN"`, `"Infinity"`, and `"-Infinity"` strings so they round-trip instead
+/// of degenerating to JSON `null`.
+#[derive(Debug, Clone, Copy)]
 pub struct OrderedFloat(pub f64);
+
+impl Serialize for OrderedFloat {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        if self.0.is_finite() {
+            serializer.serialize_f64(self.0)
+        } else if self.0.is_nan() {
+            serializer.serialize_str("NaN")
+        } else if self.0.is_sign_positive() {
+            serializer.serialize_str("Infinity")
+        } else {
+            serializer.serialize_str("-Infinity")
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for OrderedFloat {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct OrderedFloatVisitor;
+
+        impl serde::de::Visitor<'_> for OrderedFloatVisitor {
+            type Value = OrderedFloat;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a finite f64 or \"NaN\"/\"Infinity\"/\"-Infinity\"")
+            }
+
+            fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                Ok(OrderedFloat(v))
+            }
+
+            fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                Ok(OrderedFloat(v as f64))
+            }
+
+            fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                Ok(OrderedFloat(v as f64))
+            }
+
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                match v {
+                    "NaN" => Ok(OrderedFloat(f64::NAN)),
+                    "Infinity" => Ok(OrderedFloat(f64::INFINITY)),
+                    "-Infinity" => Ok(OrderedFloat(f64::NEG_INFINITY)),
+                    other => Err(E::invalid_value(serde::de::Unexpected::Str(other), &self)),
+                }
+            }
+        }
+
+        deserializer.deserialize_any(OrderedFloatVisitor)
+    }
+}
 
 impl Ord for OrderedFloat {
     fn cmp(&self, other: &Self) -> std::cmp::Ordering {

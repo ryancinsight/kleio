@@ -7,6 +7,8 @@ pub enum AstLiteralValue {
     Vector(Vec<AstLiteralValue>), // Represents a list of literals, e.g., [1.0, 2.0, 3.0]
     /// Schema-bound exact DECIMAL; tokenizer always emits Number lexemes.
     Decimal(crate::core::common::types::Decimal),
+    /// Bound or re-materialized FLOAT preserving NaN, infinities, and exact IEEE bits.
+    Float(crate::core::types::OrderedFloat),
 }
 
 #[derive(Debug, PartialEq, Clone)]

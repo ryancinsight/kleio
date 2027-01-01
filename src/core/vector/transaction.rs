@@ -143,16 +143,24 @@ impl TransactionStateMap {
     }
 }
 
-pub struct VectorTransactionManager {
+pub struct VectorTransactionManager<S: VectorStore + Send = Box<dyn VectorStore + Send>> {
     next_tx_id: Arc<Mutex<TransactionId>>,
     active_transactions: Arc<Mutex<TransactionStateMap>>,
-    store: Arc<Mutex<Box<dyn VectorStore + Send>>>,
+    store: Arc<Mutex<S>>,
 }
 
-impl VectorTransactionManager {
-    /// Create a new transaction manager
+impl VectorTransactionManager<Box<dyn VectorStore + Send>> {
+    /// Create a new transaction manager over a boxed dynamic vector store.
     #[must_use]
     pub fn new(store: Box<dyn VectorStore + Send>) -> Self {
+        Self::with_store(store)
+    }
+}
+
+impl<S: VectorStore + Send> VectorTransactionManager<S> {
+    /// Create a new monomorphized transaction manager over a concrete vector store.
+    #[must_use]
+    pub fn with_store(store: S) -> Self {
         Self {
             next_tx_id: Arc::new(Mutex::new(1)),
             active_transactions: Arc::new(Mutex::new(TransactionStateMap {

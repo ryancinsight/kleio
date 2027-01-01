@@ -1,0 +1,572 @@
+//! Integration tests for issues #91, #128, #133, and monomorphized vector/RAG paths.
+
+use kleio::core::common::types::ColumnType;
+use kleio::core::graph::InMemoryGraphStore;
+use kleio::core::query::commands::{
+    Command, ConditionValue, SelectColumnSpec, SqlAssignment, SqlConditionTree, SqlSimpleCondition,
+};
+use kleio::core::query::executor::processors::CommandProcessor;
+use kleio::core::query::executor::QueryExecutor;
+use kleio::core::rag::document::Document;
+use kleio::core::rag::embedder::SemanticEmbedder;
+use kleio::core::rag::graphrag::{
+    GraphRAGConfig, GraphRAGContext, GraphRAGEngine, GraphRAGEngineImpl,
+};
+use kleio::core::rag::hybrid::HybridRAGEngineBuilder;
+use kleio::core::rag::retriever::{InMemoryRetriever, Retriever, SimilarityMetric};
+use kleio::core::storage::engine::implementations::file_storage::SimpleFileKvStore;
+use kleio::core::types::schema::ColumnDef;
+use kleio::core::types::{DataType, VectorData};
+use kleio::core::vector::storage::{InMemoryVectorStore, VectorEntry, VectorStore};
+use kleio::core::vector::transaction::VectorTransactionManager;
+use kleio::core::wal::{LogManager, WalWriter, WalWriterConfig};
+use kleio::{Connection, QueryResult, Value};
+use std::sync::{Arc, Mutex};
+
+fn data_rows(res: QueryResult) -> Vec<Vec<Value>> {
+    match res {
+        QueryResult::Data(data) => data.rows.into_iter().map(|r| r.values).collect(),
+        other => panic!("expected Data, got {other:?}"),
+    }
+}
+
+// ============================================================================
+// Issue #133: SQL text negative numbers and doubled quotes
+// ============================================================================
+
+#[test]
+fn issue_133_negative_numbers_and_doubled_quotes_legacy_and_transactional() {
+    let dir = tempfile::tempdir().unwrap();
+    let cases: Vec<(&str, Connection)> = vec![
+        ("legacy", Connection::open_in_memory().unwrap()),
+        ("transactional_v1", Connection::open_transactional(dir.path().join("v1")).unwrap()),
+        ("sql_v4", Connection::open_sql_transactional(dir.path().join("v4")).unwrap()),
+    ];
+
+    for (label, mut db) in cases {
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER, s TEXT)").unwrap();
+
+        // VALUES with negative numbers and doubled quotes
+        db.execute("INSERT INTO t VALUES (-1, -1, 'it''s')").unwrap();
+        db.execute("INSERT INTO t VALUES (-9223372036854775808, -9223372036854775808, 'a''b''c')")
+            .unwrap();
+        db.execute("INSERT INTO t VALUES (3, 0, '''')").unwrap();
+
+        // Compare against bound-parameter equivalents
+        db.execute_with_params(
+            "INSERT INTO t VALUES (?, ?, ?)",
+            &[Value::Integer(4), Value::Integer(-1), Value::Text("it's".into())],
+        )
+        .unwrap();
+
+        // Primary-key WHERE works in all profiles (including v1).
+        let pk_neg = data_rows(db.query("SELECT id, n, s FROM t WHERE id = -1").unwrap());
+        assert_eq!(
+            pk_neg,
+            vec![vec![Value::Integer(-1), Value::Integer(-1), Value::Text("it's".into())]],
+            "{label}: negative PK literal must match"
+        );
+
+        let min_row =
+            data_rows(db.query("SELECT id, n, s FROM t WHERE id = -9223372036854775808").unwrap());
+        assert_eq!(
+            min_row,
+            vec![vec![
+                Value::Integer(i64::MIN),
+                Value::Integer(i64::MIN),
+                Value::Text("a'b'c".into()),
+            ]],
+            "{label}: i64::MIN literal must round-trip cleanly"
+        );
+
+        let single_quote_row = data_rows(db.query("SELECT id, s FROM t WHERE id = 3").unwrap());
+        assert_eq!(
+            single_quote_row,
+            vec![vec![Value::Integer(3), Value::Text("'".into())]],
+            "{label}: doubled quote alone must yield single quote"
+        );
+
+        // UPDATE SET and WHERE with negative numbers and doubled quotes
+        db.execute("UPDATE t SET n = -42, s = 'can''t' WHERE id = -1").unwrap();
+        let updated = data_rows(db.query("SELECT n, s FROM t WHERE id = -1").unwrap());
+        assert_eq!(
+            updated,
+            vec![vec![Value::Integer(-42), Value::Text("can't".into())]],
+            "{label}: UPDATE SET/WHERE with negative number and doubled quote"
+        );
+
+        // Non-PK WHERE predicates (supported by legacy and v4 profiles)
+        if label != "transactional_v1" {
+            let matched_n = data_rows(db.query("SELECT id, n, s FROM t WHERE n = -1").unwrap());
+            assert_eq!(
+                matched_n,
+                vec![vec![Value::Integer(4), Value::Integer(-1), Value::Text("it's".into())]],
+                "{label}: non-PK negative integer WHERE must match bound row"
+            );
+            let matched_s = data_rows(db.query("SELECT id, s FROM t WHERE s = 'can''t'").unwrap());
+            assert_eq!(
+                matched_s,
+                vec![vec![Value::Integer(-1), Value::Text("can't".into())]],
+                "{label}: non-PK doubled-quote WHERE must match updated row"
+            );
+        }
+
+        // Unterminated strings remain errors
+        assert!(db.execute("INSERT INTO t VALUES (99, 1, 'unterminated)").is_err(), "{label}");
+        assert!(db.execute("INSERT INTO t VALUES (99, 1, 'unterminated'')").is_err(), "{label}");
+    }
+}
+
+#[test]
+fn issue_133_below_i64_min_is_rejected_not_wrapped() {
+    let mut legacy = Connection::open_in_memory().unwrap();
+    legacy.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)").unwrap();
+    assert!(legacy.execute("INSERT INTO t VALUES (1, -9223372036854775809)").is_err());
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut tx = Connection::open_transactional(dir.path().join("v1")).unwrap();
+    tx.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER)").unwrap();
+    assert!(tx.execute("INSERT INTO t VALUES (1, -9223372036854775809)").is_err());
+}
+
+// ============================================================================
+// Issue #128: FLOAT NaN/Infinity storage round-trip & integer/float comparisons
+// ============================================================================
+
+#[test]
+fn issue_128_float_nan_infinity_round_trip_and_comparisons() {
+    let dir = tempfile::tempdir().unwrap();
+    let legacy_path = dir.path().join("float_legacy.db");
+    {
+        let mut db = Connection::open(&legacy_path).unwrap();
+        db.execute("CREATE TABLE floats (id INTEGER PRIMARY KEY, x FLOAT)").unwrap();
+        let seed: &[(i64, f64)] = &[
+            (1, f64::NEG_INFINITY),
+            (2, -0.0),
+            (3, 0.0),
+            (4, 1.5),
+            (5, 2.0),
+            (6, 9_007_199_254_740_992.0), // 2^53
+            (7, f64::INFINITY),
+            (8, f64::NAN),
+        ];
+        for &(id, x) in seed {
+            db.execute_with_params(
+                "INSERT INTO floats VALUES (?, ?)",
+                &[Value::Integer(id), Value::Float(x)],
+            )
+            .unwrap();
+        }
+    }
+
+    // Reopen from disk to prove on-disk JSON round-trip of NaN and +/-Infinity.
+    let mut db = Connection::open(&legacy_path).unwrap();
+    let all = data_rows(db.query("SELECT id, x FROM floats").unwrap());
+    assert_eq!(all.len(), 8);
+    let nan_row = all.iter().find(|r| r[0] == Value::Integer(8)).unwrap();
+    assert!(matches!(nan_row[1], Value::Float(v) if v.is_nan()));
+    let pos_inf = all.iter().find(|r| r[0] == Value::Integer(7)).unwrap();
+    assert_eq!(pos_inf[1], Value::Float(f64::INFINITY));
+    let neg_inf = all.iter().find(|r| r[0] == Value::Integer(1)).unwrap();
+    assert_eq!(neg_inf[1], Value::Float(f64::NEG_INFINITY));
+
+    let query_ids = |db: &mut Connection, sql: &str| -> Vec<i64> {
+        let mut ids: Vec<i64> = data_rows(db.query(sql).unwrap())
+            .into_iter()
+            .map(|r| match r[0] {
+                Value::Integer(id) => id,
+                _ => panic!("expected integer id"),
+            })
+            .collect();
+        ids.sort_unstable();
+        ids
+    };
+
+    // Whole-number comparisons over INTEGER and FLOAT literals (including both zeros)
+    assert_eq!(query_ids(&mut db, "SELECT id FROM floats WHERE x = 0"), vec![2, 3]);
+    assert_eq!(query_ids(&mut db, "SELECT id FROM floats WHERE x = 0.0"), vec![2, 3]);
+    assert_eq!(query_ids(&mut db, "SELECT id FROM floats WHERE x = -0.0"), vec![2, 3]);
+    assert_eq!(query_ids(&mut db, "SELECT id FROM floats WHERE x = 2"), vec![5]);
+    assert_eq!(query_ids(&mut db, "SELECT id FROM floats WHERE x = 2.0"), vec![5]);
+    assert_eq!(query_ids(&mut db, "SELECT id FROM floats WHERE x = 1.5"), vec![4]);
+    assert_eq!(query_ids(&mut db, "SELECT id FROM floats WHERE x < 2"), vec![1, 2, 3, 4]);
+    assert_eq!(query_ids(&mut db, "SELECT id FROM floats WHERE x <= 2"), vec![1, 2, 3, 4, 5]);
+    assert_eq!(query_ids(&mut db, "SELECT id FROM floats WHERE x > 2"), vec![6, 7, 8]);
+    assert_eq!(query_ids(&mut db, "SELECT id FROM floats WHERE x >= 2"), vec![5, 6, 7, 8]);
+    assert_eq!(query_ids(&mut db, "SELECT id FROM floats WHERE x != 2"), vec![1, 2, 3, 4, 6, 7, 8]);
+
+    // Precision above 2^53: 2^53 + 1 must NOT equal Float(2^53), and Float(2^53) < 2^53 + 1.
+    let two_pow_53_plus_1: i64 = (1i64 << 53) + 1;
+    let eq_above = data_rows(
+        db.execute_with_params(
+            "SELECT id FROM floats WHERE x = ?",
+            &[Value::Integer(two_pow_53_plus_1)],
+        )
+        .unwrap(),
+    );
+    assert!(eq_above.is_empty(), "2^53 + 1 must not equal Float(2^53)");
+
+    let lt_above: Vec<i64> = {
+        let mut v: Vec<i64> = data_rows(
+            db.execute_with_params(
+                "SELECT id FROM floats WHERE x < ?",
+                &[Value::Integer(two_pow_53_plus_1)],
+            )
+            .unwrap(),
+        )
+        .into_iter()
+        .map(|r| match r[0] {
+            Value::Integer(id) => id,
+            _ => panic!("expected id"),
+        })
+        .collect();
+        v.sort_unstable();
+        v
+    };
+    assert_eq!(lt_above, vec![1, 2, 3, 4, 5, 6]);
+}
+
+#[test]
+fn issue_128_v4_sql_float_comparisons_with_decimal_and_integer_literals() {
+    let dir = tempfile::tempdir().unwrap();
+    let v4_path = dir.path().join("float_v4");
+    {
+        let mut db = Connection::open_sql_transactional(&v4_path).unwrap();
+        db.execute("CREATE TABLE floats (id INTEGER PRIMARY KEY, x FLOAT)").unwrap();
+        for (id, x) in [
+            (1, f64::NEG_INFINITY),
+            (2, -0.0),
+            (3, 0.0),
+            (4, 1.5),
+            (5, 2.0),
+            (6, 9_007_199_254_740_992.0),
+            (7, f64::INFINITY),
+            (8, f64::NAN),
+        ] {
+            db.execute_with_params(
+                "INSERT INTO floats VALUES (?, ?)",
+                &[Value::Integer(id), Value::Float(x)],
+            )
+            .unwrap();
+        }
+    }
+
+    // Reopen v4 from disk to verify NaN and +/-Infinity survive persistence.
+    let mut db = Connection::open_sql_transactional(&v4_path).unwrap();
+    assert_eq!(
+        data_rows(db.query("SELECT id FROM floats WHERE x = 0.0 ORDER BY id").unwrap()),
+        vec![vec![Value::Integer(2)], vec![Value::Integer(3)]]
+    );
+    assert_eq!(
+        data_rows(db.query("SELECT id FROM floats WHERE x = 2 ORDER BY id").unwrap()),
+        vec![vec![Value::Integer(5)]]
+    );
+    assert_eq!(
+        data_rows(db.query("SELECT id FROM floats WHERE x = 1.5 ORDER BY id").unwrap()),
+        vec![vec![Value::Integer(4)]]
+    );
+    // 2^53 + 1 written as a decimal literal must stay strictly greater than Float(2^53).
+    assert_eq!(
+        data_rows(
+            db.query("SELECT id FROM floats WHERE x = 9007199254740993.0 ORDER BY id").unwrap()
+        ),
+        Vec::<Vec<Value>>::new()
+    );
+    assert_eq!(
+        data_rows(
+            db.query("SELECT id FROM floats WHERE x < 9007199254740993.0 ORDER BY id").unwrap()
+        )
+        .len(),
+        6
+    );
+    // Parameterized comparisons against NaN and +/-Infinity in v4 SQL
+    assert_eq!(
+        data_rows(
+            db.execute_with_params(
+                "SELECT id FROM floats WHERE x = ? ORDER BY id",
+                &[Value::Float(f64::NAN)],
+            )
+            .unwrap(),
+        ),
+        vec![vec![Value::Integer(8)]]
+    );
+    assert_eq!(
+        data_rows(
+            db.execute_with_params(
+                "SELECT id FROM floats WHERE x > ? ORDER BY id",
+                &[Value::Float(f64::INFINITY)],
+            )
+            .unwrap(),
+        ),
+        vec![vec![Value::Integer(8)]]
+    );
+    assert_eq!(
+        data_rows(
+            db.execute_with_params(
+                "SELECT id FROM floats WHERE x = ? ORDER BY id",
+                &[Value::Float(f64::NEG_INFINITY)],
+            )
+            .unwrap(),
+        ),
+        vec![vec![Value::Integer(1)]]
+    );
+}
+
+// ============================================================================
+// Issue #91: Reject malformed direct SQL predicate commands before tx / WAL
+// ============================================================================
+
+#[test]
+fn issue_91_malformed_direct_predicates_rejected_before_tx_and_wal() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("pred91.db");
+    let logical_wal_path = dir.path().join("pred91_logical.wal");
+
+    let store = SimpleFileKvStore::new(&db_path).unwrap();
+    let wal_writer = WalWriter::new(logical_wal_path.clone(), WalWriterConfig::default());
+    let log_manager = Arc::new(LogManager::new());
+    let mut executor =
+        QueryExecutor::new(store, dir.path().to_path_buf(), wal_writer, log_manager).unwrap();
+
+    executor
+        .execute_command(Command::CreateTable {
+            table_name: "items".into(),
+            columns: vec![
+                ColumnDef {
+                    name: "id".into(),
+                    data_type: ColumnType::Integer,
+                    is_primary_key: true,
+                    is_unique: true,
+                    is_nullable: false,
+                    is_auto_increment: false,
+                    default_expr: None,
+                    check_expr: None,
+                    sequence: None,
+                },
+                ColumnDef {
+                    name: "val".into(),
+                    data_type: ColumnType::Integer,
+                    is_primary_key: false,
+                    is_unique: false,
+                    is_nullable: true,
+                    is_auto_increment: false,
+                    default_expr: None,
+                    check_expr: None,
+                    sequence: None,
+                },
+            ],
+            if_not_exists: false,
+        })
+        .unwrap();
+
+    let malformed_conditions = vec![
+        SqlConditionTree::Comparison(SqlSimpleCondition {
+            column: "val".into(),
+            operator: "IS NULL".into(),
+            value: ConditionValue::Literal(DataType::Integer(7)),
+        }),
+        SqlConditionTree::Comparison(SqlSimpleCondition {
+            column: "val".into(),
+            operator: "IS NOT NULL".into(),
+            value: ConditionValue::Column("id".into()),
+        }),
+        SqlConditionTree::Comparison(SqlSimpleCondition {
+            column: "val".into(),
+            operator: "BOGUS_OP".into(),
+            value: ConditionValue::Literal(DataType::Integer(1)),
+        }),
+        SqlConditionTree::And(
+            Box::new(SqlConditionTree::Comparison(SqlSimpleCondition {
+                column: "id".into(),
+                operator: "=".into(),
+                value: ConditionValue::Literal(DataType::Integer(1)),
+            })),
+            Box::new(SqlConditionTree::Not(Box::new(SqlConditionTree::Comparison(
+                SqlSimpleCondition {
+                    column: "val".into(),
+                    operator: "IS NULL".into(),
+                    value: ConditionValue::Literal(DataType::String("nope".into())),
+                },
+            )))),
+        ),
+    ];
+
+    let physical_wal_path = db_path.with_extension("db.wal");
+    let wal_lens = || {
+        (
+            std::fs::metadata(&logical_wal_path).map(|m| m.len()).unwrap_or(0),
+            std::fs::metadata(&physical_wal_path).map(|m| m.len()).unwrap_or(0),
+        )
+    };
+
+    // Check against BOTH empty table and populated table, across BOTH entry points.
+    for populated in [false, true] {
+        if populated {
+            let mut batch = kleio::core::query::row_batch::RowBatch::new();
+            batch.push_row([DataType::Integer(1), DataType::Integer(10)]);
+            executor
+                .execute_command(Command::SqlInsert {
+                    table_name: "items".into(),
+                    columns: None,
+                    values: batch,
+                })
+                .unwrap();
+        }
+
+        let wal_before = wal_lens();
+        for cond in &malformed_conditions {
+            let cmds = vec![
+                Command::Select {
+                    columns: SelectColumnSpec::All,
+                    source: "items".into(),
+                    condition: Some(cond.clone()),
+                    order_by: None,
+                    limit: None,
+                },
+                Command::Update {
+                    source: "items".into(),
+                    assignments: vec![SqlAssignment {
+                        column: "val".into(),
+                        value: DataType::Integer(99),
+                    }],
+                    condition: Some(cond.clone()),
+                },
+                Command::SqlDelete { table_name: "items".into(), condition: Some(cond.clone()) },
+            ];
+
+            for cmd in cmds {
+                assert!(
+                    executor.execute_command(cmd.clone()).is_err(),
+                    "execute_command must reject malformed predicate (populated={populated}): {cmd:?}"
+                );
+                assert!(
+                    cmd.process(&mut executor).is_err(),
+                    "CommandProcessor::process must reject malformed predicate (populated={populated}): {cmd:?}"
+                );
+                assert_eq!(
+                    wal_lens(),
+                    wal_before,
+                    "malformed predicate must not append to WAL (populated={populated})"
+                );
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Monomorphization & RAG / Vector completeness
+// ============================================================================
+
+#[test]
+fn monomorphized_vector_tx_manager_and_rag_stack() {
+    // 1. Concrete VectorTransactionManager<InMemoryVectorStore> (no Box<dyn VectorStore>)
+    let tx_mgr: VectorTransactionManager<InMemoryVectorStore> =
+        VectorTransactionManager::with_store(InMemoryVectorStore::new());
+    let tx1 = tx_mgr.begin_transaction().unwrap();
+    tx_mgr
+        .transactional_store(
+            tx1,
+            VectorEntry::new("v1".into(), VectorData::new(3, vec![1.0, 0.0, 0.0]).unwrap()),
+        )
+        .unwrap();
+    tx_mgr.commit_transaction(tx1).unwrap();
+
+    let tx2 = tx_mgr.begin_transaction().unwrap();
+    tx_mgr
+        .transactional_store(
+            tx2,
+            VectorEntry::new("v2".into(), VectorData::new(3, vec![0.0, 1.0, 0.0]).unwrap()),
+        )
+        .unwrap();
+    tx_mgr.rollback_transaction(tx2).unwrap();
+    assert_eq!(tx_mgr.active_transaction_count().unwrap(), 0);
+
+    // Confirm Box<dyn VectorStore> blanket impl works too
+    let mut boxed: Box<dyn VectorStore> = Box::new(InMemoryVectorStore::new());
+    boxed
+        .store(VectorEntry::new("b1".into(), VectorData::new(2, vec![1.0, 2.0]).unwrap()))
+        .unwrap();
+    assert!(boxed.exists("b1").unwrap());
+
+    // 2. Concrete monomorphized GraphRAGEngineImpl<SemanticEmbedder>, InMemoryRetriever (Euclidean),
+    //    and HybridRAGEngine<SemanticEmbedder, InMemoryRetriever, GraphRAGEngineImpl<SemanticEmbedder>>
+    moirai_executor::block_on(async {
+        use kleio::core::rag::document::Embedding;
+
+        let embedder = Arc::new(SemanticEmbedder::new(64));
+        let mut far = vec![0.0; 64];
+        far[0] = 10.0;
+        let mut closest = vec![0.0; 64];
+        closest[0] = 1.0;
+        closest[1] = 1.0;
+        let mut mid = vec![0.0; 64];
+        mid[0] = 3.0;
+        mid[1] = 1.0;
+        let docs = vec![
+            Document::new("d1".into(), "far".into()).with_embedding(Embedding::from(far)),
+            Document::new("d2".into(), "closest".into()).with_embedding(Embedding::from(closest)),
+            Document::new("d3".into(), "mid".into()).with_embedding(Embedding::from(mid)),
+        ];
+        let retriever = Arc::new(InMemoryRetriever::new(docs));
+        let mut q_vec = vec![0.0; 64];
+        q_vec[0] = 1.0;
+        q_vec[1] = 1.1;
+        let q = Embedding::from(q_vec);
+        let l2_hits = retriever.retrieve(&q, 2, SimilarityMetric::Euclidean).await.unwrap();
+        assert_eq!(l2_hits.len(), 2);
+        assert_eq!(l2_hits[0].id, "d2");
+        assert_eq!(l2_hits[1].id, "d3");
+
+        let mut graph_engine = GraphRAGEngineImpl::with_embedder(
+            Arc::new(Mutex::new(Box::new(InMemoryGraphStore::new()))),
+            embedder.clone(),
+            GraphRAGConfig::default(),
+        );
+        let n1 = graph_engine
+            .add_document(&Document::new("g1".into(), "alpha node".into()))
+            .await
+            .unwrap();
+        let n2 = graph_engine
+            .add_document(&Document::new("g2".into(), "beta node".into()))
+            .await
+            .unwrap();
+        let n3 = graph_engine
+            .add_document(&Document::new("g3".into(), "gamma node".into()))
+            .await
+            .unwrap();
+        graph_engine.add_relationship(n1, n2, "LINKS", 0.9).await.unwrap();
+        graph_engine.add_relationship(n2, n3, "FOLLOWS", 0.5).await.unwrap();
+
+        let paths = graph_engine.get_reasoning_paths(n1, n3, 3).await.unwrap();
+        assert_eq!(paths.len(), 1);
+        assert!(paths[0].description.contains("alpha node --[LINKS]--> beta node"));
+        assert!(paths[0].description.contains("beta node --[FOLLOWS]--> gamma node"));
+        // Real average weight = (0.9 + 0.5)/2 = 0.7; length penalty = 1/sqrt(2)
+        let expected_score = 0.7 / 2.0_f64.sqrt();
+        assert!((paths[0].score - expected_score).abs() < 1e-6);
+
+        let top_graph = graph_engine
+            .query(&GraphRAGContext {
+                query: "alpha node".into(),
+                max_results: 1,
+                similarity_threshold: -1.0,
+                max_depth: 2,
+                parameters: Default::default(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(top_graph.documents.len(), 1);
+
+        // Fully monomorphized HybridRAGEngine via builder (no dyn Retriever / dyn GraphRAGEngine)
+        let hybrid = HybridRAGEngineBuilder::new()
+            .with_vector_retriever(retriever)
+            .with_graph_engine(Arc::new(graph_engine))
+            .with_embedding_model(embedder)
+            .with_vector_weight(0.6)
+            .build()
+            .unwrap();
+
+        let results = hybrid.query("vector similarity", None).await.unwrap();
+        assert!(!results.is_empty());
+    });
+}

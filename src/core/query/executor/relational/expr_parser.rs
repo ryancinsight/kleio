@@ -250,6 +250,11 @@ impl Cursor<'_> {
     fn parse_unary(&mut self, depth: usize) -> Result<ScalarExpr, OxidbError> {
         check_depth(depth)?;
         if self.eat_tok(&Tok::Minus) {
+            if matches!(self.peek().map(|l| &l.tok), Some(Tok::Num(raw)) if raw == "9223372036854775808")
+            {
+                self.pos += 1;
+                return Ok(ScalarExpr::Int(i64::MIN));
+            }
             return Ok(ScalarExpr::Unary {
                 op: UnOp::Neg,
                 expr: Box::new(self.parse_unary(depth + 1)?),

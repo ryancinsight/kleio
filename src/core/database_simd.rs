@@ -141,19 +141,23 @@ impl<T> std::ops::Index<usize> for BulkSimilarityResults<T> {
     }
 }
 
-/// Parallel bulk processing using iterator patterns
-/// Processes multiple similarity comparisons in parallel
+/// Parallel bulk processing using Moirai's adaptive data-parallel runtime over
+/// the shared `hermes-simd` cosine kernel.
 pub fn bulk_similarity_search<T: DatabaseValue>(
     queries: &[Vec<f32>],
     database: &VectorIndex<T>,
     k: usize,
 ) -> Result<BulkSimilarityResults<T>, VectorError> {
+    use moirai_parallel::ParallelSlice;
+
+    let batches: Vec<Result<Vec<SimilarityResult<T>>, VectorError>> =
+        queries.par().map_collect(|query| similarity_search(query, database, k));
     let per_query = k.min(database.vectors().len());
     let mut entries = Vec::with_capacity(queries.len().checked_mul(per_query).unwrap_or(0));
     let mut offsets = Vec::with_capacity(queries.len() + 1);
     offsets.push(0);
-    for query in queries {
-        entries.extend(similarity_search(query, database, k)?);
+    for batch in batches {
+        entries.extend(batch?);
         offsets.push(entries.len());
     }
     Ok(BulkSimilarityResults { entries, offsets })

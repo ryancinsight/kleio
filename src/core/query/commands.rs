@@ -133,6 +133,43 @@ pub enum Command {
     },
 }
 
+impl SqlConditionTree {
+    /// Validate predicate operator and NULL-test operand shapes up front so
+    /// malformed direct commands fail before starting transactions or scanning
+    /// empty tables.
+    pub(crate) fn validate_shape(&self) -> Result<(), crate::core::common::OxidbError> {
+        match self {
+            Self::Comparison(cond) => match cond.operator.as_str() {
+                "IS NULL" | "IS NOT NULL" => {
+                    if !matches!(cond.value, ConditionValue::Literal(DataType::Null)) {
+                        return Err(crate::core::common::OxidbError::InvalidInput {
+                            message: format!(
+                                "{} predicate requires a literal NULL operand",
+                                cond.operator
+                            ),
+                        });
+                    }
+                    Ok(())
+                }
+                "=" | "!=" | "<>" | "<" | ">" | "<=" | ">=" | "<=>" => Ok(()),
+                other => Err(crate::core::common::OxidbError::NotImplemented {
+                    feature: format!("Operator '{other}' not implemented in CompareOp."),
+                }),
+            },
+            Self::And(left, right) | Self::Or(left, right) => {
+                left.validate_shape()?;
+                right.validate_shape()
+            }
+            Self::Not(inner) => inner.validate_shape(),
+            Self::InList { .. }
+            | Self::Between { .. }
+            | Self::Like { .. }
+            | Self::IsDistinctFrom { .. }
+            | Self::BooleanLiteral(_) => Ok(()),
+        }
+    }
+}
+
 impl Command {
     /// This command representation carries order and limit for compatibility,
     /// Only the explicitly admitted Decimal profile supports a bounded ORDER BY.
@@ -145,6 +182,12 @@ impl Command {
             return Err(crate::core::common::OxidbError::NotImplemented {
                 feature: "SELECT ORDER BY/LIMIT execution".into(),
             });
+        }
+        match self {
+            Self::Select { condition: Some(cond), .. }
+            | Self::Update { condition: Some(cond), .. }
+            | Self::SqlDelete { condition: Some(cond), .. } => cond.validate_shape()?,
+            _ => {}
         }
         Ok(())
     }

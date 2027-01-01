@@ -329,7 +329,7 @@ pub fn translate_datatype_to_ast_literal(
         DataType::String(s) => Ok(ast::AstLiteralValue::String(s.clone())),
         DataType::Integer(i) => Ok(ast::AstLiteralValue::Number(i.to_string())),
         DataType::Decimal(value)=>Ok(ast::AstLiteralValue::Decimal(*value)),
-        DataType::Float(f) => Ok(ast::AstLiteralValue::Number(f.0.to_string())),
+        DataType::Float(f) => Ok(ast::AstLiteralValue::Float(*f)),
         DataType::Boolean(b) => Ok(ast::AstLiteralValue::Boolean(*b)),
         DataType::Null => Ok(ast::AstLiteralValue::Null),
                     DataType::RawBytes(bytes) => Ok(ast::AstLiteralValue::String(crate::core::common::hex::encode(bytes))),
@@ -395,6 +395,7 @@ fn translate_literal(literal: &ast::AstLiteralValue) -> Result<DataType, OxidbEr
         ast::AstLiteralValue::Number(n_str) => parse_sql_number_literal(n_str),
         ast::AstLiteralValue::Boolean(b) => Ok(DataType::Boolean(*b)),
         ast::AstLiteralValue::Decimal(value) => Ok(DataType::Decimal(*value)),
+        ast::AstLiteralValue::Float(value) => Ok(DataType::Float(*value)),
         ast::AstLiteralValue::Null => Ok(DataType::Null),
         ast::AstLiteralValue::Vector(elements_ast) => {
             let mut float_elements = Vec::with_capacity(elements_ast.len());

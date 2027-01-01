@@ -1,5 +1,7 @@
 use crate::core::query::commands::Key as PrimaryKey;
-use crate::core::vector::similarity::cosine_similarity as core_cosine_similarity;
+use crate::core::vector::similarity::{
+    cosine_similarity as core_cosine_similarity, euclidean_distance as core_euclidean_distance,
+};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 
@@ -100,11 +102,7 @@ impl HnswNode {
 
 /// Calculate Euclidean distance between two vectors
 pub fn euclidean_distance(a: &Vector, b: &Vector) -> f32 {
-    if a.len() != b.len() {
-        return f32::INFINITY;
-    }
-
-    a.iter().zip(b.iter()).map(|(x, y)| (x - y).powi(2)).sum::<f32>().sqrt()
+    core_euclidean_distance(a, b).unwrap_or(f32::INFINITY)
 }
 
 /// Calculate cosine similarity between two vectors

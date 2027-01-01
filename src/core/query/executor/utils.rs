@@ -18,7 +18,7 @@ pub fn datatype_to_ast_literal(data_type: &DataType) -> Result<AstLiteralValue, 
         }
         DataType::String(s) => Ok(AstLiteralValue::String(s.clone())),
         DataType::Boolean(b) => Ok(AstLiteralValue::Boolean(*b)),
-        DataType::Float(f) => Ok(AstLiteralValue::Number(f.0.to_string())), // Consider precision if needed
+        DataType::Float(f) => Ok(AstLiteralValue::Float(*f)),
         DataType::Null => Ok(AstLiteralValue::Null),
         DataType::Map(_) => Err(OxidbError::NotImplemented{feature: // Changed
             "Cannot convert Map DataType to AstLiteralValue for SQL conditions".to_string(),
