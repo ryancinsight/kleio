@@ -1435,3 +1435,248 @@ fn iterative_predicate_pipeline_runs_depth_256_on_512kib_stack_and_multicolumn_h
     );
     assert_eq!(full_multi.len(), 8); // 4 matched + 2 left-only (a.3, a.4) + 2 right-only (b.12, b.13)
 }
+
+#[test]
+fn issue_160_226_json_signed_zero_hash_eq_and_hash_join_parity() {
+    use kleio::core::types::{JsonSafeMap, JsonValue};
+    use std::collections::hash_map::DefaultHasher;
+    use std::collections::HashMap;
+    use std::hash::{Hash, Hasher};
+
+    let hash_of = |v: &JsonValue| {
+        let mut h = DefaultHasher::new();
+        v.hash(&mut h);
+        h.finish()
+    };
+
+    let neg_zero = JsonValue(serde_json::json!(-0.0));
+    let pos_zero = JsonValue(serde_json::json!(0.0));
+    assert_eq!(neg_zero, pos_zero);
+    assert_eq!(
+        hash_of(&neg_zero),
+        hash_of(&pos_zero),
+        "equal JsonValue(-0.0) and JsonValue(0.0) must hash identically"
+    );
+
+    let nested_neg = JsonValue(serde_json::json!({"a": [-0.0], "b": 1}));
+    let nested_pos = JsonValue(serde_json::json!({"b": 1, "a": [0.0]}));
+    assert_eq!(nested_neg, nested_pos);
+    assert_eq!(
+        hash_of(&nested_neg),
+        hash_of(&nested_pos),
+        "equal nested JsonValues with -0.0 and 0.0 must hash identically"
+    );
+
+    // DataType::Map containing JsonBlob(-0.0) vs JsonBlob(0.0) must also hash identically.
+    let mut m1 = HashMap::new();
+    m1.insert(b"k".to_vec(), DataType::JsonBlob(nested_neg));
+    let mut m2 = HashMap::new();
+    m2.insert(b"k".to_vec(), DataType::JsonBlob(nested_pos));
+    let jm1 = JsonSafeMap(m1);
+    let jm2 = JsonSafeMap(m2);
+    assert_eq!(jm1, jm2);
+    let (mut h1, mut h2) = (DefaultHasher::new(), DefaultHasher::new());
+    jm1.hash(&mut h1);
+    jm2.hash(&mut h2);
+    assert_eq!(h1.finish(), h2.finish());
+
+    // Deeply nested JSON hashing must run iteratively without stack overflow on a 512 KiB stack.
+    let handle = std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(|| {
+            let mut v = serde_json::json!(-0.0);
+            for _ in 0..2_000 {
+                v = serde_json::Value::Array(vec![v]);
+            }
+            let jv = JsonValue(v);
+            let mut h = DefaultHasher::new();
+            jv.hash(&mut h);
+            let _ = h.finish();
+            // Drop iteratively via manual unwrap to keep test safe even on small stack.
+            let mut cur = jv.0;
+            while let serde_json::Value::Array(mut arr) = cur {
+                if let Some(inner) = arr.pop() {
+                    cur = inner;
+                } else {
+                    break;
+                }
+            }
+        })
+        .unwrap();
+    handle.join().unwrap();
+
+    // End-to-end SQL hash join on JSONB columns containing -0.0 vs 0.0 must match CROSS JOIN + WHERE.
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Connection::open_sql_transactional(dir.path().join("json_join")).unwrap();
+    db.execute("CREATE TABLE jl (id INTEGER PRIMARY KEY, doc JSONB)").unwrap();
+    db.execute("CREATE TABLE jr (id INTEGER PRIMARY KEY, doc JSONB)").unwrap();
+    db.execute("INSERT INTO jl VALUES (1, '{\"v\": -0.0}'), (2, '[-0.0]')").unwrap();
+    db.execute("INSERT INTO jr VALUES (10, '{\"v\": 0.0}'), (20, '[0.0]')").unwrap();
+
+    let hash_join_rows = data_rows(
+        db.query("SELECT jl.id, jr.id FROM jl INNER JOIN jr ON jl.doc = jr.doc ORDER BY jl.id")
+            .unwrap(),
+    );
+    let cross_join_rows = data_rows(
+        db.query("SELECT jl.id, jr.id FROM jl CROSS JOIN jr WHERE jl.doc = jr.doc ORDER BY jl.id")
+            .unwrap(),
+    );
+    assert_eq!(
+        hash_join_rows, cross_join_rows,
+        "hash join on JSONB with -0.0 vs 0.0 must match CROSS JOIN + WHERE"
+    );
+    assert_eq!(
+        hash_join_rows,
+        vec![
+            vec![Value::Integer(1), Value::Integer(10)],
+            vec![Value::Integer(2), Value::Integer(20)],
+        ]
+    );
+}
+
+#[test]
+fn hash_join_empty_side_and_mixed_column_expr_key_parity() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Connection::open_sql_transactional(dir.path().join("empty_join")).unwrap();
+    db.execute("CREATE TABLE el (id INTEGER PRIMARY KEY, k INTEGER)").unwrap();
+    db.execute("CREATE TABLE zr (id INTEGER PRIMARY KEY, k INTEGER)").unwrap();
+    db.execute("INSERT INTO zr VALUES (1, 0)").unwrap();
+
+    // Empty left INNER JOIN non-empty right with dividing right key expression:
+    // CROSS JOIN + WHERE evaluates 0 pairs and returns 0 rows without DivisionByZero.
+    let cross_lr = data_rows(
+        db.query("SELECT el.id, zr.id FROM el CROSS JOIN zr WHERE el.k = 1 / zr.k").unwrap(),
+    );
+    let hash_lr = data_rows(
+        db.query("SELECT el.id, zr.id FROM el INNER JOIN zr ON el.k = 1 / zr.k").unwrap(),
+    );
+    assert_eq!(hash_lr, cross_lr);
+
+    // Non-empty left LEFT JOIN empty right with dividing left key expression:
+    // must preserve left rows padded with NULL without evaluating 1 / 0.
+    let hash_rl_left =
+        data_rows(db.query("SELECT zr.id, el.id FROM zr LEFT JOIN el ON 1 / zr.k = el.k").unwrap());
+    assert_eq!(hash_rl_left, vec![vec![Value::Integer(1), Value::Null]]);
+
+    // Multi-key empty-side join must behave identically.
+    let hash_multi_empty = data_rows(
+        db.query("SELECT el.id, zr.id FROM el RIGHT JOIN zr ON el.k = 1 / zr.k AND el.id = zr.id")
+            .unwrap(),
+    );
+    assert_eq!(hash_multi_empty, vec![vec![Value::Null, Value::Integer(1)]]);
+
+    // Mixed KeySource::Column + KeySource::Expr in multi-column hash join must match CROSS JOIN + WHERE.
+    db.execute("CREATE TABLE ma (id INTEGER PRIMARY KEY, k TEXT)").unwrap();
+    db.execute("CREATE TABLE mb (id INTEGER PRIMARY KEY, k TEXT)").unwrap();
+    db.execute("INSERT INTO ma VALUES (1, 'p'), (2, 'q'), (3, 'p')").unwrap();
+    db.execute("INSERT INTO mb VALUES (2, 'p'), (3, 'q'), (9, 'p')").unwrap();
+
+    let mixed_hash = data_rows(
+        db.query(
+            "SELECT ma.id, mb.id FROM ma INNER JOIN mb ON ma.id + 1 = mb.id AND ma.k = mb.k ORDER BY ma.id",
+        )
+        .unwrap(),
+    );
+    let mixed_cross = data_rows(
+        db.query(
+            "SELECT ma.id, mb.id FROM ma CROSS JOIN mb WHERE ma.id + 1 = mb.id AND ma.k = mb.k ORDER BY ma.id",
+        )
+        .unwrap(),
+    );
+    assert_eq!(mixed_hash, mixed_cross);
+    assert_eq!(
+        mixed_hash,
+        vec![
+            vec![Value::Integer(1), Value::Integer(2)],
+            vec![Value::Integer(2), Value::Integer(3)],
+        ]
+    );
+}
+
+#[test]
+fn sql_parsers_bound_flat_operator_chains_and_edge_cases() {
+    // 1. Legacy SQL parser: flat chain of > 256 ANDs must be bounded at parse time
+    //    (cannot construct a 10,000-deep left-skewed AST that crashes on Drop).
+    let mut legacy_sql = String::from("SELECT * FROM t WHERE ");
+    for i in 0..500 {
+        if i > 0 {
+            legacy_sql.push_str(" AND ");
+        }
+        legacy_sql.push_str("a = 1");
+    }
+    let tokens =
+        kleio::core::query::sql::tokenizer::Tokenizer::new(&legacy_sql).tokenize().unwrap();
+    let parsed = kleio::core::query::sql::parser::SqlParser::new(tokens).parse();
+    assert!(parsed.is_err(), "flat AND chain exceeding MAX_DEPTH must be rejected by SqlParser");
+
+    // 2. V4 relational SQL parser: flat chains of AND / + / || / :: exceeding bound
+    //    must be rejected cleanly instead of building deep trees that overflow eval_expr/Drop.
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Connection::open_sql_transactional(dir.path().join("chain_v4")).unwrap();
+    db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY)").unwrap();
+    db.execute("INSERT INTO t VALUES (1)").unwrap();
+
+    let mut v4_and = String::from("SELECT id FROM t WHERE ");
+    let mut v4_add = String::from("SELECT ");
+    for i in 0..200 {
+        if i > 0 {
+            v4_and.push_str(" AND ");
+            v4_add.push_str(" + ");
+        }
+        v4_and.push_str("id = 1");
+        v4_add.push('1');
+    }
+    v4_add.push_str(" FROM t");
+    assert!(
+        db.query(&v4_and).is_err(),
+        "flat AND chain exceeding depth bound in relational expr parser must return Err"
+    );
+    assert!(
+        db.query(&v4_add).is_err(),
+        "flat + chain exceeding depth bound in relational expr parser must return Err"
+    );
+
+    // 3. SemanticEmbedder truncation (dimension < feature_count) and dimension == 0.
+    use kleio::core::rag::embedder::{ContentFeatureExtractor, EmbeddingModel, SemanticEmbedder};
+    moirai_executor::block_on(async {
+        let truncated = SemanticEmbedder::with_extractor(3, ContentFeatureExtractor);
+        let emb = truncated.embed("Hello world. Testing truncation!").await.unwrap();
+        assert_eq!(emb.vector.len(), 3);
+        let norm: f32 = emb.vector.iter().map(|x| x * x).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-5);
+
+        let zero_dim = SemanticEmbedder::new(0);
+        let empty = zero_dim.embed("Hello world.").await.unwrap();
+        assert!(empty.vector.is_empty());
+    });
+
+    // 4. Iterative 3VL short-circuiting and deep ExpressionEvaluator folding.
+    use kleio::core::optimizer::rules::expression_evaluator::ExpressionEvaluator;
+    use kleio::core::optimizer::OptimizationRule;
+    use kleio::core::query::sql::ast::{
+        AstExpressionValue, AstLiteralValue, Condition, ConditionTree,
+    };
+
+    let leaf = ConditionTree::Comparison(Condition {
+        column: "x".into(),
+        operator: "=".into(),
+        value: AstExpressionValue::Literal(AstLiteralValue::Number("1".into())),
+    });
+    let mut tree = leaf.clone();
+    for _ in 0..256 {
+        tree = ConditionTree::Not(Box::new(tree));
+    }
+    let folded = ExpressionEvaluator.apply(&tree).unwrap();
+    assert_eq!(folded, leaf, "256 nested NOTs must fold back to the original comparison");
+
+    let mut odd_tree = leaf.clone();
+    for _ in 0..255 {
+        odd_tree = ConditionTree::Not(Box::new(odd_tree));
+    }
+    let folded_odd = ExpressionEvaluator.apply(&odd_tree).unwrap();
+    assert_eq!(
+        folded_odd,
+        ConditionTree::Not(Box::new(leaf)),
+        "255 nested NOTs must fold to a single NOT"
+    );
+}

@@ -11,6 +11,33 @@ fn arbitrary_precision() -> bool {
     *ENABLED.get_or_init(|| Number::from_u128(u128::MAX).is_some())
 }
 
+pub(super) fn hash<H: std::hash::Hasher>(n: &Number, state: &mut H) {
+    use std::hash::Hash;
+
+    if arbitrary_precision() {
+        // In arbitrary_precision mode, serde_json::Number equality compares the stored decimal token.
+        0u8.hash(state);
+        n.to_string().hash(state);
+        return;
+    }
+    if let Some(u) = n.as_u64() {
+        1u8.hash(state);
+        u.hash(state);
+    } else if let Some(i) = n.as_i64() {
+        2u8.hash(state);
+        i.hash(state);
+    } else if let Some(f) = n.as_f64() {
+        // In default mode, serde_json::Number compares f64 with IEEE `==`, where -0.0 == 0.0.
+        // Canonicalize signed zero to +0.0 so equal numbers always hash identically.
+        3u8.hash(state);
+        let canonical = if f == 0.0 { 0.0_f64 } else { f };
+        canonical.to_bits().hash(state);
+    } else {
+        4u8.hash(state);
+        n.to_string().hash(state);
+    }
+}
+
 pub(super) fn cmp(a: &Number, b: &Number) -> Ordering {
     if a == b {
         return Ordering::Equal;

@@ -5,7 +5,7 @@ use super::engine::TableData;
 use super::eval::{eval_expr, eval_predicate, resolve_column_index, ColInfo, EvalCtx};
 use crate::core::common::types::Decimal;
 use crate::core::common::OxidbError;
-use crate::core::types::{DataType, HashableVectorData, JsonSafeMap};
+use crate::core::types::{DataType, HashableVectorData, JsonSafeMap, JsonValue};
 use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 
@@ -23,7 +23,7 @@ pub(super) enum CanonicalJoinKey {
     TsTz(i64),
     Interval(i32, i32, i64),
     Uuid([u8; 16]),
-    Json(String),
+    Json(Box<JsonValue>),
     Vector(Box<HashableVectorData>),
     Map(Box<JsonSafeMap>),
 }
@@ -178,7 +178,7 @@ pub(super) fn canonicalize_value(val: &DataType) -> Option<CanonicalJoinKey> {
         DataType::TimestampTz(ts) => Some(CanonicalJoinKey::TsTz(ts.utc_micros())),
         DataType::Interval(iv) => Some(CanonicalJoinKey::Interval(iv.months, iv.days, iv.micros)),
         DataType::Uuid(u) => Some(CanonicalJoinKey::Uuid(*u)),
-        DataType::JsonBlob(j) => Some(CanonicalJoinKey::Json(j.0.to_string())),
+        DataType::JsonBlob(j) => Some(CanonicalJoinKey::Json(Box::new(j.clone()))),
         DataType::Vector(v) => Some(CanonicalJoinKey::Vector(Box::new(v.clone()))),
         DataType::Map(m) => Some(CanonicalJoinKey::Map(Box::new(m.clone()))),
     }
@@ -270,6 +270,12 @@ pub(super) fn execute_join(
     on: Option<&ScalarExpr>,
     params: &[DataType],
 ) -> Result<TableData, OxidbError> {
+    // When either input side is empty, no row pair exists to evaluate the join predicate:
+    // delegate directly to nested-loop join so we avoid building a hash table and never
+    // trigger spurious key-expression errors (e.g. division by zero on unmatched rows).
+    if left.rows.is_empty() || right.rows.is_empty() {
+        return execute_nested_loop_join(kind, left, right, on, params);
+    }
     if kind != JoinKind::Cross {
         if let Some(cond) = on {
             let mut pairs = Vec::new();

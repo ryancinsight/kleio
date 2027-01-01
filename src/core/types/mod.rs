@@ -180,8 +180,60 @@ pub struct JsonValue(pub serde_json::Value);
 
 impl std::hash::Hash for JsonValue {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        // Hash based on the JSON string representation
-        self.0.to_string().hash(state);
+        use serde_json::Value;
+
+        enum Work<'a> {
+            Val(&'a Value),
+            Key(&'a str),
+        }
+
+        // Iterative structural hashing avoids call-stack overflow on deep JSON,
+        // skips heap allocation for scalar values, canonicalizes `-0.0 == 0.0`,
+        // and stays key-order independent even if `preserve_order` is enabled.
+        let mut stack: Vec<Work<'_>> = Vec::new();
+        let mut current = Work::Val(&self.0);
+        loop {
+            match current {
+                Work::Key(k) => k.hash(state),
+                Work::Val(v) => match v {
+                    Value::Null => 0u8.hash(state),
+                    Value::Bool(b) => {
+                        1u8.hash(state);
+                        b.hash(state);
+                    }
+                    Value::Number(n) => {
+                        2u8.hash(state);
+                        json_number::hash(n, state);
+                    }
+                    Value::String(s) => {
+                        3u8.hash(state);
+                        s.hash(state);
+                    }
+                    Value::Array(arr) => {
+                        4u8.hash(state);
+                        arr.len().hash(state);
+                        for elem in arr.iter().rev() {
+                            stack.push(Work::Val(elem));
+                        }
+                    }
+                    Value::Object(map) => {
+                        5u8.hash(state);
+                        map.len().hash(state);
+                        let mut entries: Vec<(&str, &Value)> =
+                            map.iter().map(|(k, val)| (k.as_str(), val)).collect();
+                        entries.sort_unstable_by_key(|(a, _)| *a);
+                        for (k, val) in entries.into_iter().rev() {
+                            stack.push(Work::Val(val));
+                            stack.push(Work::Key(k));
+                        }
+                    }
+                },
+            }
+            let Some(next) = stack.pop() else {
+                break;
+            };
+            current = next;
+        }
     }
 }
 

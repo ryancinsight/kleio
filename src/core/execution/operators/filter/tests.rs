@@ -350,3 +350,27 @@ fn mixed_numeric_sql_predicates_do_not_use_value_representation_tie_break() {
         }
     }
 }
+
+#[test]
+fn three_valued_iterative_null_and_or_short_circuit_semantics() {
+    let tuple = vec![DataType::Integer(100)];
+    let null_lit = literal(DataType::Null);
+    let false_lit = literal(DataType::Boolean(false));
+    let true_lit = literal(DataType::Boolean(true));
+    let type_err = compare_op(column(0), "=", literal(DataType::String("err".to_string())));
+
+    // NOT (NULL AND false) == NOT(False) == True
+    let not_null_and_false = Expression::UnaryOp {
+        op: "NOT".to_string(),
+        expr: Box::new(binary_op(null_lit.clone(), "AND", false_lit)),
+    };
+    assert!(FilterOperator::static_evaluate_predicate(&tuple, &not_null_and_false, None).unwrap());
+
+    // NULL OR true == True
+    let null_or_true = binary_op(null_lit.clone(), "OR", true_lit);
+    assert!(FilterOperator::static_evaluate_predicate(&tuple, &null_or_true, None).unwrap());
+
+    // NULL AND <type-error> must NOT short-circuit (Unknown still evaluates RHS -> Err)
+    let null_and_err = binary_op(null_lit, "AND", Box::new(type_err));
+    assert!(FilterOperator::static_evaluate_predicate(&tuple, &null_and_err, None).is_err());
+}
