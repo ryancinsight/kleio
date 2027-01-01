@@ -1,5 +1,5 @@
 """Diagnostic three-role point batches; does not replace the original 10% gate."""
-import json, os, statistics, time, tomllib
+import json, os, statistics, time
 from pathlib import Path
 import qualification as q
 import measure as m
@@ -83,6 +83,14 @@ def build(root,role):
     q.write_json(rq/'receipt.json',receipt)
     return receipt,env
 
+def verify_role(root,r,env):
+    source=Path(r['source']);rq=root/r['role']
+    q.strict.strict_checkout(source,r['checkout'],required=('Cargo.toml','Cargo.lock',FIXTURE))
+    q.require(q.sha(source/'Cargo.lock')==r['lock'],'diagnostic source changed')
+    q.require(q.read_json(rq/'receipt.json')==r and q.sha(rq/'metadata.json')==r['metadata_sha256'] and
+              q.sha(rq/'build.jsonl')==r['build_sha256'],'diagnostic receipt changed')
+    ensure_dirs(source,env,False)
+
 def call(r,env,case,ignored):
     p=Path(r['record']['artifact_source'])
     q.require(q.artifact_identity(Path(env['CARGO_TARGET_DIR'])/'release'/'deps',p,hash_bytes=True)==r['artifact'],'diagnostic artifact changed')
@@ -105,6 +113,7 @@ def main():
     shared=[{k:v for k,v in r['inputs'].items() if k not in ('target_directory','build_directory')} for r,_ in roles.values()]
     q.require(all(x==shared[0] for x in shared),'diagnostic effective build inputs differ')
     for role,(r,env) in roles.items():
+        verify_role(root,r,env)
         cp=call(r,env,'thread_alloc::nested_shrink_charges_the_full_target_once',False)
         q.log_result(root/f'{role}-allocator.stdout',cp)
         m.passed(cp,'thread_alloc::nested_shrink_charges_the_full_target_once')
@@ -122,10 +131,24 @@ def main():
     for n in (1024,8192):
         values={role:{key:statistics.median(x[key] for x in rows if x['role']==role and x['n']==n)
                       for key in ('ns','calls','bytes')} for role in roles}
-        summary.append({'n':n,'iterations':2048,'medians':values,
+        triplets=[]
+        for first in range(0,len(order),3):
+            per_role={}
+            for role in roles:
+                samples=[x for x in rows if x['role']==role and x['n']==n and first<=x['seq']<first+3]
+                q.require(len(samples)==8,'diagnostic triplet incomplete')
+                per_role[role]={key:statistics.median(x[key] for x in samples) for key in ('ns','calls','bytes')}
+            triplets.append({'order':order[first:first+3],'medians':per_role,
+                             'candidate_over_baseline':per_role['candidate']['ns']/per_role['baseline']['ns'],
+                             'provider_over_baseline':per_role['provider']['ns']/per_role['baseline']['ns'],
+                             'candidate_over_provider':per_role['candidate']['ns']/per_role['provider']['ns']})
+        summary.append({'n':n,'iterations':2048,'medians':values,'triplets':triplets,
                         'candidate_over_baseline':values['candidate']['ns']/values['baseline']['ns'],
                         'provider_over_baseline':values['provider']['ns']/values['baseline']['ns'],
-                        'candidate_over_provider':values['candidate']['ns']/values['provider']['ns']})
+                        'candidate_over_provider':values['candidate']['ns']/values['provider']['ns'],
+                        'paired_ratio_medians':{key:statistics.median(t[key] for t in triplets) for key in
+                                                ('candidate_over_baseline','provider_over_baseline','candidate_over_provider')}})
+    for r,env in roles.values():verify_role(root,r,env)
     q.write_json(root/'summary.json',summary)
     print(json.dumps(summary,indent=2),flush=True)
     # Diagnostic evidence explains role/dispersion, never substitutes for the
