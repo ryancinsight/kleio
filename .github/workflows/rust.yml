@@ -60,7 +60,7 @@ jobs:
               raise SystemExit("checked out revision mismatch")
           prefix = "tests/support/native_qualification/"
           pins = {
-              "README.md": "00b38e7b30771ca56acca2d2101a0652aa0bc1ae4f17167c596c16fef2fcf444",
+              "README.md": "67e640601b3ca17c99a13d2598b5cdccc8eaced79b6cbca21c8cee834169c3ed",
               "evidence.py": "2134208f66fd02008df96ef0ccc9cf08b62d25254679d254729450f507fef2a5",
               "inputs.py": "e30524a1e7c816ad122295a42bb1ffb3a55c99a2cada4638d1c53081670c9700",
               "native.py": "d9246cb1e8e783f7f56fe70b18300da90dba5e78c87d16df06f672cd840d1008",
@@ -68,6 +68,8 @@ jobs:
               "test_inputs.py": "dceab3620ffa7e13492febd299029716bbaa94930b2678dc0216bb585a3bbabd",
               "test_native.py": "b2776f2faa9b1d60c32b4e95825fd75ae98ee371dd96ae2205525b8a95420227",
               "test_receipts.py": "cd138f4790fe709c5b8b19d4590cd900a69c939a43feea26b6abf08011f94715",
+              "test_workload.py": "23b8ff8d9ed92c40f08e414c94a4a93e7ac4659853bb337ca3d7ec0da77089ab",
+              "workload.py": "ffd2e357472d01d109150fea4e830391c4f81952020105ddf1ef24b6be706cc3",
           }
           entries = {}
           for entry in git("ls-tree", "-rz", expected, "--", prefix).split(b"\0"):
@@ -99,19 +101,19 @@ jobs:
               print("host", os.environ["RUNNER_OS"], "run", os.environ["GITHUB_RUN_ID"],
                     "attempt", os.environ["GITHUB_RUN_ATTEMPT"], sys.version)
               modules = ("evidence", "inputs", "native", "receipts", "test_inputs",
-                         "test_native", "test_receipts")
+                         "test_native", "test_receipts", "test_workload", "workload")
               if any(module in sys.modules for module in modules):
                   raise SystemExit("qualification module already imported")
               sys.path.insert(0, str(private))
-              suite = unittest.defaultTestLoader.loadTestsFromNames(["test_inputs", "test_native", "test_receipts"])
+              suite = unittest.defaultTestLoader.loadTestsFromNames(["test_inputs", "test_native", "test_receipts", "test_workload"])
               for module in modules:
                   location = pathlib.Path(sys.modules[module].__file__)
                   if location != private / (module + ".py"):
                       raise SystemExit("foreign qualification module: " + module)
-              if suite.countTestCases() != 15:
+              if suite.countTestCases() != 20:
                   raise SystemExit("native provider test count drift")
               result = unittest.TextTestRunner(verbosity=2).run(suite)
-              if not result.wasSuccessful() or result.skipped or result.testsRun != 15:
+              if not result.wasSuccessful() or result.skipped or result.testsRun != 20:
                   raise SystemExit("native provider source tests failed or skipped")
               if {p.name for p in private.iterdir()} != set(pins):
                   raise SystemExit("private source directory changed")

@@ -49,3 +49,18 @@ Future incremental wiring order:
 
 No existing pool or JSON sources, workflow, gate or release settings are
 changed by this provider-only stage. Hosted/live/native proof remains pending.
+
+The optional `WorkloadRun` adapter extracts the existing native compilation,
+receipt and process-capture loop without assigning workload verdicts. Use one
+fixed descriptor for pool #228 or two fixed JSON descriptors for #229. All
+role/test directories are independently prepared before Cargo, with separate
+fresh output epochs for multiple tests. The constructor retains the six pinned
+runtime-provider copy proofs; each protected operation verifies exact inventory,
+directory/file identity, digest, and any loaded module origin. This is drift
+detection at trusted process boundaries, not a hostile-code sandbox. Reviewed
+source identity callback must enforce the appropriate registry-only lock prior
+to Cargo fetch, and the launch callback must explicitly return True only after
+its exact private source inventory checks. Workload parsers and postflight
+callbacks are mandatory: retained replay and original exact verdict must pass.
+This is a subsequent provider-only source slice, not activation in either
+consumer until separately reviewed and exact hosted checks pass.
