@@ -1,0 +1,51 @@
+# Shared native qualification evidence (source-only)
+
+This provider is not wired into an active workflow. It extracts the ordinary-file
+and retained evidence checks, registry/config/compiler environment validation,
+strict release-test Cargo output and native machine/executable proofs from the
+reviewed two-role pool qualifier. Source lock admission, isolated source overlays,
+exact trusted launcher/provider pins and workload-specific rules remain the
+caller's responsibility. No build, run, network or release is triggered here.
+
+Use a frozen `TestDescriptor` supplied by reviewed source, never by user input,
+Cargo records, receipt JSON or workflow parameters. The live process must use
+`artifact` **and** `binary_proof`; `compiler_artifact` alone checks only retained
+records and lexical paths. The descriptor captures package/version/manifest,
+target/harness, libtest case/filter count, release profile and features. Current
+provider intentionally accepts a workspace-root package manifest and hosted
+Windows drive paths only. Keep source and environment pinned by reviewed
+immutable launcher, provider-source and private checkout checks.
+
+A `ReceiptRoster` is keyed by (role, test). Construct it from exact predeclared
+roles/tests, exact run identity, trusted host and immutable evidence root.
+Provide a frozen `SourceBinding` per role/test from independently reviewed
+source roots, Git identity and expected digest inventory. Common lock,
+allocator and toolchain must match across roles; each shared test harness
+must also match. Its `verify_inputs` callback is mandatory and must independently reverify source
+identity, role-specific configuration, fresh output epoch and toolchain proofs
+before any capture and explicitly return `True`; mutation or another return
+is rejected. No-op hooks are only for isolated synthetic tests. The exact
+reviewed capture schedule is declared in advance, and each capture binds
+role/test, sequence, actual invocation, case/filter count, raw stdout/stderr
+proof, expected source, and artifact/receipt proof. `replay_captures` repeats
+these checks before returning raw data; workload adapters parse exact samples
+and apply their original pass rules. A receipt cannot establish the actual
+command executed by an untrusted caller: the pinned private launcher must
+provide the actual process invocation and retained streams. Do not replace
+an existing pass rule with a receipt check.
+
+Future incremental wiring order:
+1. Independently inspect this provider and replay historical compiler records.
+2. In a separate patch, wire pool #228 against the same exact two-role workload,
+   command, selected libtest envelope, all original raw/paired runtime and
+   allocation rules and mandatory warm postflight. Requalify all native hosts.
+3. Independently wire #229 with two descriptors and two exact target receipts
+   per role: JSON join cost (paired_join_cost, zero filtered tests) and JSON structural
+   allocation (paired_json_traversal, one filtered test). Preserve existing
+   vendor and allocation controls. Use 16 process captures, 400 timing rows,
+   112 distinct probes, exact scenario/role/sequence and rational gates.
+4. Only then use the shared provider in phase-only diagnostic launch. Never
+   treat instrumented timing as production qualification.
+
+No existing pool or JSON sources, workflow, gate or release settings are
+changed by this provider-only stage. Hosted/live/native proof remains pending.
