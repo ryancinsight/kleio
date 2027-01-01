@@ -1,11 +1,11 @@
 """Strict libtest/Cargo evidence and predeclared paired pool comparison."""
 from pathlib import Path
 import json
-import hashlib
 import os
 import re
 import stat
 import statistics
+from evidence import file_proof
 
 HARNESS = "tests/connection_pool_contention_222.rs"
 TEST = "connection_pool_contention_222"
@@ -131,24 +131,13 @@ def binary_proof(executable, host, strict, root=None):
     root = executable.parent if root is None else Path(root)
     require(executable.is_absolute() and executable.is_relative_to(root)
             and executable.resolve(strict=True) == executable, "artifact path alias")
-    info = executable.lstat()
-    require(strict._ordinary(info, False)
-            and (host == HOSTS[2] or os.access(executable, os.X_OK)),
-            "artifact is not an ordinary executable")
-    identity = list(strict._snapshot_identity(info))
-    with strict._safe_file(root, executable.relative_to(root).as_posix()) as stream:
-        opened = os.fstat(stream.fileno())
-        require(strict._ordinary(opened, False) and os.path.samestat(info, opened)
-                and list(strict._snapshot_identity(opened)) == identity,
-                "artifact identity changed before hashing")
+    require(host == HOSTS[2] or os.access(executable, os.X_OK),
+            "artifact is not executable")
+
+    def check_header(stream):
         require(binary_host(stream, host), "artifact machine does not match declared native target")
-        stream.seek(0)
-        digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        require(list(strict._snapshot_identity(os.fstat(stream.fileno()))) == identity,
-                "artifact changed during hashing")
-    require(list(strict._snapshot_identity(executable.lstat())) == identity,
-            "artifact changed after hashing")
-    return {"file_identity": identity, "sha256": digest}
+
+    return file_proof(strict, root, executable, validate=check_header)[0]
 
 
 def strict_json(line):

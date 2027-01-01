@@ -115,7 +115,7 @@ jobs:
 
       - name: Qualify comparator controls
         working-directory: candidate
-        run: python -B tests/support/pool222/test_compare.py
+        run: python -B -m unittest discover -s tests/support/pool222 -p 'test_*.py'
       - name: Compare exact historical and candidate warm contention
         env:
           EXPECTED_BASE: ${{ github.event.pull_request.base.sha }}

@@ -10,19 +10,47 @@ def require(condition, detail):
         raise ValueError(detail)
 
 
-def file_proof(strict, root, path, *, read=False):
+def snapshot(strict, info, *, windows):
+    value = list(strict._snapshot_identity(info))
+    if windows:
+        value.extend((info.st_file_attributes, info.st_reparse_tag))
+    return value
+
+
+def same_open_file(strict, path, info, opened, *, windows):
+    if not strict._ordinary(info, False) or not strict._ordinary(opened, False) or not os.path.samestat(info, opened):
+        return False
+    expected = snapshot(strict, info, windows=windows)
+    actual = snapshot(strict, opened, windows=windows)
+    if expected == actual:
+        return True
+    # CPython 3.11.9 win32_xstat adds 0111 only from the executable
+    # pathname suffix; its _Py_fstat_noraise sees the same Win32 file
+    # attributes but no name. Accept exactly that directional discrepancy.
+    if (windows and path.name.lower().endswith((".exe", ".bat", ".cmd", ".com"))
+            and expected[2] & 0o111 == 0o111 and actual[2] & 0o111 == 0):
+        expected[2] &= ~0o111
+        return expected == actual
+    return False
+
+
+def file_proof(strict, root, path, *, read=False, validate=None):
     # Reuse the immutable provider's ancestor handles and no-follow snapshots.
     root, path = Path(root), Path(path)
     require(root.is_absolute() and path.is_absolute() and path.is_relative_to(root)
             and path.resolve(strict=True) == path, "evidence path alias")
     info = path.lstat()
     require(strict._ordinary(info, False), "evidence is not a regular single-link file")
-    identity = list(strict._snapshot_identity(info))
+    windows = os.name == "nt"
+    identity = snapshot(strict, info, windows=windows)
     with strict._safe_file(root, path.relative_to(root).as_posix()) as stream:
         opened = os.fstat(stream.fileno())
-        require(strict._ordinary(opened, False) and os.path.samestat(info, opened)
-                and list(strict._snapshot_identity(opened)) == identity,
+        require(same_open_file(strict, path, info, opened, windows=windows),
                 "evidence identity changed before read")
+        opened_identity = snapshot(strict, opened, windows=windows)
+        if validate is not None:
+            validate(stream)
+            stream.seek(0)
         if read:
             require(info.st_size <= 32 * 1024 * 1024, "retained evidence exceeds read budget")
             data = stream.read(info.st_size + 1)
@@ -31,9 +59,9 @@ def file_proof(strict, root, path, *, read=False):
         else:
             data = None
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        require(list(strict._snapshot_identity(os.fstat(stream.fileno()))) == identity,
+        require(snapshot(strict, os.fstat(stream.fileno()), windows=windows) == opened_identity,
                 "evidence changed during read")
-    require(list(strict._snapshot_identity(path.lstat())) == identity,
+    require(snapshot(strict, path.lstat(), windows=windows) == identity,
             "evidence changed after read")
     return {"file_identity": identity, "sha256": digest}, data
 

@@ -182,13 +182,13 @@ def ensure_cargo_home(home, strict):
 
 
 def cargo_inputs(root, role_dir, strict, windows_env):
-    # A normal hosted native toolchain, no compiler overrides or shared outputs.
     forbidden = ("CARGO_PROFILE_", "CARGO_TARGET_", "CARGO_BUILD_", "CARGO_ENCODED_",
                  "CARGO_SOURCE_", "CARGO_REGISTRIES_", "RUSTFLAGS", "RUSTC", "RUSTDOC",
                  "RUSTUP_TOOLCHAIN", "CC_", "CXX_", "CFLAGS", "CXXFLAGS", "LDFLAGS", "AR_")
     require(not any(key.upper().startswith(forbidden) or key.upper() in ("CC", "CXX", "AR", "LD")
                     for key in os.environ), "unexpected inherited compiler/registry override")
-    home = ensure_cargo_home(Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")), strict)
+    home = Path(os.environ["CARGO_HOME"]) if "CARGO_HOME" in os.environ else Path.home() / ".cargo"
+    home = ensure_cargo_home(home, strict)
     configs = cargo_configs(root, home, strict)
     env = dict(os.environ)
     env["CARGO_HOME"] = str(home)
