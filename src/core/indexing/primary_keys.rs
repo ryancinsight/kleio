@@ -215,6 +215,60 @@ impl Serialize for PrimaryKeyList {
     }
 }
 
+const SMALL_PK_READ_CHUNK_BYTES: usize = 128;
+
+fn read_pk_chunked<const CHUNK: usize, R: Read>(
+    reader: &mut R,
+    pk_len: usize,
+    bytes: &mut Vec<u8>,
+) -> Result<(), OxidbError> {
+    let mut chunk = [0u8; CHUNK];
+    let mut remaining = pk_len;
+    while remaining > 0 {
+        let to_read = remaining.min(CHUNK);
+        match reader.read(&mut chunk[..to_read]) {
+            Ok(0) => {
+                return Err(OxidbError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "Unexpected EOF while deserializing PrimaryKeyList entry",
+                )));
+            }
+            Ok(n) => {
+                if bytes.capacity() - bytes.len() < n {
+                    if n == remaining {
+                        bytes.try_reserve_exact(n).map_err(|e| {
+                            OxidbError::Deserialization(format!(
+                                "Cannot reserve PrimaryKeyList bytes: {e}"
+                            ))
+                        })?;
+                    } else {
+                        let grow = n.max(bytes.len()).min(remaining);
+                        bytes.try_reserve(grow).map_err(|e| {
+                            OxidbError::Deserialization(format!(
+                                "Cannot reserve PrimaryKeyList bytes: {e}"
+                            ))
+                        })?;
+                    }
+                }
+                bytes.extend_from_slice(&chunk[..n]);
+                remaining -= n;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(OxidbError::Io(e)),
+        }
+    }
+    Ok(())
+}
+
+#[inline(never)]
+fn read_pk_large<R: Read>(
+    reader: &mut R,
+    pk_len: usize,
+    bytes: &mut Vec<u8>,
+) -> Result<(), OxidbError> {
+    read_pk_chunked::<READ_CHUNK_BYTES, R>(reader, pk_len, bytes)
+}
+
 impl Deserialize for PrimaryKeyList {
     fn deserialize<R: Read>(reader: &mut R) -> Result<Self, OxidbError> {
         let len_u64 = u64::deserialize(reader)?;
@@ -231,7 +285,6 @@ impl Deserialize for PrimaryKeyList {
         // so malformed length prefixes allocate 0 bytes before hitting EOF.
         let mut bytes: Vec<u8> = Vec::new();
         let mut offsets: Vec<usize> = Vec::new();
-        let mut chunk = [0u8; READ_CHUNK_BYTES];
 
         for idx in 0..len {
             let pk_len_u64 = u64::deserialize(reader)?;
@@ -246,39 +299,10 @@ impl Deserialize for PrimaryKeyList {
                 )));
             }
 
-            let mut remaining = pk_len;
-            while remaining > 0 {
-                let to_read = remaining.min(chunk.len());
-                match reader.read(&mut chunk[..to_read]) {
-                    Ok(0) => {
-                        return Err(OxidbError::Io(std::io::Error::new(
-                            std::io::ErrorKind::UnexpectedEof,
-                            "Unexpected EOF while deserializing PrimaryKeyList entry",
-                        )));
-                    }
-                    Ok(n) => {
-                        if bytes.capacity() - bytes.len() < n {
-                            if n == remaining {
-                                bytes.try_reserve_exact(n).map_err(|e| {
-                                    OxidbError::Deserialization(format!(
-                                        "Cannot reserve PrimaryKeyList bytes: {e}"
-                                    ))
-                                })?;
-                            } else {
-                                let grow = n.max(bytes.len()).min(remaining);
-                                bytes.try_reserve(grow).map_err(|e| {
-                                    OxidbError::Deserialization(format!(
-                                        "Cannot reserve PrimaryKeyList bytes: {e}"
-                                    ))
-                                })?;
-                            }
-                        }
-                        bytes.extend_from_slice(&chunk[..n]);
-                        remaining -= n;
-                    }
-                    Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                    Err(e) => return Err(OxidbError::Io(e)),
-                }
+            if pk_len <= SMALL_PK_READ_CHUNK_BYTES {
+                read_pk_chunked::<SMALL_PK_READ_CHUNK_BYTES, R>(reader, pk_len, &mut bytes)?;
+            } else {
+                read_pk_large(reader, pk_len, &mut bytes)?;
             }
 
             if offsets.is_empty() {

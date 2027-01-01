@@ -14,14 +14,18 @@ use std::io::{Read, Write};
 const VECTOR_SIZE_EXCEEDED_MSG: &str = "Vector length exceeds maximum size";
 /// Existing upper bound on deserialized `Vec<f32>` elements (256M elements = 1 GiB).
 const MAX_F32_ELEMENTS: u64 = 256 * 1024 * 1024;
-/// Stack chunk buffer size for incremental `Vec<u8>` reads without speculative allocation.
+/// Stack chunk buffer size for small `Vec<u8>` reads (avoids zeroing 8 KiB on small keys/strings).
+const SMALL_BYTE_READ_CHUNK_SIZE: usize = 128;
+/// Stack chunk buffer size for large incremental `Vec<u8>` reads without speculative allocation.
 const BYTE_READ_CHUNK_SIZE: usize = 8192;
 
+#[inline]
 fn checked_len(len: u64) -> Result<usize, OxidbError> {
     usize::try_from(len)
         .map_err(|_| OxidbError::Deserialization(VECTOR_SIZE_EXCEEDED_MSG.to_string()))
 }
 
+#[inline]
 fn try_push_bounded<T>(
     vec: &mut Vec<T>,
     item: T,
@@ -159,49 +163,65 @@ impl Serialize for Vec<u8> {
     }
 }
 
+fn read_bytes_chunked<const CHUNK: usize, R: Read>(
+    reader: &mut R,
+    expected_len: usize,
+) -> Result<Vec<u8>, OxidbError> {
+    let mut data = Vec::new();
+    let mut remaining = expected_len;
+    let mut chunk = [0u8; CHUNK];
+    while remaining > 0 {
+        let to_read = remaining.min(CHUNK);
+        match reader.read(&mut chunk[..to_read]) {
+            Ok(0) => {
+                return Err(OxidbError::Io(std::io::Error::new(
+                    std::io::ErrorKind::UnexpectedEof,
+                    "Unexpected EOF while deserializing byte vector",
+                )));
+            }
+            Ok(n) => {
+                if data.capacity() - data.len() < n {
+                    if n == remaining {
+                        data.try_reserve_exact(n).map_err(|e| {
+                            OxidbError::Deserialization(format!(
+                                "Failed to allocate {n} bytes for byte vector: {e}"
+                            ))
+                        })?;
+                    } else {
+                        let grow = n.max(data.len()).min(remaining);
+                        data.try_reserve(grow).map_err(|e| {
+                            OxidbError::Deserialization(format!(
+                                "Failed to allocate buffer for byte vector: {e}"
+                            ))
+                        })?;
+                    }
+                }
+                data.extend_from_slice(&chunk[..n]);
+                remaining -= n;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(OxidbError::Io(e)),
+        }
+    }
+    Ok(data)
+}
+
+#[inline(never)]
+fn read_bytes_large<R: Read>(reader: &mut R, expected_len: usize) -> Result<Vec<u8>, OxidbError> {
+    read_bytes_chunked::<BYTE_READ_CHUNK_SIZE, R>(reader, expected_len)
+}
+
 impl Deserialize for Vec<u8> {
     fn deserialize<R: Read>(reader: &mut R) -> Result<Self, OxidbError> {
         let expected_len = checked_len(u64::deserialize(reader)?)?;
         if expected_len == 0 {
             return Ok(Vec::new());
         }
-        let mut data = Vec::new();
-        let mut remaining = expected_len;
-        let mut chunk = [0u8; BYTE_READ_CHUNK_SIZE];
-        while remaining > 0 {
-            let to_read = remaining.min(chunk.len());
-            match reader.read(&mut chunk[..to_read]) {
-                Ok(0) => {
-                    return Err(OxidbError::Io(std::io::Error::new(
-                        std::io::ErrorKind::UnexpectedEof,
-                        "Unexpected EOF while deserializing byte vector",
-                    )));
-                }
-                Ok(n) => {
-                    if data.capacity() - data.len() < n {
-                        if n == remaining {
-                            data.try_reserve_exact(n).map_err(|e| {
-                                OxidbError::Deserialization(format!(
-                                    "Failed to allocate {n} bytes for byte vector: {e}"
-                                ))
-                            })?;
-                        } else {
-                            let grow = n.max(data.len()).min(remaining);
-                            data.try_reserve(grow).map_err(|e| {
-                                OxidbError::Deserialization(format!(
-                                    "Failed to allocate buffer for byte vector: {e}"
-                                ))
-                            })?;
-                        }
-                    }
-                    data.extend_from_slice(&chunk[..n]);
-                    remaining -= n;
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
-                Err(e) => return Err(OxidbError::Io(e)),
-            }
+        if expected_len <= SMALL_BYTE_READ_CHUNK_SIZE {
+            read_bytes_chunked::<SMALL_BYTE_READ_CHUNK_SIZE, R>(reader, expected_len)
+        } else {
+            read_bytes_large(reader, expected_len)
         }
-        Ok(data)
     }
 }
 

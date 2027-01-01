@@ -457,6 +457,7 @@ impl Cursor<'_> {
     }
 }
 
+#[inline]
 fn check_depth(depth: usize) -> Result<(), OxidbError> {
     if depth > MAX_EXPR_DEPTH {
         return Err(OxidbError::SqlParsing("Expression nesting depth exceeded".into()));
@@ -464,6 +465,7 @@ fn check_depth(depth: usize) -> Result<(), OxidbError> {
     Ok(())
 }
 
+#[inline]
 fn check_chain(chain: &mut usize) -> Result<(), OxidbError> {
     *chain += 1;
     if *chain > MAX_EXPR_CHAIN {
