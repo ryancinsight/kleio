@@ -48,6 +48,17 @@ class SourceBinding:
         return result
 
 
+def canonical_capture_order(roles, tests):
+    """Fixed ABBA/BAAB role order crossed with reviewed test descriptor order."""
+    require(roles == ("baseline", "candidate") and type(tests) is tuple
+            and 1 <= len(tests) <= 2 and all(type(t) is TestDescriptor for t in tests)
+            and len({t.target for t in tests}) == len(tests),
+            "unsupported paired workload roster")
+    a, b = roles
+    return tuple((role, test.target) for role in (a, b, b, a, b, a, a, b)
+                 for test in tests)
+
+
 class ReceiptRoster:
     """Write once and reverify all exact declared compiler receipts.
 
@@ -77,9 +88,9 @@ class ReceiptRoster:
         require(set(self.sources) == self.keys and len(sources) == len(self.keys),
                 "incomplete or duplicate expected source roster")
         self.validate_source_roster()
-        require(type(capture_order) is tuple and capture_order
-                and all(type(k) is tuple and len(k) == 2 and k in self.keys for k in capture_order)
-                and set(capture_order) == self.keys, "invalid exact capture schedule")
+        require(type(capture_order) is tuple
+                and capture_order == canonical_capture_order(roles, tests),
+                "invalid exact paired capture schedule")
         self.capture_order = capture_order
         require(callable(verify_inputs), "mandatory input revalidation callback")
         self.records = {}

@@ -13,7 +13,9 @@ OTHER = replace(POOL, target="json_join_cost_226", harness="tests/json_join_cost
                 case="paired_join_cost", filtered=0)
 ROLES = ("baseline", "candidate")
 TESTS = (POOL, OTHER)
-ORDER = tuple((role, test.target) for role in ROLES for test in TESTS)
+ORDER = tuple((role, test.target) for role in ("baseline", "candidate", "candidate", "baseline",
+                                               "candidate", "baseline", "baseline", "candidate")
+              for test in TESTS)
 FIXTURE = Path(Path.cwd().anchor) / "kleio-receipt-fixture"
 RUN = FIXTURE / "run"
 
@@ -166,6 +168,11 @@ class Receipts(unittest.TestCase):
             self.new_roster(expected=expected + (expected[0],))
         with self.assertRaises(ValueError):
             self.new_roster(order=ORDER[:-1])
+        for order in (ORDER[:4], ORDER[:-2], tuple(reversed(ORDER)),
+                      ORDER[:2] + ORDER[:2] + ORDER[4:],
+                      tuple((role, target) for role, target in ORDER if role == "baseline")):
+            with self.subTest(order=order), self.assertRaises(ValueError):
+                self.new_roster(order=order)
 
     def test_callback_false_unexpected_or_state_mutation_rejected(self):
         def mutate_env(role, test, root, env, receipt):
@@ -225,7 +232,7 @@ class Receipts(unittest.TestCase):
         for seq, (role, target) in enumerate(ORDER[1:], 1):
             self.capture(seq, role, self.roster.tests[target])
         replay = self.roster.replay_captures()
-        self.assertEqual(len(replay), 4)
+        self.assertEqual(len(replay), len(ORDER))
         self.assertEqual(replay[0][0]["invocation"], cmd)
         self.assertEqual(replay[0][0]["case"], POOL.case)
         self.assertEqual(replay[0][0]["filtered"], POOL.filtered)
