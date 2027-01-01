@@ -144,7 +144,11 @@ impl WalWriter {
             |file, bytes| file.write_all(bytes),
             |file| file.sync_all(),
             |file, len| {
-                file.set_len(len)?;
+                // Only truncate when the file actually extends past the last complete
+                // record boundary; never zero-extend an externally shortened WAL file.
+                if file.metadata()?.len() > len {
+                    file.set_len(len)?;
+                }
                 file.sync_all()
             },
         )
@@ -1470,5 +1474,86 @@ mod tests {
 
         let recovered = WalReader::with_defaults(&wal_path).read_all_records().unwrap();
         assert_eq!(recovered, vec![begin1, commit1, begin2, commit2]);
+    }
+
+    #[test]
+    fn issue_129_pending_rollback_never_zero_extends_externally_truncated_wal() {
+        use crate::core::wal::WalReader;
+
+        let dir = tempfile::tempdir().unwrap();
+        let wal_path = dir.path().join("external_reset.wal");
+        let config = WalWriterConfig { max_buffer_size: 100, flush_interval_ms: None };
+        let mut writer = WalWriter::new(wal_path.clone(), config);
+
+        let begin1 = LogRecord::BeginTransaction { lsn: 1, tx_id: TransactionId(1) };
+        let commit1 = LogRecord::CommitTransaction { lsn: 2, tx_id: TransactionId(1), prev_lsn: 1 };
+        writer.add_record(&begin1).unwrap();
+        writer.add_record(&commit1).unwrap();
+
+        let begin2 = LogRecord::BeginTransaction { lsn: 3, tx_id: TransactionId(2) };
+        writer.add_record(&begin2).unwrap();
+
+        // Tear after 2 bytes AND fail immediate rollback -> pending_truncate_len = Some(prior_len > 0).
+        assert!(writer
+            .flush_with_io(
+                |file, bytes| {
+                    file.write_all(&bytes[..2])?;
+                    Err(IoError::new(IoErrorKind::WriteZero, "torn 2-byte prefix"))
+                },
+                |file| file.sync_all(),
+                |_file, _len| Err(IoError::other("rollback truncate failed")),
+            )
+            .is_err());
+
+        // Simulate external checkpoint/reset truncating the WAL to 0 bytes before the next flush.
+        std::fs::OpenOptions::new().write(true).truncate(true).open(&wal_path).unwrap();
+        assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), 0);
+
+        // Next flush must NOT zero-extend back up to pending_truncate_len (which would inject
+        // 0-length frames and break WalReader with InvalidRecordLength { length: 0 }).
+        let commit2 = LogRecord::CommitTransaction { lsn: 4, tx_id: TransactionId(2), prev_lsn: 3 };
+        writer.add_record(&commit2).unwrap();
+
+        let recovered = WalReader::with_defaults(&wal_path).read_all_records().unwrap();
+        assert_eq!(recovered, vec![begin2, commit2]);
+    }
+
+    #[test]
+    fn issue_129_empty_buffer_flush_completes_pending_rollback() {
+        use crate::core::wal::WalReader;
+
+        let dir = tempfile::tempdir().unwrap();
+        let wal_path = dir.path().join("empty_buffer_rollback.wal");
+        let config = WalWriterConfig { max_buffer_size: 100, flush_interval_ms: None };
+        let mut writer = WalWriter::new(wal_path.clone(), config);
+
+        let begin1 = LogRecord::BeginTransaction { lsn: 1, tx_id: TransactionId(1) };
+        let commit1 = LogRecord::CommitTransaction { lsn: 2, tx_id: TransactionId(1), prev_lsn: 1 };
+        writer.add_record(&begin1).unwrap();
+        writer.add_record(&commit1).unwrap();
+        let durable_len = std::fs::metadata(&wal_path).unwrap().len();
+
+        let begin2 = LogRecord::BeginTransaction { lsn: 3, tx_id: TransactionId(2) };
+        writer.add_record(&begin2).unwrap();
+        assert!(writer
+            .flush_with_io(
+                |file, bytes| {
+                    file.write_all(&bytes[..2])?;
+                    Err(IoError::new(IoErrorKind::WriteZero, "torn 2-byte prefix"))
+                },
+                |file| file.sync_all(),
+                |_file, _len| Err(IoError::other("rollback truncate failed")),
+            )
+            .is_err());
+        assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), durable_len + 2);
+
+        // Even if the buffer is cleared, a subsequent flush must still repair the torn tail.
+        writer.buffer.clear();
+        writer.flush().unwrap();
+        assert_eq!(std::fs::metadata(&wal_path).unwrap().len(), durable_len);
+        assert!(writer.pending_truncate_len.is_none());
+
+        let recovered = WalReader::with_defaults(&wal_path).read_all_records().unwrap();
+        assert_eq!(recovered, vec![begin1, commit1]);
     }
 }
