@@ -99,53 +99,74 @@ fn failed_invalid_and_panicking_factories_do_not_lose_reserved_capacity() {
 }
 
 #[test]
-fn capacity_one_reserves_creation_until_late_result_is_republished() {
-    let (entered_tx, entered_rx) = std::sync::mpsc::channel();
-    let (release_tx, release_rx) = std::sync::mpsc::channel();
-    let release = Mutex::new(release_rx);
-    let calls = AtomicUsize::new(0);
-    let factory = TestFactory(move |_: CreationRequest<'_>| {
-        if calls.fetch_add(1, Ordering::Relaxed) == 0 {
-            entered_tx.send(()).unwrap();
-            release.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
-        }
-        Ok(MockConnection::new())
-    });
-    let pool = ConnectionPool::new(
-        PoolConfig {
-            min_connections: 0,
-            max_connections: 1,
-            connection_timeout: Duration::from_millis(100),
-            ..PoolConfig::default()
-        },
-        factory,
-    )
-    .unwrap();
-    thread::scope(|scope| {
-        let first = scope.spawn(|| {
-            matches!(pool.get_connection(), Err(OxidbError::Other(message))
-                if message == "Timeout waiting for connection")
+#[allow(clippy::panic)]
+fn capacity_one_reserves_creation_through_late_success_error_and_panic() {
+    for phase in 0..3 {
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let release = Mutex::new(release_rx);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let observed = calls.clone();
+        let factory = TestFactory(move |request: CreationRequest<'_>| {
+            if observed.fetch_add(1, Ordering::Relaxed) == 0 {
+                entered_tx.send(()).unwrap();
+                release.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+                assert_eq!(request.cancellation(), Some(CreationCancellation::DeadlineExpired));
+                match phase {
+                    0 => {}
+                    1 => return Err(OxidbError::Other("synthetic late creation error".into())),
+                    _ => panic!("synthetic late creation panic"),
+                }
+            }
+            Ok(MockConnection::new())
         });
-        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
-        let reserved = pool.stats().expect("factory must not hold the pool lock");
-        assert_eq!((reserved.available, reserved.in_use, reserved.total), (0, 1, 1));
-        pool.inner.lock().unwrap().config.min_connections = 1;
-        replenish_minimum(&pool.inner, &pool.connection_available, &pool.control).unwrap();
-        assert!(pool.add_connection(MockConnection::new()).is_err());
-        // B starts after A and exhausts the same budget while A remains parked.
-        // A must therefore be expired when its valid result is released.
-        let b_timed_out = matches!(pool.get_connection(), Err(OxidbError::Other(message))
-            if message == "Timeout waiting for connection");
-        let reserved = pool.stats().unwrap();
-        release_tx.send(()).unwrap();
-        assert!(b_timed_out);
-        assert_eq!((reserved.available, reserved.in_use, reserved.total), (0, 1, 1));
-        assert!(first.join().unwrap(), "expired requester received a late grant");
-    });
-    let available = pool.stats().unwrap();
-    assert_eq!((available.available, available.in_use, available.total), (1, 0, 1));
-    drop(pool.get_connection().unwrap());
-    assert_eq!(pool.stats().unwrap().total, 1);
+        let pool = ConnectionPool::new(
+            PoolConfig {
+                min_connections: 0,
+                max_connections: 1,
+                connection_timeout: Duration::from_millis(100),
+                ..PoolConfig::default()
+            },
+            factory,
+        )
+        .unwrap();
+        let result = thread::scope(|scope| {
+            let first = scope.spawn(|| {
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pool.get_connection()))
+            });
+            entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let reserved = pool.stats().expect("factory must not hold the pool lock");
+            assert_eq!((reserved.available, reserved.in_use, reserved.total), (0, 1, 1));
+            pool.inner.lock().unwrap().config.min_connections = 1;
+            replenish_minimum(&pool.inner, &pool.connection_available, &pool.control).unwrap();
+            let rejected = matches!(pool.add_connection(MockConnection::new()),
+                Err(OxidbError::Other(message)) if message == "Pool is at maximum capacity");
+            // B starts after A and expires while A still owns its slot.
+            let b_timed_out = matches!(pool.get_connection(),
+                Err(OxidbError::Other(message)) if message == "Timeout waiting for connection");
+            let reserved = pool.stats().unwrap();
+            let attempts = calls.load(Ordering::Relaxed);
+            release_tx.send(()).unwrap();
+            assert!(rejected);
+            assert!(b_timed_out);
+            assert_eq!(attempts, 1, "second factory started while capacity was reserved");
+            assert_eq!((reserved.available, reserved.in_use, reserved.total), (0, 1, 1));
+            first.join().unwrap()
+        });
+        match phase {
+            0 => assert!(matches!(result, Ok(Err(OxidbError::Other(message)))
+                if message == "Timeout waiting for connection")),
+            1 => assert!(matches!(result, Ok(Err(OxidbError::Other(message)))
+                if message == "synthetic late creation error")),
+            _ => assert_panic_payload(&result, "synthetic late creation panic"),
+        }
+        let available = pool.stats().unwrap();
+        let ready = usize::from(phase == 0);
+        assert_eq!((available.available, available.in_use, available.total), (ready, 0, ready));
+        drop(pool.get_connection().unwrap());
+        assert_eq!(pool.stats().unwrap().total, 1);
+        assert_eq!(calls.load(Ordering::Relaxed), if phase == 0 { 1 } else { 2 });
+    }
 }
 
 #[test]
