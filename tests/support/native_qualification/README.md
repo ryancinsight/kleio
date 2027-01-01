@@ -103,3 +103,9 @@ event/workflow/run environment, event bytes and merge/head/workflow
 identity. The completion proof must equal the admission proof, including
 the current-base witness. This does not replace strict freshness at the
 eventual GitHub merge or authorize an unqualified verifier.
+
+A workload may nominate a verifier but cannot authorize one. The trusted
+bootstrap must transport an independent exact `VerifierPolicy` binding,
+which is required to equal the nomination. An ordinary candidate-controlled
+workflow edit cannot grant this authority. Until an independently
+protected Atlas route supplies that binding, the policy remains HOLD.

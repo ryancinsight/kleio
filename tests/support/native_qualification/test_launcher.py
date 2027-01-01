@@ -6,7 +6,7 @@ import types
 from unittest.mock import patch
 import unittest
 
-from launcher import (LaunchPolicy, VerifierPolicy, ENV_KEYS, SHARED, acquire_candidate_proof, event_identity, private_inventory, sha,
+from launcher import (LaunchPolicy, VerifierPolicy, ENV_KEYS, SHARED, acquire_candidate_proof, authorize_verifier, event_identity, private_inventory, sha,
                       stage, validate_policy, verify_adapter_inventory, verify_imports,
                       verify_source_identity, verify_candidate_proof, verify_merge_identity, verify_trusted_environment)
 
@@ -55,6 +55,16 @@ class Launcher(unittest.TestCase):
     def test_candidate_proof_missing_unqualified_verifier_holds(self):
         with self.assertRaisesRegex(ValueError, "not qualified or pinned"):
             acquire_candidate_proof(fixture(), {}, "c"*40, ZERO)
+
+    def test_candidate_policy_cannot_authorize_its_own_verifier(self):
+        verifier = VerifierPolicy("1"*40, "2"*40, (), "adapter",
+                                  ".github/workflows/pool-cost.yml", ZERO)
+        with self.assertRaisesRegex(ValueError, "not independently authorized"):
+            authorize_verifier(fixture()._replace(verifier=verifier), None)
+        with self.assertRaises(ValueError):
+            authorize_verifier(fixture()._replace(verifier=verifier),
+                               verifier._replace(commit="0"*40))
+        authorize_verifier(fixture()._replace(verifier=verifier), verifier)
 
     def test_candidate_proof_binds_event_workflow_and_hidden_source_receipts(self):
         verifier = VerifierPolicy("1"*40, "2"*40,

@@ -234,7 +234,6 @@ def verify_merge_identity(merge, identity, tree, verifier):
             == verifier.workflow_sha256, "workflow committed source differs from exact pin")
 
 def acquire_candidate_proof(policy, identity, tree, event_sha256):
-    """Use a landed, privately pinned Atlas adapter; unbound policy is HOLD."""
     verifier = policy.verifier
     require(type(verifier) is VerifierPolicy, "Atlas candidate verifier is not qualified or pinned")
     require(all(re.fullmatch(r"[0-9a-f]{40}", value) for value in (verifier.commit, verifier.tree))
@@ -286,8 +285,11 @@ def acquire_candidate_proof(policy, identity, tree, event_sha256):
             for name, module in loaded.items():
                 if sys.modules.get(name) is module:
                     del sys.modules[name]
+def authorize_verifier(policy, trusted):
+    require(type(trusted) is VerifierPolicy and type(policy.verifier) is VerifierPolicy
+            and policy.verifier == trusted, "Atlas candidate verifier is not independently authorized")
 
-def launch(policy, launcher_sha, policy_sha):
+def launch(policy, launcher_sha, policy_sha, trusted_verifier=None):
     require(sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode,
             "private launcher requires Python -I -S -B")
     pins = validate_policy(policy, launcher_sha, policy_sha)
@@ -300,7 +302,7 @@ def launch(policy, launcher_sha, policy_sha):
     candidate = (Path.cwd() / "candidate").resolve(strict=True)
     head = identity["head"]
     tree = verify_source_identity(candidate, identity, policy)
-    require(type(policy.verifier) is VerifierPolicy, "Atlas candidate verifier is not qualified or pinned")
+    authorize_verifier(policy, trusted_verifier)
     captured_env = {key: env[key] for key in ENV_KEYS}
     verify_adapter_inventory(candidate, head, policy, pins)
     for relative, digest in pins.items():
@@ -374,9 +376,7 @@ def launch(policy, launcher_sha, policy_sha):
             verify_launch()
         finally:
             sys.path.remove(str(private))
-
-def bootstrap(policy_path, policy_sha, launcher_sha):
-    """Call only from the workflow's digest-checked launcher blob bootstrap."""
+def bootstrap(policy_path, policy_sha, launcher_sha, trusted_verifier=None):
     candidate = (Path.cwd() / "candidate").resolve(strict=True)
     head = os.environ["EXPECTED_HEAD"]
     require(re.fullmatch(r"[0-9a-f]{40}", head) and revision(candidate, "HEAD") == head,
@@ -392,8 +392,7 @@ def bootstrap(policy_path, policy_sha, launcher_sha):
     policy = namespace["define"](LaunchPolicy)
     require(type(policy) is LaunchPolicy and policy.policy_path == policy_path,
             "bootstrap policy source mismatch")
-    launch(policy, launcher_sha, policy_sha)
-
+    launch(policy, launcher_sha, policy_sha, trusted_verifier)
 
 if __name__ == "__main__":
     raise SystemExit("execute the workflow's pinned bootstrap")
