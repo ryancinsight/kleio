@@ -1,45 +1,91 @@
 """Source-only negative controls; never run Cargo or fetch a registry."""
 from pathlib import Path
+import hashlib
+import importlib.util
 import json
+import os
 import tempfile
 import unittest
+from unittest.mock import patch
 
-from compare import ORDER, TEST, HARNESS, parse_samples, summarize, artifact
+from compare import cargo_inputs
+from records import (
+    ORDER, TEST, CASE, HARNESS, HOSTS, PROFILE, artifact, binary_proof,
+    parse_samples, summarize, validate_toolchain,
+)
+
+
+def stdout():
+    return (f"\nrunning 1 test\ntest {CASE} ... ok\n\n"
+            "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 1 filtered out; "
+            "finished in 0.13s\n\n")
+
+
+def load_strict():
+    path = Path(os.environ.get(
+        "ATLAS_PROVIDER_TEST_PATH",
+        "../atlas-provider/.github/actions/crate-release-identity/strict_checkout.py",
+    )).resolve(strict=True)
+    assert hashlib.sha256(path.read_bytes()).hexdigest() == (
+        "b940c7f106d8b9cf576523eeea202eeb5410bbfc5deff30f705a937e06cb550e"
+    )
+    spec = importlib.util.spec_from_file_location("strict_fixture", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 class ComparatorTests(unittest.TestCase):
     @staticmethod
     def raw():
         return "\n".join(
-            f"pool222 sample={i} workers=4 slots=2 ops=16384 ns=1200 calls=2 bytes=16"
-            for i in range(8)
+            f"pool222 sample={i} workers=4 slots=2 ops=16384 ns=1200 calls=2 bytes=16 "
+            "w0=1:8 w1=1:8 w2=0:0 w3=0:0" for i in range(8)
         )
 
-    def test_measurements_reject_wrong_shape_and_scope(self):
+    def test_measurement_envelope_and_worker_totals(self):
         raw = self.raw()
-        out = "test result: ok. 1 passed; 0 failed; 0 ignored"
+        out = stdout()
         self.assertEqual(len(parse_samples(raw, out)), 8)
         for changed in (raw.replace("ns=1200", "ns=12.00"),
                         raw.replace("ops=16384", "ops=1"), raw.replace("sample=0", "sample=1"),
-                        raw + "\nwarning: stray", raw.split("\n", 1)[1]):
+                        raw + "\nwarning: stray", raw.split("\n", 1)[1],
+                        raw.replace("w0=1:8", "w0=1:80"), raw.replace("w3=0:0", "w3=1:0")):
             with self.assertRaises(ValueError):
                 parse_samples(changed, out)
-        with self.assertRaises(ValueError):
-            parse_samples(raw, "test result: ok. 0 passed; 0 failed; 1 ignored")
+        for changed in (out.replace(CASE, "another_test"), out.replace("running 1", "running 0"),
+                        "1 passed; 0 failed; 0 ignored", out + out,
+                        out + "test result: FAILED. 0 passed; 1 failed", out.replace("1 passed", "0 passed")):
+            with self.assertRaises(ValueError):
+                parse_samples(raw, changed)
 
-    def test_both_timing_gates_and_allocations_stay_binding(self):
-        rows = [{"sequence": i, "role": role, "sample": j,
-                 "ns": 100, "calls": 2, "bytes": 16}
-                for i, role in enumerate(ORDER) for j in range(8)]
+    def test_no_individual_or_paired_allocation_regression_can_hide_in_median(self):
+        rows = [{"sequence": sequence, "role": role, "sample": sample,
+                 "ns": 100, "calls": 2, "bytes": 16,
+                 "workers": [{"calls": 1, "bytes": 8}, {"calls": 1, "bytes": 8},
+                             {"calls": 0, "bytes": 0}, {"calls": 0, "bytes": 0}]}
+                for sequence, role in enumerate(ORDER) for sample in range(8)]
         self.assertTrue(summarize(rows)["passed"])
-        for key, value in (("ns", 111), ("calls", 3), ("bytes", 17)):
-            changed = [dict(row, **{key: value}) if row["role"] == "candidate" else row
-                       for row in rows]
-            self.assertFalse(summarize(changed)["passed"])
+        changed = [dict(row, ns=111) if row["role"] == "candidate" else row for row in rows]
+        self.assertFalse(summarize(changed)["passed"])
+        changed = [dict(row) for row in rows]
+        index = 8
+        changed[index] = dict(changed[index], calls=102, bytes=1_000_000_016,
+                              workers=[{"calls": 101, "bytes": 1_000_000_008},
+                                       *changed[index]["workers"][1:]])
+        result = summarize(changed)
+        self.assertEqual(result["medians"]["candidate"]["calls"], 2)
+        self.assertFalse(result["passed"])
+        # Equal aggregate, but one worker's allocation increases.
+        changed[index] = dict(rows[index], workers=[{"calls": 2, "bytes": 16},
+                                *[{"calls": 0, "bytes": 0} for _ in range(3)]])
+        self.assertFalse(summarize(changed)["passed"])
+        # Worker labels may permute under OS scheduling without hiding a cost.
+        changed[index] = dict(rows[index], workers=list(reversed(rows[index]["workers"])))
+        self.assertTrue(summarize(changed)["passed"])
         swapped = [dict(row, role="candidate") if row["sequence"] == 0 else row for row in rows]
         with self.assertRaises(ValueError):
             summarize(swapped)
-        # Raw median can hide a regression in adjacent pairs.
         pair_base = [10, 20, 100, 1000]
         pair_candidate = [14, 28, 102, 1000]
         changed = []
@@ -53,28 +99,92 @@ class ComparatorTests(unittest.TestCase):
         self.assertGreater(result["paired_median"], 1.10)
         self.assertFalse(result["passed"])
 
-    def test_artifact_requires_exact_role_path_and_fresh_release(self):
+    def test_actual_cargo_format_exact_native_profile_and_binary(self):
+        host = HOSTS[2] if os.name == "nt" else HOSTS[1] if __import__("sys").platform == "darwin" else HOSTS[0]
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
             source = root / "source"
             source.mkdir()
-            path = root / "intermediate" / "release" / "deps" / TEST
+            name = TEST + "-0123456789abcdef" + (".exe" if os.name == "nt" else "")
+            path = root / "intermediate" / "release" / "deps" / name
             path.parent.mkdir(parents=True)
-            path.write_bytes(b"binary fixture")
+            if host == HOSTS[0]:
+                header = bytearray(64)
+                header[:6] = b"\x7fELF\x02\x01"
+                header[18:20] = b"\x3e\x00"
+            elif host == HOSTS[1]:
+                header = b"\xcf\xfa\xed\xfe\x0c\x00\x00\x01" + bytes(56)
+            else:
+                header = bytearray(70)
+                header[:2] = b"MZ"
+                header[60:64] = (64).to_bytes(4, "little")
+                header[64:70] = b"PE\x00\x00\x64\x86"
+            path.write_bytes(header)
+            path.chmod(0o755)
             env = {"CARGO_BUILD_BUILD_DIR": str(root / "intermediate")}
             record = {"reason": "compiler-artifact", "executable": str(path), "fresh": False,
-                      "profile": {"opt_level": "3", "test": True},
+                      "profile": PROFILE, "features": [],
+                      "package_id": "path+" + source.as_uri() + "#kleio-db@0.1.0",
                       "manifest_path": str(source / "Cargo.toml"),
-                      "target": {"name": TEST, "kind": ["test"], "src_path": str(source / HARNESS)}}
-            self.assertEqual(artifact(json.dumps(record), source, env)[0], path)
-            for changed in (dict(record, fresh=True),
-                            dict(record, profile={"opt_level": "0", "test": True}),
+                      "target": {"name": TEST, "kind": ["test"], "crate_types": ["bin"],
+                                 "edition": "2021", "doc": False, "doctest": False, "test": True,
+                                 "src_path": str(source / HARNESS)}}
+            finished = '\n{"reason":"build-finished","success":true}'
+            self.assertEqual(artifact(json.dumps(record) + finished, source, env, host)[0], path)
+            strict = load_strict()
+            proof = binary_proof(path, host, strict)
+            self.assertEqual(proof["sha256"], hashlib.sha256(header).hexdigest())
+            for changed in (dict(record, fresh=True), dict(record, features=["default"]),
+                            dict(record, profile=dict(PROFILE, debug_assertions=True, overflow_checks=True, debuginfo=2)),
+                            dict(record, package_id="foreign@9.0.0"),
                             dict(record, executable=str(root / "missing")),
                             dict(record, manifest_path=str(root / "Cargo.toml"))):
                 with self.assertRaises((ValueError, FileNotFoundError)):
-                    artifact(json.dumps(changed), source, env)
+                    artifact(json.dumps(changed) + finished, source, env, host)
+            for changed in (json.dumps(record), json.dumps(record) + "\n" + json.dumps(record) + finished,
+                            json.dumps(record) + finished + "\n" + json.dumps(record),
+                            json.dumps(record) + '\n{"reason":"build-finished","success":false}'):
+                with self.assertRaises(ValueError):
+                    artifact(changed, source, env, host)
+            path.write_bytes(bytes(64))
             with self.assertRaises(ValueError):
-                artifact(json.dumps(record) + "\n" + json.dumps(record), source, env)
+                binary_proof(path, host, strict)
+            with self.assertRaises(ValueError):
+                artifact(json.dumps(record) + finished, source, env, host)
+
+    def test_native_host_declaration(self):
+        version = "rustc 1.97.0 (2d8144b78 2026-07-07)\nhost: " + HOSTS[0] + "\nrelease: 1.97.0\n"
+        validate_toolchain("rustc", version, HOSTS[0])
+        for changed in (version.replace(HOSTS[0], HOSTS[1]), version.replace("1.97.0", "1.96.0"),
+                        version + "host: " + HOSTS[0], ""):
+            with self.assertRaises(ValueError):
+                validate_toolchain("rustc", changed, HOSTS[0])
+
+    def test_compiler_overrides_and_dangling_config_are_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            source, role, home = (root / n for n in ("source", "role", "home"))
+            for p in (source, role, home):
+                p.mkdir()
+            for key in ("CC", "CXX", "AR", "LD", "CARGO_PROFILE_RELEASE_DEBUG", "CARGO_TARGET_DIR"):
+                with patch.dict(os.environ, {"CARGO_HOME": str(home), key: "untrusted"}, clear=True):
+                    with self.assertRaises(ValueError):
+                        cargo_inputs(source, role, None, None)
+            config = source / ".cargo" / "config.toml"
+            config.parent.mkdir()
+            # Windows runners may deny symlink creation to an ordinary user;
+            # preserve the same dangling-entry oracle without a privileged action.
+            if os.name == "nt":
+                exists = os.path.lexists
+                with patch("compare.os.path.lexists", side_effect=lambda p: p == config or exists(p)):
+                    with patch.dict(os.environ, {"CARGO_HOME": str(home)}, clear=True):
+                        with self.assertRaises((ValueError, FileNotFoundError)):
+                            cargo_inputs(source, role, None, None)
+            else:
+                config.symlink_to(root / "missing")
+                with patch.dict(os.environ, {"CARGO_HOME": str(home)}, clear=True):
+                    with self.assertRaises((ValueError, FileNotFoundError)):
+                        cargo_inputs(source, role, None, None)
 
 
 if __name__ == "__main__":

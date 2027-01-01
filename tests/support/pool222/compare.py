@@ -6,8 +6,6 @@ import json
 import os
 from pathlib import Path
 import re
-import stat
-import statistics
 import subprocess
 import sys
 import time
@@ -25,17 +23,13 @@ PROVIDERS = {
     "scripts/darwin_process.py": "f0dd6b2036fa856e8734f82f0e2008f712fef9985196b788d25a227706811cd7",
     "scripts/windows_process.py": "1ef2482060413fa703c97b4c528ca6ce1241a8e0faccaae8627e092f147b8d07",
 }
-HARNESS = "tests/connection_pool_contention_222.rs"
+from records import (
+    CASE, HARNESS, TEST, ORDER, artifact, binary_proof, parse_samples, summarize, validate_toolchain,
+)
+
 ADAPTER = "tests/fixtures/pool222/candidate.rs"
 BASE_ADAPTER = "tests/fixtures/pool222/baseline.rs"
 ALLOCATOR = "tests/support/thread_alloc.rs"
-TEST = "connection_pool_contention_222"
-CASE = "warm_four_worker_two_slot_contention"
-ORDER = ("baseline", "candidate", "candidate", "baseline",
-         "candidate", "baseline", "baseline", "candidate")
-ROW = re.compile(
-    r"pool222 sample=([0-9]+) workers=4 slots=2 ops=16384 ns=([1-9][0-9]*) calls=([0-9]+) bytes=([0-9]+)"
-)
 
 
 def require(condition, detail):
@@ -68,47 +62,6 @@ def blob(root, ref, path):
     return git(root, "show", ref + ":" + path)
 
 
-def parse_samples(stderr, stdout):
-    require("1 passed; 0 failed; 0 ignored" in stdout, "benchmark test did not execute")
-    rows = []
-    for position, line in enumerate(stderr.splitlines()):
-        match = ROW.fullmatch(line)
-        require(match is not None, "unexpected benchmark record: " + line)
-        sample, ns, calls, count = map(int, match.groups())
-        require(sample == position, "duplicate or unordered samples")
-        rows.append({"sample": sample, "ns": ns, "calls": calls, "bytes": count})
-    require(len(rows) == 8, "benchmark sample count changed")
-    return rows
-
-
-def summarize(rows):
-    require(len(rows) == len(ORDER) * 8, "incomplete paired observations")
-    for sequence, role in enumerate(ORDER):
-        subset = [row for row in rows if row["sequence"] == sequence]
-        require(len(subset) == 8 and all(row["role"] == role for row in subset)
-                and {row["sample"] for row in subset} == set(range(8)),
-                "paired role or sample identity mismatch")
-
-    def median(metric, role, sequence=None):
-        return statistics.median(
-            row[metric] for row in rows if row["role"] == role
-            and (sequence is None or row["sequence"] == sequence)
-        )
-
-    medians = {role: {key: median(key, role) for key in ("ns", "calls", "bytes")}
-               for role in ("baseline", "candidate")}
-    ratio = medians["candidate"]["ns"] / medians["baseline"]["ns"]
-    pairs = [median("ns", "candidate", c) / median("ns", "baseline", b)
-             for b, c in ((0, 1), (3, 2), (5, 4), (6, 7))]
-    pair_ratio = statistics.median(pairs)
-    accepted = (ratio <= 1.10 and pair_ratio <= 1.10
-                and all(medians["candidate"][key] <= medians["baseline"][key]
-                        for key in ("calls", "bytes")))
-    return {"medians": medians, "runtime_ratio": ratio,
-            "paired_ratios": pairs, "paired_median": pair_ratio, "passed": accepted,
-            "operations_per_second": {role: 16384e9 / m["ns"] for role, m in medians.items()}}
-
-
 def write_json(path, data):
     with path.open("x", encoding="utf-8") as stream:
         json.dump(data, stream, sort_keys=True, indent=2)
@@ -129,14 +82,20 @@ def provider_modules(atlas, candidate, run):
     require(sha(data) == "e185b16719dcda9c8169d8f3457e75732af5508abafa465786e6678da4d02e8e",
             "output epoch provider drift")
     (directory / "output_epoch.py").write_bytes(data)
+    windows = blob(candidate, BASE, "tests/support/paired225/windows_env.py")
+    require(sha(windows) == "92754f310ce14f8ed687f3ef88f378e1fc5d75b6491936463a01dc97ca0e37cd",
+            "native Windows provider drift")
+    (directory / "windows_env.py").write_bytes(windows)
     sys.path.insert(0, str(directory))
     import strict_checkout
     import process_tree
     import output_epoch
+    import windows_env
     require(Path(strict_checkout.__file__).parent == directory, "strict provider import alias")
     require(Path(process_tree.__file__).parent == directory, "process provider import alias")
     require(Path(output_epoch.__file__).parent == directory, "epoch provider import alias")
-    return strict_checkout, process_tree, output_epoch
+    require(Path(windows_env.__file__).parent == directory, "Windows provider import alias")
+    return strict_checkout, process_tree, output_epoch, windows_env
 
 
 def source_identity(strict, root, commit, production, role):
@@ -188,19 +147,20 @@ def prepare(strict, baseline, candidate, head):
     return {"baseline": identity, "candidate": candidate_identity}
 
 
-def cargo_inputs(root, role_dir, strict):
+def cargo_inputs(root, role_dir, strict, windows_env):
     # A normal hosted native toolchain, no compiler overrides or shared outputs.
     forbidden = ("CARGO_PROFILE_", "CARGO_TARGET_", "CARGO_BUILD_", "CARGO_ENCODED_",
                  "CARGO_SOURCE_", "CARGO_REGISTRIES_", "RUSTFLAGS", "RUSTC", "RUSTDOC",
                  "RUSTUP_TOOLCHAIN", "CC_", "CXX_", "CFLAGS", "CXXFLAGS", "LDFLAGS", "AR_")
-    require(not any(key.startswith(forbidden) for key in os.environ),
-            "unexpected inherited compiler/registry override")
+    require(not any(key.upper().startswith(forbidden) or key.upper() in ("CC", "CXX", "AR", "LD")
+                    for key in os.environ), "unexpected inherited compiler/registry override")
     home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")).resolve(strict=True)
     configs = {}
     for config in {p / ".cargo" / name for p in (root, *root.parents)
                    for name in ("config", "config.toml")} | {home / n for n in ("config", "config.toml")}:
-        if config.exists():
-            require(config.resolve(strict=True) == config and not config.is_symlink(),
+        if os.path.lexists(config):
+            require(config.resolve(strict=True) == config and not config.is_symlink()
+                    and config.is_file(),
                     "aliased Cargo config")
             data = tomllib.loads(config.read_text())
             require(not any(key in data for key in ("source", "patch", "replace", "registries",
@@ -208,6 +168,7 @@ def cargo_inputs(root, role_dir, strict):
                     "Cargo config changes build identity")
             configs[str(config)] = sha_file(config)
     env = dict(os.environ)
+    env.update(windows_env.compile_environment(env))
     for key, name in (("CARGO_TARGET_DIR", "target"), ("CARGO_BUILD_BUILD_DIR", "intermediate")):
         output = role_dir / name
         output.mkdir()
@@ -219,45 +180,23 @@ def cargo_inputs(root, role_dir, strict):
     return env, configs
 
 
-def artifact(lines, source, env):
-    selected = []
-    for line in lines.splitlines():
-        record = json.loads(line)
-        if (record.get("reason") == "compiler-artifact" and record.get("executable")
-                and record["target"]["name"] == TEST):
-            selected.append(record)
-    require(len(selected) == 1, "missing or duplicate executable")
-    record = selected[0]
-    require(record["fresh"] is False and record["profile"]["opt_level"] == "3"
-            and record["profile"]["test"] is True and record["target"]["kind"] == ["test"],
-            "unexpected executable profile/freshness")
-    require(Path(record["manifest_path"]).resolve() == source / "Cargo.toml"
-            and Path(record["target"]["src_path"]).resolve() == source / HARNESS,
-            "artifact source mismatch")
-    executable = Path(record["executable"])
-    require(executable.resolve(strict=True) == executable
-            and executable.parent == Path(env["CARGO_BUILD_BUILD_DIR"]) / "release" / "deps",
-            "artifact output path mismatch")
-    info = executable.lstat()
-    require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and not executable.is_symlink()
-            and not (getattr(info, "st_file_attributes", 0) & 0x400),
-            "artifact is not an ordinary single-link file")
-    return executable, record
-
-
 def main():
     require(sys.dont_write_bytecode, "invoke with Python -B")
     require(os.environ["EXPECTED_BASE"] == BASE, "historical baseline changed: review required")
     head = os.environ["EXPECTED_HEAD"]
+    host = os.environ["EXPECTED_TARGET"]
     require(re.fullmatch("[0-9a-f]{40}", head), "invalid candidate identity")
+    require({"Linux": "x86_64-unknown-linux-gnu", "macOS": "aarch64-apple-darwin",
+             "Windows": "x86_64-pc-windows-msvc"}.get(os.environ.get("RUNNER_OS")) == host,
+            "declared native host does not match runner OS")
     here = Path.cwd().resolve()
     source = {"baseline": here / "control", "candidate": here / "candidate"}
     run = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True) / "kleio222-evidence"
     run.mkdir()
     run_identity = {"nonce": uuid.uuid4().hex, "root": str(run), "base": BASE,
-                    "head": head, "atlas_provider": PIN}
+                    "head": head, "atlas_provider": PIN, "native_target": host}
     write_json(run / "run.json", run_identity)
-    strict, process, epoch_provider = provider_modules(here / "atlas-provider", source["candidate"], run)
+    strict, process, epoch_provider, windows_env = provider_modules(here / "atlas-provider", source["candidate"], run)
     identities = prepare(strict, source["baseline"], source["candidate"], head)
     deadline = time.monotonic() + 35 * 60
 
@@ -277,32 +216,45 @@ def main():
     for role, root in source.items():
         directory = run / role
         directory.mkdir()
-        env, configs = cargo_inputs(root, directory, strict)
+        env, configs = cargo_inputs(root, directory, strict, windows_env)
         initial_outputs = epoch_provider.before_metadata(directory, env, root, strict)
         envs[role] = env
         versions = {}
+        toolchain_files = {}
         for command in ("cargo", "rustc"):
             output = execute([command, "-Vv"], root, env, 15, directory / (command + ".txt"))
             versions[command] = output.stdout.decode()
-            require(re.match(command + r" 1\.97\.0 ", versions[command]), "toolchain mismatch")
+            validate_toolchain(command, versions[command], host)
+            location = execute(["rustup", "which", command], root, env, 15,
+                               directory / (command + "-path.txt"))
+            real = Path(location.stdout.decode().strip())
+            require(real.is_absolute() and real.resolve(strict=True) == real and real.is_file(),
+                    "toolchain binary path alias")
+            toolchain_files[command] = {"path": str(real), "sha256": sha_file(real)}
+        if windows_env.LINKER_KEY in env:
+            real = Path(env[windows_env.LINKER_KEY])
+            toolchain_files["linker"] = {"path": str(real), "sha256": sha_file(real)}
         # Check lock before this sole network-capable step. Compilation is locked/offline.
         execute(["cargo", "fetch", "--locked"], root, {**env, "CARGO_NET_OFFLINE": "false"},
                 300, directory / "fetch.log")
         epoch = epoch_provider.rotate_after_metadata(directory, env, root, strict, initial_outputs)
         command = ["cargo", "test", "--locked", "--offline", "--release",
-                   "-p", "kleio-db", "--test", TEST, "--no-run", "--message-format=json"]
+                   "-p", "kleio-db", "--test", TEST, "--no-default-features", "--no-run",
+                   "--message-format=json"]
         log = directory / "build.jsonl"
         result = execute(command, root, env, 1200, log)
-        path, record = artifact(result.stdout.decode(), root, env)
+        path, record = artifact(result.stdout.decode(), root, env, host)
         executable[role] = path
+        proof = binary_proof(path, host, strict)
         controls = {key: sha(env[key].encode()) for key in
                     ("PATH", "LIB", "LIBPATH", "INCLUDE", "VCToolsInstallDir",
                      "WindowsSdkDir", "WindowsSDKVersion", "UniversalCRTSdkDir",
-                     "UCRTVersion", "CARGO_HOME", "RUSTUP_HOME") if key in env}
+                     "UCRTVersion", "CARGO_HOME", "RUSTUP_HOME", windows_env.LINKER_KEY) if key in env}
         receipt = {"run": run_identity, "identity": identities[role], "command": command, "versions": versions,
-                   "configs": configs, "compile_control_sha256": controls, "output": {k: env[k] for k in
+                   "configs": configs, "compile_control_sha256": controls, "toolchain_files": toolchain_files, "output": {k: env[k] for k in
                    ("CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR")},
-                   "output_epoch": epoch, "artifact": str(path), "artifact_sha256": sha_file(path),
+                   "output_epoch": epoch, "artifact": str(path), "artifact_proof": proof,
+                   "artifact_sha256": proof["sha256"],
                    "compiler_record": record, "build_sha256": sha_file(log),
                    "build_stderr_sha256": sha_file(log.with_suffix(".jsonl.stderr"))}
         epoch_provider.verify_epoch(directory, env, root, strict, epoch)
@@ -311,7 +263,9 @@ def main():
         require(source_identity(strict, root, identities[role]["commit"],
                                 identities[role]["production"], role) == identities[role],
                 "source changed during compilation")
-    require(receipts["baseline"]["versions"] == receipts["candidate"]["versions"], "toolchains differ")
+    require(receipts["baseline"]["versions"] == receipts["candidate"]["versions"]
+            and receipts["baseline"]["toolchain_files"] == receipts["candidate"]["toolchain_files"],
+            "toolchains differ")
     require(receipts["baseline"]["compile_control_sha256"] ==
             receipts["candidate"]["compile_control_sha256"], "compile environment differs")
     for field in ("features", "profile"):
@@ -323,28 +277,61 @@ def main():
     captures = []
     for sequence, role in enumerate(ORDER):
         path = executable[role]
-        require(sha_file(path) == receipts[role]["artifact_sha256"], "artifact changed")
+        require(binary_proof(path, host, strict) == receipts[role]["artifact_proof"], "artifact changed")
         log = run / f"{sequence}-{role}.stdout"
-        result = execute([str(path), "--exact", CASE, "--ignored", "--nocapture"],
+        result = execute([str(path), "--exact", CASE, "--ignored", "--nocapture", "--color", "never"],
                          source[role], envs[role], 90, log)
         for row in parse_samples(result.stderr.decode(), result.stdout.decode()):
             rows.append({**row, "sequence": sequence, "role": role})
+        proof = binary_proof(path, host, strict)
+        require(proof == receipts[role]["artifact_proof"], "artifact changed after run")
+        receipt_path = run / role / "receipt.json"
+        require(json.loads(receipt_path.read_text()) == receipts[role], "role receipt changed")
         captures.append({"run": run_identity, "sequence": sequence, "role": role,
-                         "receipt_sha256": sha_file(run / role / "receipt.json"),
-                         "artifact_sha256": sha_file(path), "stdout_sha256": sha_file(log),
+                         "receipt_sha256": sha_file(receipt_path),
+                         "artifact_sha256": proof["sha256"], "stdout_sha256": sha_file(log),
                          "stderr_sha256": sha_file(log.with_suffix(".stdout.stderr"))})
-        require(sha_file(path) == receipts[role]["artifact_sha256"], "artifact changed after run")
     for role, root in source.items():
         epoch_provider.verify_epoch(run / role, envs[role], root, strict, receipts[role]["output_epoch"])
-        require(sha_file(executable[role]) == receipts[role]["artifact_sha256"], "final binary mismatch")
+        require(binary_proof(executable[role], host, strict) == receipts[role]["artifact_proof"], "final binary mismatch")
         require(source_identity(strict, root, identities[role]["commit"],
                                 identities[role]["production"], role) == identities[role],
                 "source changed during measurement")
-    output = summarize(rows)
+    # Rebind retained files to the actual role receipts and independently parse
+    # every observation before deciding either threshold.
+    replay = []
+    for sequence, capture in enumerate(captures):
+        role = ORDER[sequence]
+        require((capture["run"], capture["sequence"], capture["role"]) ==
+                (run_identity, sequence, role), "capture role/run drift")
+        receipt = run / role / "receipt.json"
+        log = run / f"{sequence}-{role}.stdout"
+        err = log.with_suffix(".stdout.stderr")
+        require(json.loads(receipt.read_text()) == receipts[role]
+                and sha_file(receipt) == capture["receipt_sha256"]
+                and capture["artifact_sha256"] == receipts[role]["artifact_sha256"]
+                and sha_file(log) == capture["stdout_sha256"]
+                and sha_file(err) == capture["stderr_sha256"], "retained receipt/log drift")
+        replay.extend({**row, "sequence": sequence, "role": role}
+                      for row in parse_samples(err.read_bytes().decode(), log.read_bytes().decode()))
+    require(replay == rows, "retained observations differ from measured records")
+    output = summarize(replay)
     write_json(run / "captures.json", captures)
-    write_json(run / "rows.json", rows)
+    write_json(run / "rows.json", replay)
     write_json(run / "summary.json", output)
     print(json.dumps(output, indent=2, sort_keys=True))
+    warm = execute(["cargo", "test", "--locked", "--offline", "--release", "-p", "kleio-db",
+                    "--no-default-features", "--test", "connection_pool_allocation", "--", "--nocapture"],
+                   source["candidate"], envs["candidate"], 300, run / "warm-allocation.stdout")
+    warm_stdout = warm.stdout.decode()
+    require("running 2 tests" in warm_stdout
+            and "cold_factory_grant_and_warm_checkout_have_no_calling_thread_allocations ... ok" in warm_stdout
+            and len(re.findall(r"(?m)^test result: ok\. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in [0-9]+\.[0-9]{2}s$", warm_stdout)) == 1,
+            "warm/cold allocation tests did not execute")
+    require(source_identity(strict, source["candidate"], head, head, "candidate")
+            == identities["candidate"], "source changed during warm allocation test")
+    require(binary_proof(executable["candidate"], host, strict) ==
+            receipts["candidate"]["artifact_proof"], "paired artifact changed after warm check")
     require(output["passed"], "warm runtime or allocation regression")
 
 

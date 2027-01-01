@@ -73,7 +73,7 @@ fn warm_four_worker_two_slot_contention() {
         let pair = Barrier::new(2);
         let ready = Barrier::new(WORKERS + 1);
         let start = Barrier::new(WORKERS + 1);
-        let (ns, allocations, bytes) = thread::scope(|scope| {
+        let (ns, workers) = thread::scope(|scope| {
             let workers: Vec<_> = (0..WORKERS)
                 .map(|_| {
                     scope.spawn(|| {
@@ -96,14 +96,11 @@ fn warm_four_worker_two_slot_contention() {
             ready.wait();
             let started = Instant::now();
             start.wait();
-            let mut calls = 0;
-            let mut bytes = 0;
-            for worker in workers {
-                let (c, b) = worker.join().unwrap();
-                calls += c;
-                bytes += b;
+            let mut attempts = [(0usize, 0usize); WORKERS];
+            for (index, worker) in workers.into_iter().enumerate() {
+                attempts[index] = worker.join().unwrap();
             }
-            (started.elapsed().as_nanos(), calls, bytes)
+            (started.elapsed().as_nanos(), attempts)
         });
         let stats = pool.stats().unwrap();
         assert_eq!(
@@ -111,9 +108,12 @@ fn warm_four_worker_two_slot_contention() {
             (2, 0, 2, 2)
         );
         assert_eq!(active.load(Ordering::Acquire), 0);
+        let allocations = workers.iter().try_fold(0usize, |n, (c, _)| n.checked_add(*c)).unwrap();
+        let bytes = workers.iter().try_fold(0usize, |n, (_, b)| n.checked_add(*b)).unwrap();
         eprintln!(
-            "pool222 sample={sample} workers={WORKERS} slots=2 ops={} ns={ns} calls={allocations} bytes={bytes}",
-            WORKERS * PER_WORKER,
+            "pool222 sample={sample} workers={WORKERS} slots=2 ops={} ns={ns} calls={allocations} bytes={bytes} w0={}:{} w1={}:{} w2={}:{} w3={}:{}",
+            WORKERS * PER_WORKER, workers[0].0, workers[0].1, workers[1].0, workers[1].1,
+            workers[2].0, workers[2].1, workers[3].0, workers[3].1,
         );
     }
 }
