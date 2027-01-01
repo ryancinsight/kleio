@@ -190,11 +190,17 @@ where
         let ready = !inner.available.is_empty();
         drop(inner);
         if free_capacity || ready {
-            self.connection_available.notify_one();
-            #[cfg(test)]
-            TIMEOUT_HANDOFFS.with(|count| count.set(count.get() + 1));
+            self.notify_timeout_waiter();
         }
         OxidbError::Other("Timeout waiting for connection".into())
+    }
+
+    // Keep the test-only witness coupled to the single handoff call site.
+    #[inline]
+    fn notify_timeout_waiter(&self) {
+        self.connection_available.notify_one();
+        #[cfg(test)]
+        TIMEOUT_HANDOFFS.with(|count| count.set(count.get() + 1));
     }
 
     fn grant_reserved<const CREATED: bool>(
