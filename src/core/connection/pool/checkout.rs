@@ -170,11 +170,7 @@ where
             // spent < timeout here; saturation also preserves the full Duration range.
             let remaining = timeout.saturating_sub(spent);
             // Reuse the returned guard when checking availability after a notification.
-            let (guard, timeout_result) = self
-                .inner
-                .connection_available
-                .wait_timeout(inner, remaining)
-                .with_static_context("Failed to wait for connection")?;
+            let (guard, timeout_result) = self.inner.wait_timeout(inner, remaining)?;
             if timeout_result.timed_out() {
                 return Err(self.timeout_handoff(guard));
             }

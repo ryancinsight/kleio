@@ -31,7 +31,7 @@ fn resumed_wait_rechecks_budget_before_reserving_a_notified_connection() {
         // Keep its lease available, then expire its logical clock before
         // allowing the notified caller to reacquire metadata.
         let mut guard = pool.inner.lock().unwrap();
-        assert_eq!(guard.in_use, 1);
+        assert_eq!((guard.in_use, guard.waiters), (1, 1));
         // Model an already validated return, synchronizing the ready publication,
         // notification and clock boundary under the same metadata guard.
         guard.available.push_back(held.connection.take().unwrap());
@@ -45,6 +45,7 @@ fn resumed_wait_rechecks_budget_before_reserving_a_notified_connection() {
     });
     let stats = pool.stats().unwrap();
     assert_eq!((stats.available, stats.in_use, stats.total), (1, 0, 1));
+    assert_eq!(pool.inner.lock().unwrap().waiters, 0);
     let next = pool.get_connection().unwrap();
     assert_eq!(next.as_ref().unwrap().connection_id(), id);
 }
@@ -139,7 +140,7 @@ fn expiration_hands_a_ready_notification_to_the_other_live_waiter() {
         // wake must not consume the synthetic deadline. Publish ready state and
         // mark its clock boundary together under the same guard.
         let mut guard = pool.inner.lock().unwrap();
-        assert_eq!(guard.in_use, 1);
+        assert_eq!((guard.in_use, guard.waiters), (1, 2));
         guard.available.push_back(held.connection.take().unwrap());
         guard.in_use -= 1;
         published.store(true, Ordering::Release);
@@ -172,6 +173,7 @@ fn expiration_hands_a_ready_notification_to_the_other_live_waiter() {
         assert_eq!((timed_out, checked_out), (1, 1));
     });
     assert_eq!(pool.stats().unwrap().available, 1);
+    assert_eq!(pool.inner.lock().unwrap().waiters, 0);
 }
 
 #[test]

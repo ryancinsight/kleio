@@ -46,7 +46,7 @@ fn close_notifies_waiting_observers_and_public_checkout_rejects() {
             let state = pool.inner.lock().unwrap();
             assert_eq!(state.in_use, 1);
             waiting_tx.send(()).unwrap();
-            let (state, timeout) = pool.inner.connection_available.wait_timeout_while(
+            let (state, timeout) = pool.inner.wait_timeout_while(
                 state, Duration::from_secs(5), |state| !state.closed
             ).unwrap();
             assert!(!timeout.timed_out());
@@ -149,7 +149,6 @@ fn closing_during_maintenance_creation_does_not_join_blocked_callback() {
     disposed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     let state = metadata.lock().unwrap();
     let (state, timeout) = metadata
-        .connection_available
         .wait_timeout_while(state, Duration::from_secs(5), |state| state.in_use != 0)
         .unwrap();
     assert!(!timeout.timed_out());
@@ -247,7 +246,6 @@ fn maintenance_factory_observes_cooperative_closure_and_releases_reservation() {
     let state = pool.inner.lock().unwrap();
     let (state, timeout) = pool
         .inner
-        .connection_available
         .wait_timeout_while(state, Duration::from_secs(5), |state| state.in_use != 0)
         .unwrap();
     assert!(!timeout.timed_out());

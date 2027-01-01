@@ -39,7 +39,6 @@ fn failed_return_notifies_every_waiter_that_capacity_is_free() {
                 started.send(()).unwrap();
                 let (state, timeout) = owner
                     .inner
-                    .connection_available
                     .wait_timeout_while(state, Duration::from_secs(5), |state| {
                         state.total_connections() == 1
                     })

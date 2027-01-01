@@ -119,8 +119,13 @@ impl<'a, T: PoolableConnection> SlotReservation<'a, T> {
         inner.available.push_back(connection);
         inner.in_use -= 1;
         self.transferred = true;
+        let waiting = inner.waiters != 0;
         drop(inner);
-        self.inner.connection_available.notify_one();
+        // A new waiter acquiring metadata after publication observes the
+        // ready connection itself. Only an already registered waiter needs a wake.
+        if waiting {
+            self.inner.notify_ready_waiter();
+        }
         Ok(())
     }
 }
@@ -146,6 +151,8 @@ struct PoolInner<T: PoolableConnection> {
     available: VecDeque<T>,
     /// Checked-out connections and candidates reserved for validation/reset/disposal
     in_use: usize,
+    /// Observers registered before releasing metadata into the condition wait.
+    waiters: usize,
     /// Pool configuration
     config: PoolConfig,
     /// Terminal logical state, protected with the queue and reservation counts.
@@ -154,7 +161,7 @@ struct PoolInner<T: PoolableConnection> {
 
 impl<T: PoolableConnection> PoolInner<T> {
     const fn new(config: PoolConfig) -> Self {
-        Self { available: VecDeque::new(), in_use: 0, config, closed: false }
+        Self { available: VecDeque::new(), in_use: 0, waiters: 0, config, closed: false }
     }
 
     fn total_connections(&self) -> usize {
@@ -278,6 +285,7 @@ pub struct ConnectionPool<F: ConnectionFactory> {
 }
 
 mod checkout;
+mod wait;
 
 impl<F: ConnectionFactory> ConnectionPool<F> {
     /// Close the pool permanently, rejecting new and late grants/publications.
