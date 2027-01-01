@@ -42,7 +42,19 @@ def prepare(root,role,source):
     q.strict.strict_checkout(source,commit,required=('Cargo.toml','Cargo.lock',FIXTURE))
     return commit
 
-def ensure_dirs(source,env,fresh):
+def ensure_dirs(root,role,source,env,fresh):
+    q.require(role in REVISIONS and root.resolve(strict=True)==root and
+              source==root/role/'source' and source.resolve(strict=True)==source,
+              'diagnostic source role path mismatch')
+    output=Path(env['CARGO_TARGET_DIR']);intermediate=Path(env['CARGO_BUILD_BUILD_DIR'])
+    q.require(output==root/role/'target' and intermediate==root/role/'intermediate',
+              'diagnostic output pair differs from role')
+    paths={root/r/sub for r in REVISIONS for sub in ('target','intermediate')}
+    q.require(all(p.resolve(strict=True)==p for p in paths),'diagnostic output path alias')
+    identities={(p.stat().st_dev,p.stat().st_ino) for p in paths}
+    q.require(len(identities)==6,'diagnostic role output identity alias')
+    q.require(all(not p.is_relative_to(other) for p in paths for other in paths-{p}),
+              'nested diagnostic output directories')
     keys=('CARGO_TARGET_DIR','CARGO_BUILD_BUILD_DIR')
     saved={k:os.environ.get(k) for k in keys}
     try:
@@ -54,19 +66,21 @@ def ensure_dirs(source,env,fresh):
             if v is None:os.environ.pop(k,None)
             else:os.environ[k]=v
 
+def diagnostic_command():
+    return ['cargo','test','--offline','--locked','--release','-p','kleio-db','--no-run','--message-format=json','--no-default-features','--test',TEST]
+
 def build(root,role):
     rq=root/role
-    for sub in ('target','intermediate','artifacts'):(rq/sub).mkdir(parents=True)
     source=rq/'source';commit=prepare(root,role,source)
     env,inputs=q.cargo_env(root,role,source)
-    ensure_dirs(source,env,True)
+    ensure_dirs(root,role,source,env,True)
     versions=q.tool_versions(source,env)
     q.log_result(rq/'fetch.log',q.native(['cargo','fetch','--locked'],cwd=source,env=dict(env,CARGO_NET_OFFLINE='false'),timeout=300))
     meta=q.native(['cargo','metadata','--offline','--locked','--format-version','1','--no-default-features'],cwd=source,env=env,timeout=120)
     q.log_result(rq/'metadata.json',meta)
     pkg=q.metadata_contract(meta.stdout,source,env)
-    ensure_dirs(source,env,True)
-    cmd=['cargo','test','--offline','--locked','--release','-p','kleio-db','--no-run','--message-format=json','--no-default-features','--test',TEST]
+    ensure_dirs(root,role,source,env,True)
+    cmd=diagnostic_command()
     cp=q.native(cmd,cwd=source,env=env,timeout=1200)
     q.log_result(rq/'build.jsonl',cp)
     # Reuse the exact same artifact contract, selecting the one diagnostic
@@ -74,24 +88,40 @@ def build(root,role):
     record=q.artifact_contract(cp.stdout.decode('utf-8'),source,env,pkg,harness=(TEST,))[TEST]
     q.strict.strict_checkout(source,commit,required=('Cargo.toml','Cargo.lock',FIXTURE))
     q.require(q.sha(source/'Cargo.lock')==LOCKS[role],'diagnostic lock changed')
-    ensure_dirs(source,env,False)
+    ensure_dirs(root,role,source,env,False)
     p=Path(record['artifact_source'])
     artifact=q.artifact_identity(Path(env['CARGO_TARGET_DIR'])/'release'/'deps',p,hash_bytes=True)
     q.require(artifact['file_identity']==record['source_identity'],'diagnostic executable identity drift')
     receipt={'role':role,'engine':REVISIONS[role],'checkout':commit,'lock':LOCKS[role],
              'tree':q.git_raw(source,'rev-parse','HEAD^{tree}').decode().strip(),'source':str(source),
              'inputs':inputs,'versions':versions,'command':cmd,'metadata_sha256':q.sha(rq/'metadata.json'),
-             'build_sha256':q.sha(rq/'build.jsonl'),'record':record,'artifact':artifact}
+             'metadata_stderr_sha256':q.sha(rq/'metadata.json.stderr'),'fetch_sha256':q.sha(rq/'fetch.log'),
+             'fetch_stderr_sha256':q.sha(rq/'fetch.log.stderr'),'build_sha256':q.sha(rq/'build.jsonl'),
+             'build_stderr_sha256':q.sha(rq/'build.jsonl.stderr'),'record':record,'artifact':artifact}
     q.write_json(rq/'receipt.json',receipt)
     return receipt,env
 
 def verify_role(root,r,env):
-    source=Path(r['source']);rq=root/r['role']
+    role=r['role'];source=Path(r['source']);rq=root/role
+    ensure_dirs(root,role,source,env,False)
+    q.require(r['engine']==REVISIONS[role] and r['lock']==LOCKS[role],'diagnostic role revision mismatch')
     q.strict.strict_checkout(source,r['checkout'],required=('Cargo.toml','Cargo.lock',FIXTURE))
-    q.require(q.sha(source/'Cargo.lock')==r['lock'],'diagnostic source changed')
-    q.require(q.read_json(rq/'receipt.json')==r and q.sha(rq/'metadata.json')==r['metadata_sha256'] and
-              q.sha(rq/'build.jsonl')==r['build_sha256'],'diagnostic receipt changed')
-    ensure_dirs(source,env,False)
+    q.require(q.sha(source/'Cargo.lock')==r['lock'] and
+              q.git_raw(source,'rev-parse','HEAD^{tree}').decode().strip()==r['tree'],'diagnostic source changed')
+    current_env,inputs=q.cargo_env(root,role,source)
+    q.require(current_env==env and inputs==r['inputs'],'diagnostic configuration/environment drift')
+    q.require(q.tool_versions(source,current_env)==r['versions'],'diagnostic compiler drift')
+    q.require(q.read_json(rq/'receipt.json')==r and r['command']==diagnostic_command(),'diagnostic receipt/command changed')
+    for field,path in [('metadata_sha256','metadata.json'),('metadata_stderr_sha256','metadata.json.stderr'),
+                       ('fetch_sha256','fetch.log'),('fetch_stderr_sha256','fetch.log.stderr'),
+                       ('build_sha256','build.jsonl'),('build_stderr_sha256','build.jsonl.stderr')]:
+        q.require(q.sha(rq/path)==r[field],'diagnostic command evidence drift')
+    pkg=q.metadata_contract((rq/'metadata.json').read_bytes(),source,current_env)
+    actual=q.artifact_contract((rq/'build.jsonl').read_text(),source,current_env,pkg,harness=(TEST,))[TEST]
+    q.require(actual==r['record'],'diagnostic artifact report changed')
+    p=Path(actual['artifact_source'])
+    q.require(q.artifact_identity(Path(env['CARGO_TARGET_DIR'])/'release'/'deps',p,hash_bytes=True)==r['artifact'],
+              'diagnostic executable mutated after measurement')
 
 def call(r,env,case,ignored):
     p=Path(r['record']['artifact_source'])
@@ -130,6 +160,8 @@ def summarize(rows):
 def main():
     q.RUN_DEADLINE=time.monotonic()+1800
     root=q.ROOT/'point-diagnostic';root.mkdir()
+    for role in REVISIONS:
+        for sub in ('target','intermediate','artifacts'):(root/role/sub).mkdir(parents=True)
     # This workflow's candidate checkout contains its own existing cargo
     # target from the original comparison. Create separate clean clones for
     # every diagnostic role; no source bytes or output directories reused.
