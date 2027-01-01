@@ -12,6 +12,7 @@ import subprocess
 import sys
 import time
 import tomllib
+import uuid
 
 BASE = "7669c3ee305534de1f63faa80aaf825188e8b755"
 PIN = "35f487503a971e26cd52f9bc3444d4a88eb20421"
@@ -253,6 +254,9 @@ def main():
     source = {"baseline": here / "control", "candidate": here / "candidate"}
     run = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True) / "kleio222-evidence"
     run.mkdir()
+    run_identity = {"nonce": uuid.uuid4().hex, "root": str(run), "base": BASE,
+                    "head": head, "atlas_provider": PIN}
+    write_json(run / "run.json", run_identity)
     strict, process, epoch_provider = provider_modules(here / "atlas-provider", source["candidate"], run)
     identities = prepare(strict, source["baseline"], source["candidate"], head)
     deadline = time.monotonic() + 35 * 60
@@ -262,8 +266,10 @@ def main():
         require(remaining > 0, "qualification deadline reached")
         result = process.run(command, cwd=root, env=env, timeout=min(remaining, limit),
                              stdout_limit=32 * 1024 * 1024, stderr_limit=16 * 1024 * 1024)
-        log.write_bytes(result.stdout)
-        log.with_suffix(log.suffix + ".stderr").write_bytes(result.stderr)
+        with log.open("xb") as stream:
+            stream.write(result.stdout)
+        with log.with_suffix(log.suffix + ".stderr").open("xb") as stream:
+            stream.write(result.stderr)
         require(result.returncode == 0, f"qualification command failed: {log.name}")
         return result
 
@@ -293,7 +299,7 @@ def main():
                     ("PATH", "LIB", "LIBPATH", "INCLUDE", "VCToolsInstallDir",
                      "WindowsSdkDir", "WindowsSDKVersion", "UniversalCRTSdkDir",
                      "UCRTVersion", "CARGO_HOME", "RUSTUP_HOME") if key in env}
-        receipt = {"identity": identities[role], "command": command, "versions": versions,
+        receipt = {"run": run_identity, "identity": identities[role], "command": command, "versions": versions,
                    "configs": configs, "compile_control_sha256": controls, "output": {k: env[k] for k in
                    ("CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR")},
                    "output_epoch": epoch, "artifact": str(path), "artifact_sha256": sha_file(path),
@@ -314,13 +320,19 @@ def main():
     require(receipts["baseline"]["artifact_sha256"] != receipts["candidate"]["artifact_sha256"],
             "baseline/candidate binary alias")
     rows = []
+    captures = []
     for sequence, role in enumerate(ORDER):
         path = executable[role]
         require(sha_file(path) == receipts[role]["artifact_sha256"], "artifact changed")
+        log = run / f"{sequence}-{role}.stdout"
         result = execute([str(path), "--exact", CASE, "--ignored", "--nocapture"],
-                         source[role], envs[role], 90, run / f"{sequence}-{role}.stdout")
+                         source[role], envs[role], 90, log)
         for row in parse_samples(result.stderr.decode(), result.stdout.decode()):
             rows.append({**row, "sequence": sequence, "role": role})
+        captures.append({"run": run_identity, "sequence": sequence, "role": role,
+                         "receipt_sha256": sha_file(run / role / "receipt.json"),
+                         "artifact_sha256": sha_file(path), "stdout_sha256": sha_file(log),
+                         "stderr_sha256": sha_file(log.with_suffix(".stdout.stderr"))})
         require(sha_file(path) == receipts[role]["artifact_sha256"], "artifact changed after run")
     for role, root in source.items():
         epoch_provider.verify_epoch(run / role, envs[role], root, strict, receipts[role]["output_epoch"])
@@ -329,6 +341,7 @@ def main():
                                 identities[role]["production"], role) == identities[role],
                 "source changed during measurement")
     output = summarize(rows)
+    write_json(run / "captures.json", captures)
     write_json(run / "rows.json", rows)
     write_json(run / "summary.json", output)
     print(json.dumps(output, indent=2, sort_keys=True))
