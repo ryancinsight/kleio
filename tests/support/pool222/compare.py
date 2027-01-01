@@ -139,6 +139,38 @@ def prepare(strict, baseline, candidate, head):
     return {"baseline": identity, "candidate": candidate_identity}
 
 
+def cargo_configs(root, home, strict):
+    # Cargo searches the checkout and each ancestor, plus its effective home.
+    # Inventory both names, including dangling entries, and bind their bytes
+    # and ordinary file identity; absent directories/entries are meaningful.
+    require(home.is_absolute() and home.resolve(strict=True) == home and home.is_dir(),
+            "Cargo home alias")
+    directories = {parent / ".cargo" for parent in (root, *root.parents)} | {home}
+    configs = {}
+    for directory in sorted(directories):
+        if not os.path.lexists(directory):
+            continue
+        require(directory.resolve(strict=True) == directory and not directory.is_symlink()
+                and strict._ordinary(directory.lstat(), True), "aliased Cargo config directory")
+        for name in ("config", "config.toml"):
+            config = directory / name
+            if not os.path.lexists(config):
+                continue
+            require(config.resolve(strict=True) == config and not config.is_symlink()
+                    and config.is_file(), "aliased Cargo config")
+            proof, raw = file_proof(strict, directory, config, read=True)
+            data = tomllib.loads(raw.decode())
+            require(not any(key in data for key in ("source", "patch", "replace", "registries",
+                                                    "build", "target", "profile", "env")),
+                    "Cargo config changes build identity")
+            configs[str(config)] = proof
+    return configs
+
+
+def validate_cargo_configs(root, home, expected, strict):
+    require(cargo_configs(root, home, strict) == expected, "Cargo config inventory or identity changed")
+
+
 def cargo_inputs(root, role_dir, strict, windows_env):
     # A normal hosted native toolchain, no compiler overrides or shared outputs.
     forbidden = ("CARGO_PROFILE_", "CARGO_TARGET_", "CARGO_BUILD_", "CARGO_ENCODED_",
@@ -146,21 +178,10 @@ def cargo_inputs(root, role_dir, strict, windows_env):
                  "RUSTUP_TOOLCHAIN", "CC_", "CXX_", "CFLAGS", "CXXFLAGS", "LDFLAGS", "AR_")
     require(not any(key.upper().startswith(forbidden) or key.upper() in ("CC", "CXX", "AR", "LD")
                     for key in os.environ), "unexpected inherited compiler/registry override")
-    home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")).resolve(strict=True)
-    configs = {}
-    for config in {p / ".cargo" / name for p in (root, *root.parents)
-                   for name in ("config", "config.toml")} | {home / n for n in ("config", "config.toml")}:
-        if os.path.lexists(config):
-            require(config.resolve(strict=True) == config and not config.is_symlink()
-                    and config.is_file(),
-                    "aliased Cargo config")
-            proof, raw = file_proof(strict, config.parent, config, read=True)
-            data = tomllib.loads(raw.decode())
-            require(not any(key in data for key in ("source", "patch", "replace", "registries",
-                                                    "build", "target", "profile", "env")),
-                    "Cargo config changes build identity")
-            configs[str(config)] = proof
+    home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
+    configs = cargo_configs(root, home, strict)
     env = dict(os.environ)
+    env["CARGO_HOME"] = str(home)
     env.update(windows_env.compile_environment(env))
     for key, name in (("CARGO_TARGET_DIR", "target"), ("CARGO_BUILD_BUILD_DIR", "intermediate")):
         output = role_dir / name
@@ -193,26 +214,41 @@ def main():
     evidence.write_json(run / "run.json", run_identity)
     identities = prepare(strict, source["baseline"], source["candidate"], head)
     deadline = time.monotonic() + 35 * 60
+    config_expectations = {}
+
+    def verify_configs():
+        for root, (home, expected) in config_expectations.items():
+            validate_cargo_configs(root, home, expected, strict)
 
     def execute(command, root, env, limit, log):
         evidence.verify_all()
+        verify_configs()
         remaining = deadline - time.monotonic()
         require(remaining > 0, "qualification deadline reached")
         result = process.run(command, cwd=root, env=env, timeout=min(remaining, limit),
                              stdout_limit=32 * 1024 * 1024, stderr_limit=16 * 1024 * 1024)
         evidence.verify_all()
+        verify_configs()
         evidence.write(log, result.stdout)
         evidence.write(log.with_suffix(log.suffix + ".stderr"), result.stderr)
         require(result.returncode == 0, f"qualification command failed: {log.name}")
         return result
 
-    executable, envs, receipts = {}, {}, {}
+    executable, envs, receipts, preflight = {}, {}, {}, {}
+    # Bind both role inventories before any toolchain or Cargo command starts.
     for role, root in source.items():
         directory = run / role
         directory.mkdir()
         env, configs = cargo_inputs(root, directory, strict, windows_env)
-        initial_outputs = epoch_provider.before_metadata(directory, env, root, strict)
+        config_expectations[root] = (Path(env["CARGO_HOME"]), configs)
+        preflight[role] = epoch_provider.before_metadata(directory, env, root, strict)
         envs[role] = env
+    verify_configs()
+    for role, root in source.items():
+        directory = run / role
+        env = envs[role]
+        configs = config_expectations[root][1]
+        initial_outputs = preflight[role]
         versions = {}
         toolchain_files = {}
         for command in ("cargo", "rustc"):
@@ -272,6 +308,7 @@ def main():
 
     def verify_roles():
         evidence.verify_all()
+        verify_configs()
         require(evidence.read_json(run / "run.json") == run_identity, "run identity drift")
         for role, root in source.items():
             receipt = receipts[role]

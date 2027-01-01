@@ -8,7 +8,7 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
-from compare import cargo_inputs
+from compare import cargo_inputs, cargo_configs, validate_cargo_configs
 from records import (
     ORDER, TEST, CASE, HARNESS, HOSTS, PROFILE, artifact, binary_proof,
     parse_samples, parse_warm, summarize, validate_toolchain,
@@ -247,6 +247,7 @@ class ComparatorTests(unittest.TestCase):
                 with patch.dict(os.environ, {"CARGO_HOME": str(home), key: "untrusted"}, clear=True):
                     with self.assertRaises(ValueError):
                         cargo_inputs(source, role, None, None)
+            strict = load_strict()
             config = source / ".cargo" / "config.toml"
             config.parent.mkdir()
             # Windows runners may deny symlink creation to an ordinary user;
@@ -256,12 +257,67 @@ class ComparatorTests(unittest.TestCase):
                 with patch("compare.os.path.lexists", side_effect=lambda p: p == config or exists(p)):
                     with patch.dict(os.environ, {"CARGO_HOME": str(home)}, clear=True):
                         with self.assertRaises((ValueError, FileNotFoundError)):
-                            cargo_inputs(source, role, None, None)
+                            cargo_inputs(source, role, strict, None)
             else:
                 config.symlink_to(root / "missing")
                 with patch.dict(os.environ, {"CARGO_HOME": str(home)}, clear=True):
                     with self.assertRaises((ValueError, FileNotFoundError)):
-                        cargo_inputs(source, role, None, None)
+                        cargo_inputs(source, role, strict, None)
+
+    def test_external_config_inventory_detects_add_remove_replace_change_and_alias(self):
+        strict = load_strict()
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch).resolve()
+            home, source = root / "cargo-home", root / "parent" / "source"
+            home.mkdir()
+            source.mkdir(parents=True)
+            ancestor = source.parent / ".cargo"
+            ancestor.mkdir()
+            config = ancestor / "config.toml"
+            home_config = home / "config"
+            config.write_text("[net]\nretry = 2\n")
+            baseline = cargo_configs(source, home, strict)
+            self.assertIn(str(config), baseline)
+            validate_cargo_configs(source, home, baseline, strict)
+            home_config.write_text("[net]\nretry = 1\n")
+            with self.assertRaises(ValueError):
+                validate_cargo_configs(source, home, baseline, strict)
+            home_config.unlink()
+            validate_cargo_configs(source, home, baseline, strict)
+            config.write_text("[net]\nretry = 3\n")
+            current = cargo_configs(source, home, strict)
+            self.assertNotEqual(current, baseline)
+            with self.assertRaises(ValueError):
+                validate_cargo_configs(source, home, baseline, strict)
+            config.rename(ancestor / "retired")
+            config.write_text("[net]\nretry = 3\n")
+            with self.assertRaises(ValueError):
+                validate_cargo_configs(source, home, current, strict)
+            config.unlink()
+            self.assertNotIn(str(config), cargo_configs(source, home, strict))
+            with self.assertRaises(ValueError):
+                validate_cargo_configs(source, home, current, strict)
+            config.write_text("[build]\nrustflags = ['-Copt-level=0']\n")
+            with self.assertRaises(ValueError):
+                cargo_configs(source, home, strict)
+            config.unlink()
+            if os.name != "nt":
+                config.symlink_to(root / "missing")
+                with self.assertRaises((ValueError, FileNotFoundError)):
+                    cargo_configs(source, home, strict)
+                config.unlink()
+                config.symlink_to(ancestor / "retired")
+                with self.assertRaises(ValueError):
+                    cargo_configs(source, home, strict)
+                config.unlink()
+                (source / ".cargo").symlink_to(root / "missing-directory", target_is_directory=True)
+                with self.assertRaises((ValueError, FileNotFoundError)):
+                    cargo_configs(source, home, strict)
+            else:
+                original = os.path.lexists
+                with patch("compare.os.path.lexists", side_effect=lambda p: p == config or original(p)):
+                    with self.assertRaises((ValueError, FileNotFoundError)):
+                        cargo_configs(source, home, strict)
 
 
 if __name__ == "__main__":
