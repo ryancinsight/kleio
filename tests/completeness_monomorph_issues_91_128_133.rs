@@ -798,3 +798,291 @@ fn issue_128_vector_column_nonfinite_f32_roundtrips_without_corrupting_scans() {
     }
     assert!(saw_nonfinite && saw_finite);
 }
+
+#[test]
+fn issue_128_hash_join_float_decimal_nan_and_on_disk_vector_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let v4_path = dir.path().join("join_v4");
+    {
+        let mut db = Connection::open_sql_transactional(&v4_path).unwrap();
+        db.execute("CREATE TABLE f (id INTEGER PRIMARY KEY, x FLOAT)").unwrap();
+        db.execute("CREATE TABLE d (id INTEGER PRIMARY KEY, y DECIMAL(38, 38))").unwrap();
+        db.execute("CREATE TABLE dwide (id INTEGER PRIMARY KEY, y DECIMAL(20, 2))").unwrap();
+        db.execute("CREATE TABLE f2 (id INTEGER PRIMARY KEY, x FLOAT)").unwrap();
+
+        db.execute_with_params(
+            "INSERT INTO f VALUES (?, ?)",
+            &[Value::Integer(1), Value::Float(1.5)],
+        )
+        .unwrap();
+        db.execute_with_params(
+            "INSERT INTO f VALUES (?, ?)",
+            &[Value::Integer(2), Value::Float(f64::NAN)],
+        )
+        .unwrap();
+        db.execute_with_params(
+            "INSERT INTO f VALUES (?, ?)",
+            &[Value::Integer(3), Value::Float(-0.0)],
+        )
+        .unwrap();
+        db.execute_with_params(
+            "INSERT INTO f VALUES (?, ?)",
+            &[Value::Integer(4), Value::Float(2.0_f64.powi(-38))],
+        )
+        .unwrap();
+        db.execute_with_params(
+            "INSERT INTO f VALUES (?, ?)",
+            &[Value::Integer(5), Value::Float((1u64 << 53) as f64)],
+        )
+        .unwrap();
+
+        db.execute("INSERT INTO dwide VALUES (10, 1.50)").unwrap();
+        db.execute("INSERT INTO dwide VALUES (20, 0.00)").unwrap();
+        db.execute("INSERT INTO dwide VALUES (30, 9007199254740992.00)").unwrap();
+        db.execute("INSERT INTO dwide VALUES (31, 9007199254740993.00)").unwrap();
+
+        // Exact 2^-38 = 5^38 * 10^-38 at max Decimal scale=38
+        db.execute("INSERT INTO d VALUES (40, 0.00000000000363797880709171295166015625)").unwrap();
+
+        db.execute_with_params(
+            "INSERT INTO f2 VALUES (?, ?)",
+            &[Value::Integer(100), Value::Float(f64::NAN)],
+        )
+        .unwrap();
+    }
+
+    // Reopen v4 from disk to verify persistence and confirm hash INNER JOIN agrees with CROSS JOIN + WHERE.
+    let mut db = Connection::open_sql_transactional(&v4_path).unwrap();
+    let cross_fd = data_rows(
+        db.query("SELECT f.id, dwide.id FROM f CROSS JOIN dwide WHERE f.x = dwide.y ORDER BY f.id")
+            .unwrap(),
+    );
+    let inner_fd = data_rows(
+        db.query("SELECT f.id, dwide.id FROM f INNER JOIN dwide ON f.x = dwide.y ORDER BY f.id")
+            .unwrap(),
+    );
+    assert_eq!(
+        inner_fd,
+        vec![
+            vec![Value::Integer(1), Value::Integer(10)],
+            vec![Value::Integer(3), Value::Integer(20)],
+            vec![Value::Integer(5), Value::Integer(30)],
+        ]
+    );
+    assert_eq!(inner_fd, cross_fd, "INNER JOIN FLOAT=DECIMAL must match CROSS JOIN+WHERE");
+
+    let inner_dyadic = data_rows(
+        db.query("SELECT f.id, d.id FROM f INNER JOIN d ON f.x = d.y ORDER BY f.id").unwrap(),
+    );
+    assert_eq!(inner_dyadic, vec![vec![Value::Integer(4), Value::Integer(40)]]);
+
+    let cross_nan =
+        data_rows(db.query("SELECT f.id, f2.id FROM f CROSS JOIN f2 WHERE f.x = f2.x").unwrap());
+    let inner_nan =
+        data_rows(db.query("SELECT f.id, f2.id FROM f INNER JOIN f2 ON f.x = f2.x").unwrap());
+    assert_eq!(inner_nan, vec![vec![Value::Integer(2), Value::Integer(100)]]);
+    assert_eq!(inner_nan, cross_nan);
+
+    // On-disk VECTOR[4] round-trip across close + reopen with NaN / +/-Infinity.
+    let vec_path = dir.path().join("vecs_disk.db");
+    {
+        let mut vdb = Connection::open(&vec_path).unwrap();
+        vdb.execute("CREATE TABLE vecs (id INTEGER PRIMARY KEY, emb VECTOR[4])").unwrap();
+        vdb.execute_with_params(
+            "INSERT INTO vecs VALUES (?, ?)",
+            &[
+                Value::Integer(1),
+                Value::Vector(vec![1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY]),
+            ],
+        )
+        .unwrap();
+    }
+    let mut vdb = Connection::open(&vec_path).unwrap();
+    let vec_rows = data_rows(vdb.query("SELECT id, emb FROM vecs").unwrap());
+    assert_eq!(vec_rows.len(), 1);
+    match &vec_rows[0][1] {
+        Value::Vector(v) => {
+            assert_eq!(v.len(), 4);
+            assert_eq!(v[0], 1.0);
+            assert!(v[1].is_nan());
+            assert!(v[2].is_infinite() && v[2].is_sign_positive());
+            assert!(v[3].is_infinite() && v[3].is_sign_negative());
+        }
+        other => panic!("expected vector after reopen, got {other:?}"),
+    }
+}
+
+#[test]
+fn issue_133_all_five_profiles_bounds_unicode_and_v4_unary_arithmetic() {
+    let dir = tempfile::tempdir().unwrap();
+    let profiles: Vec<(&str, Connection)> = vec![
+        ("legacy", Connection::open_in_memory().unwrap()),
+        ("v1", Connection::open_transactional(dir.path().join("v1")).unwrap()),
+        ("v2", Connection::open_decimal_transactional(dir.path().join("v2")).unwrap()),
+        ("v3", Connection::open_indexed_decimal_transactional(dir.path().join("v3")).unwrap()),
+        ("v4", Connection::open_sql_transactional(dir.path().join("v4")).unwrap()),
+    ];
+
+    for (label, mut db) in profiles {
+        db.execute("CREATE TABLE t (id INTEGER PRIMARY KEY, n INTEGER, s TEXT)").unwrap();
+        db.execute("INSERT INTO t VALUES (1, -9223372036854775808, 'café''s 日本語')").unwrap();
+        db.execute("INSERT INTO t VALUES (2, 9223372036854775807, '')").unwrap();
+
+        // Below i64::MIN and above i64::MAX must be rejected without mutating rows.
+        assert!(
+            db.execute("INSERT INTO t VALUES (3, -9223372036854775809, 'bad')").is_err(),
+            "{label}: MIN-1 must be rejected"
+        );
+        assert!(
+            db.execute("INSERT INTO t VALUES (4, 9223372036854775808, 'bad')").is_err(),
+            "{label}: MAX+1 must be rejected"
+        );
+        assert!(
+            db.execute("UPDATE t SET n = -9223372036854775809 WHERE id = 1").is_err(),
+            "{label}: UPDATE MIN-1 must be rejected"
+        );
+
+        let r1 = data_rows(db.query("SELECT id, n, s FROM t WHERE id = 1").unwrap());
+        assert_eq!(
+            r1,
+            vec![vec![
+                Value::Integer(1),
+                Value::Integer(i64::MIN),
+                Value::Text("café's 日本語".into()),
+            ]],
+            "{label}: row 1 must be preserved after rejected mutations"
+        );
+        let r2 = data_rows(db.query("SELECT id, n, s FROM t WHERE id = 2").unwrap());
+        assert_eq!(
+            r2,
+            vec![vec![Value::Integer(2), Value::Integer(i64::MAX), Value::Text(String::new())]],
+            "{label}: empty string row must match"
+        );
+    }
+
+    // Verify v4 unary arithmetic stays distinct from signed literal scanning.
+    let mut v4 = Connection::open_sql_transactional(dir.path().join("v4_arith")).unwrap();
+    assert_eq!(
+        data_rows(
+            v4.query("SELECT 10-3, 10 - 3, 10 - -3, -(-1), -9223372036854775808 + 0").unwrap()
+        ),
+        vec![vec![
+            Value::Integer(7),
+            Value::Integer(7),
+            Value::Integer(13),
+            Value::Integer(1),
+            Value::Integer(i64::MIN),
+        ]]
+    );
+    assert!(v4.query("SELECT -9223372036854775808 - 1").is_err());
+    assert!(v4.query("SELECT -(-9223372036854775808)").is_err());
+}
+
+#[test]
+fn issue_91_depth_256_populated_boundary_and_explicit_tx_preservation() {
+    let dir = tempfile::tempdir().unwrap();
+    let kv_path = dir.path().join("kv_exp.db");
+    let wal_path = dir.path().join("wal_exp.log");
+    let store = SimpleFileKvStore::new(&kv_path).unwrap();
+    let wal_writer = WalWriter::new(wal_path.clone(), WalWriterConfig::default());
+    let log_manager = Arc::new(LogManager::new());
+    let mut executor =
+        QueryExecutor::new(store, dir.path().to_path_buf(), wal_writer, log_manager).unwrap();
+
+    Command::CreateTable {
+        table_name: "t".into(),
+        columns: vec![ColumnDef {
+            name: "id".into(),
+            data_type: ColumnType::Integer,
+            is_primary_key: true,
+            is_unique: true,
+            is_nullable: false,
+            is_auto_increment: false,
+            default_expr: None,
+            check_expr: None,
+            sequence: None,
+        }],
+        if_not_exists: false,
+    }
+    .process(&mut executor)
+    .unwrap();
+
+    let mut batch = kleio::core::query::row_batch::RowBatch::new();
+    batch.push_row([DataType::Integer(1)]);
+    executor
+        .execute_command(Command::SqlInsert {
+            table_name: "t".into(),
+            columns: None,
+            values: batch,
+        })
+        .unwrap();
+
+    // Exact MAX_DEPTH (256) executes cleanly on a populated table without stack overflow.
+    let mut tree_256 = SqlConditionTree::Comparison(SqlSimpleCondition {
+        column: "id".into(),
+        operator: "=".into(),
+        value: ConditionValue::Literal(DataType::Integer(1)),
+    });
+    for _ in 0..256 {
+        tree_256 = SqlConditionTree::Not(Box::new(tree_256));
+    }
+    Command::Select {
+        columns: SelectColumnSpec::All,
+        source: "t".into(),
+        condition: Some(tree_256.clone()),
+        order_by: None,
+        limit: None,
+    }
+    .process(&mut executor)
+    .unwrap();
+
+    // Depth 257 is rejected before execution.
+    let tree_257 = SqlConditionTree::Not(Box::new(tree_256));
+    assert!(Command::Select {
+        columns: SelectColumnSpec::All,
+        source: "t".into(),
+        condition: Some(tree_257),
+        order_by: None,
+        limit: None,
+    }
+    .process(&mut executor)
+    .is_err());
+
+    // Explicit transaction control: malformed predicates must not roll back active tx or mutate WAL.
+    executor.execute_command(Command::BeginTransaction).unwrap();
+    let mut batch2 = kleio::core::query::row_batch::RowBatch::new();
+    batch2.push_row([DataType::Integer(2)]);
+    executor
+        .execute_command(Command::SqlInsert {
+            table_name: "t".into(),
+            columns: None,
+            values: batch2,
+        })
+        .unwrap();
+    let wal_before = std::fs::read(&wal_path).unwrap_or_default();
+    let bad = SqlConditionTree::Comparison(SqlSimpleCondition {
+        column: "id".into(),
+        operator: "IS NULL".into(),
+        value: ConditionValue::Literal(DataType::Integer(7)),
+    });
+    for cmd in [
+        Command::Select {
+            columns: SelectColumnSpec::All,
+            source: "t".into(),
+            condition: Some(bad.clone()),
+            order_by: None,
+            limit: None,
+        },
+        Command::Update {
+            source: "t".into(),
+            assignments: vec![SqlAssignment { column: "id".into(), value: DataType::Integer(9) }],
+            condition: Some(bad.clone()),
+        },
+        Command::SqlDelete { table_name: "t".into(), condition: Some(bad) },
+    ] {
+        assert!(executor.execute_command(cmd.clone()).is_err());
+        assert!(cmd.process(&mut executor).is_err());
+    }
+    assert_eq!(std::fs::read(&wal_path).unwrap_or_default(), wal_before);
+    executor.execute_command(Command::CommitTransaction).unwrap();
+}

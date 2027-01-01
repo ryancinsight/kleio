@@ -46,16 +46,53 @@ pub(super) fn canonicalize_value(val: &DataType) -> Option<CanonicalJoinKey> {
         DataType::Decimal(d) => Some(canonicalize_decimal(*d)),
         DataType::Float(f) => {
             if f.0.is_nan() {
-                return None;
+                return Some(CanonicalJoinKey::Float(f64::NAN.to_bits()));
             }
             let normalized = if f.0 == 0.0 { 0.0 } else { f.0 };
-            if normalized.fract() == 0.0
-                && normalized >= (i128::MIN as f64)
-                && normalized < (i128::MAX as f64)
-            {
-                let i = normalized as i128;
-                if (i as f64) == normalized {
-                    return Some(CanonicalJoinKey::Int(i));
+            if !normalized.is_finite() {
+                return Some(CanonicalJoinKey::Float(normalized.to_bits()));
+            }
+            if normalized == 0.0 {
+                return Some(CanonicalJoinKey::Int(0));
+            }
+            // Decompose finite non-zero f64 as `sign * m * 2^e` with odd `m`.
+            // Exact integers canonicalize to `Int(i128)` and exact dyadic fractions
+            // representable within Decimal precision/scale (<= 38) canonicalize to
+            // `Dec(coeff, scale)` (already stripped of trailing zeros since `m` is odd),
+            // matching `canonicalize_decimal` and `values_equal` across all numeric types.
+            let neg = normalized.is_sign_negative();
+            let bits = normalized.abs().to_bits();
+            let exp_bits = ((bits >> 52) & 0x7ff) as i32;
+            let frac = bits & ((1u64 << 52) - 1);
+            let (mut m, mut e) = if exp_bits == 0 {
+                (frac, -1074i32)
+            } else {
+                ((1u64 << 52) | frac, exp_bits - 1075)
+            };
+            let tz = m.trailing_zeros();
+            m >>= tz;
+            e += tz as i32;
+            if e >= 0 {
+                let m_bits = 64 - m.leading_zeros();
+                if (e as u32) + m_bits <= 126 {
+                    let abs = u128::from(m) << (e as u32);
+                    let signed = if neg { -(abs as i128) } else { abs as i128 };
+                    return Some(CanonicalJoinKey::Int(signed));
+                } else if neg && m == 1 && e == 127 {
+                    return Some(CanonicalJoinKey::Int(i128::MIN));
+                }
+            } else {
+                let s = (-e) as u32;
+                if s <= u32::from(crate::core::common::types::MAX_DECIMAL_PRECISION) {
+                    if let Some(abs) = u128::from(m).checked_mul(5u128.pow(s)) {
+                        if abs
+                            < 10u128
+                                .pow(u32::from(crate::core::common::types::MAX_DECIMAL_PRECISION))
+                        {
+                            let signed = if neg { -(abs as i128) } else { abs as i128 };
+                            return Some(CanonicalJoinKey::Dec(signed, s as u8));
+                        }
+                    }
                 }
             }
             Some(CanonicalJoinKey::Float(normalized.to_bits()))

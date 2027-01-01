@@ -723,15 +723,7 @@ impl VectorData {
         if self.dimension != other.dimension || self.dimension == 0 {
             return None;
         }
-
-        let mut sum_sq_diff = 0.0;
-        for i in 0..self.dimension as usize {
-            // Accessing self.data[i] and other.data[i] is safe due to the dimension check
-            // and the invariant that data.len() == dimension.
-            let diff = self.data[i] - other.data[i];
-            sum_sq_diff += diff * diff;
-        }
-        Some(sum_sq_diff.sqrt())
+        crate::core::vector::similarity::euclidean_distance(&self.data, &other.data).ok()
     }
 
     /// Calculates the magnitude (L2 norm) of the vector
@@ -1532,5 +1524,413 @@ mod ordered_float_tests {
         assert!(decoded.data[2].is_infinite() && decoded.data[2].is_sign_positive());
         assert!(decoded.data[3].is_infinite() && decoded.data[3].is_sign_negative());
         assert_eq!(decoded.data[4], 0.0);
+    }
+
+    #[test]
+    fn vector_data_binary_serde_nested_map_and_euclidean_distance() {
+        use serde::de::{self, Deserializer, SeqAccess, Visitor};
+        use serde::ser::{self, Serialize, SerializeSeq, Serializer};
+
+        #[derive(Debug)]
+        struct BinErr(String);
+        impl std::fmt::Display for BinErr {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+        impl std::error::Error for BinErr {}
+        impl ser::Error for BinErr {
+            fn custom<T: std::fmt::Display>(msg: T) -> Self {
+                Self(msg.to_string())
+            }
+        }
+        impl de::Error for BinErr {
+            fn custom<T: std::fmt::Display>(msg: T) -> Self {
+                Self(msg.to_string())
+            }
+        }
+
+        // Strict non-human-readable f32-slice serializer rejecting `serialize_str`.
+        struct BinF32SeqSer;
+        struct BinF32SeqAcc(Vec<[u8; 4]>);
+        impl SerializeSeq for BinF32SeqAcc {
+            type Ok = Vec<[u8; 4]>;
+            type Error = BinErr;
+            fn serialize_element<T: ?Sized + Serialize>(
+                &mut self,
+                value: &T,
+            ) -> Result<(), BinErr> {
+                struct RawF32ElemSer;
+                impl Serializer for RawF32ElemSer {
+                    type Ok = [u8; 4];
+                    type Error = BinErr;
+                    type SerializeSeq = ser::Impossible<[u8; 4], BinErr>;
+                    type SerializeTuple = ser::Impossible<[u8; 4], BinErr>;
+                    type SerializeTupleStruct = ser::Impossible<[u8; 4], BinErr>;
+                    type SerializeTupleVariant = ser::Impossible<[u8; 4], BinErr>;
+                    type SerializeMap = ser::Impossible<[u8; 4], BinErr>;
+                    type SerializeStruct = ser::Impossible<[u8; 4], BinErr>;
+                    type SerializeStructVariant = ser::Impossible<[u8; 4], BinErr>;
+                    fn is_human_readable(&self) -> bool {
+                        false
+                    }
+                    fn serialize_f32(self, v: f32) -> Result<[u8; 4], BinErr> {
+                        Ok(v.to_le_bytes())
+                    }
+                    fn serialize_str(self, _: &str) -> Result<[u8; 4], BinErr> {
+                        Err(BinErr("binary serializer forbids str".into()))
+                    }
+                    fn serialize_bool(self, _: bool) -> Result<[u8; 4], BinErr> {
+                        Err(BinErr("unexpected".into()))
+                    }
+                    fn serialize_i8(self, _: i8) -> Result<[u8; 4], BinErr> {
+                        Err(BinErr("unexpected".into()))
+                    }
+                    fn serialize_i16(self, _: i16) -> Result<[u8; 4], BinErr> {
+                        Err(BinErr("unexpected".into()))
+                    }
+                    fn serialize_i32(self, _: i32) -> Result<[u8; 4], BinErr> {
+                        Err(BinErr("unexpected".into()))
+                    }
+                    fn serialize_i64(self, _: i64) -> Result<[u8; 4], BinErr> {
+                        Err(BinErr("unexpected".into()))
+                    }
+                    fn serialize_u8(self, _: u8) -> Result<[u8; 4], BinErr> {
+                        Err(BinErr("unexpected".into()))
+                    }
+                    fn serialize_u16(self, _: u16) -> Result<[u8; 4], BinErr> {
+                        Err(BinErr("unexpected".into()))
+                    }
+                    fn serialize_u32(self, _: u32) -> Result<[u8; 4], BinErr> {
+                        Err(BinErr("unexpected".into()))
+                    }
+                    fn serialize_u64(self, _: u64) -> Result<[u8; 4], BinErr> {
+                        Err(BinErr("unexpected".into()))
+                    }
+                    fn serialize_f64(self, _: f64) -> Result<[u8; 4], BinErr> {
+                        Err(BinErr("unexpected".into()))
+                    }
+                    fn serialize_char(self, _: char) -> Result<[u8; 4], BinErr> {
+                        Err(BinErr("unexpected".into()))
+                    }
+                    fn serialize_bytes(self, _: &[u8]) -> Result<[u8; 4], BinErr> {
+                        Err(BinErr("unexpected".into()))
+                    }
+                    fn serialize_none(self) -> Result<[u8; 4], BinErr> {
+                        Err(BinErr("unexpected".into()))
+                    }
+                    fn serialize_some<U: ?Sized + Serialize>(
+                        self,
+                        _: &U,
+                    ) -> Result<[u8; 4], BinErr> {
+                        Err(BinErr("unexpected".into()))
+                    }
+                    fn serialize_unit(self) -> Result<[u8; 4], BinErr> {
+                        Err(BinErr("unexpected".into()))
+                    }
+                    fn serialize_unit_struct(self, _: &'static str) -> Result<[u8; 4], BinErr> {
+                        Err(BinErr("unexpected".into()))
+                    }
+                    fn serialize_unit_variant(
+                        self,
+                        _: &'static str,
+                        _: u32,
+                        _: &'static str,
+                    ) -> Result<[u8; 4], BinErr> {
+                        Err(BinErr("unexpected".into()))
+                    }
+                    fn serialize_newtype_struct<U: ?Sized + Serialize>(
+                        self,
+                        _: &'static str,
+                        _: &U,
+                    ) -> Result<[u8; 4], BinErr> {
+                        Err(BinErr("unexpected".into()))
+                    }
+                    fn serialize_newtype_variant<U: ?Sized + Serialize>(
+                        self,
+                        _: &'static str,
+                        _: u32,
+                        _: &'static str,
+                        _: &U,
+                    ) -> Result<[u8; 4], BinErr> {
+                        Err(BinErr("unexpected".into()))
+                    }
+                    fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, BinErr> {
+                        Err(BinErr("unexpected".into()))
+                    }
+                    fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, BinErr> {
+                        Err(BinErr("unexpected".into()))
+                    }
+                    fn serialize_tuple_struct(
+                        self,
+                        _: &'static str,
+                        _: usize,
+                    ) -> Result<Self::SerializeTupleStruct, BinErr> {
+                        Err(BinErr("unexpected".into()))
+                    }
+                    fn serialize_tuple_variant(
+                        self,
+                        _: &'static str,
+                        _: u32,
+                        _: &'static str,
+                        _: usize,
+                    ) -> Result<Self::SerializeTupleVariant, BinErr> {
+                        Err(BinErr("unexpected".into()))
+                    }
+                    fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, BinErr> {
+                        Err(BinErr("unexpected".into()))
+                    }
+                    fn serialize_struct(
+                        self,
+                        _: &'static str,
+                        _: usize,
+                    ) -> Result<Self::SerializeStruct, BinErr> {
+                        Err(BinErr("unexpected".into()))
+                    }
+                    fn serialize_struct_variant(
+                        self,
+                        _: &'static str,
+                        _: u32,
+                        _: &'static str,
+                        _: usize,
+                    ) -> Result<Self::SerializeStructVariant, BinErr> {
+                        Err(BinErr("unexpected".into()))
+                    }
+                }
+                self.0.push(value.serialize(RawF32ElemSer)?);
+                Ok(())
+            }
+            fn end(self) -> Result<Vec<[u8; 4]>, BinErr> {
+                Ok(self.0)
+            }
+        }
+        impl Serializer for BinF32SeqSer {
+            type Ok = Vec<[u8; 4]>;
+            type Error = BinErr;
+            type SerializeSeq = BinF32SeqAcc;
+            type SerializeTuple = ser::Impossible<Vec<[u8; 4]>, BinErr>;
+            type SerializeTupleStruct = ser::Impossible<Vec<[u8; 4]>, BinErr>;
+            type SerializeTupleVariant = ser::Impossible<Vec<[u8; 4]>, BinErr>;
+            type SerializeMap = ser::Impossible<Vec<[u8; 4]>, BinErr>;
+            type SerializeStruct = ser::Impossible<Vec<[u8; 4]>, BinErr>;
+            type SerializeStructVariant = ser::Impossible<Vec<[u8; 4]>, BinErr>;
+            fn is_human_readable(&self) -> bool {
+                false
+            }
+            fn serialize_seq(self, len: Option<usize>) -> Result<Self::SerializeSeq, BinErr> {
+                Ok(BinF32SeqAcc(Vec::with_capacity(len.unwrap_or(0))))
+            }
+            fn serialize_bool(self, _: bool) -> Result<Self::Ok, BinErr> {
+                Err(BinErr("unexpected".into()))
+            }
+            fn serialize_i8(self, _: i8) -> Result<Self::Ok, BinErr> {
+                Err(BinErr("unexpected".into()))
+            }
+            fn serialize_i16(self, _: i16) -> Result<Self::Ok, BinErr> {
+                Err(BinErr("unexpected".into()))
+            }
+            fn serialize_i32(self, _: i32) -> Result<Self::Ok, BinErr> {
+                Err(BinErr("unexpected".into()))
+            }
+            fn serialize_i64(self, _: i64) -> Result<Self::Ok, BinErr> {
+                Err(BinErr("unexpected".into()))
+            }
+            fn serialize_u8(self, _: u8) -> Result<Self::Ok, BinErr> {
+                Err(BinErr("unexpected".into()))
+            }
+            fn serialize_u16(self, _: u16) -> Result<Self::Ok, BinErr> {
+                Err(BinErr("unexpected".into()))
+            }
+            fn serialize_u32(self, _: u32) -> Result<Self::Ok, BinErr> {
+                Err(BinErr("unexpected".into()))
+            }
+            fn serialize_u64(self, _: u64) -> Result<Self::Ok, BinErr> {
+                Err(BinErr("unexpected".into()))
+            }
+            fn serialize_f32(self, _: f32) -> Result<Self::Ok, BinErr> {
+                Err(BinErr("unexpected".into()))
+            }
+            fn serialize_f64(self, _: f64) -> Result<Self::Ok, BinErr> {
+                Err(BinErr("unexpected".into()))
+            }
+            fn serialize_char(self, _: char) -> Result<Self::Ok, BinErr> {
+                Err(BinErr("unexpected".into()))
+            }
+            fn serialize_str(self, _: &str) -> Result<Self::Ok, BinErr> {
+                Err(BinErr("binary serializer forbids str".into()))
+            }
+            fn serialize_bytes(self, _: &[u8]) -> Result<Self::Ok, BinErr> {
+                Err(BinErr("unexpected".into()))
+            }
+            fn serialize_none(self) -> Result<Self::Ok, BinErr> {
+                Err(BinErr("unexpected".into()))
+            }
+            fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<Self::Ok, BinErr> {
+                Err(BinErr("unexpected".into()))
+            }
+            fn serialize_unit(self) -> Result<Self::Ok, BinErr> {
+                Err(BinErr("unexpected".into()))
+            }
+            fn serialize_unit_struct(self, _: &'static str) -> Result<Self::Ok, BinErr> {
+                Err(BinErr("unexpected".into()))
+            }
+            fn serialize_unit_variant(
+                self,
+                _: &'static str,
+                _: u32,
+                _: &'static str,
+            ) -> Result<Self::Ok, BinErr> {
+                Err(BinErr("unexpected".into()))
+            }
+            fn serialize_newtype_struct<T: ?Sized + Serialize>(
+                self,
+                _: &'static str,
+                _: &T,
+            ) -> Result<Self::Ok, BinErr> {
+                Err(BinErr("unexpected".into()))
+            }
+            fn serialize_newtype_variant<T: ?Sized + Serialize>(
+                self,
+                _: &'static str,
+                _: u32,
+                _: &'static str,
+                _: &T,
+            ) -> Result<Self::Ok, BinErr> {
+                Err(BinErr("unexpected".into()))
+            }
+            fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, BinErr> {
+                Err(BinErr("unexpected".into()))
+            }
+            fn serialize_tuple_struct(
+                self,
+                _: &'static str,
+                _: usize,
+            ) -> Result<Self::SerializeTupleStruct, BinErr> {
+                Err(BinErr("unexpected".into()))
+            }
+            fn serialize_tuple_variant(
+                self,
+                _: &'static str,
+                _: u32,
+                _: &'static str,
+                _: usize,
+            ) -> Result<Self::SerializeTupleVariant, BinErr> {
+                Err(BinErr("unexpected".into()))
+            }
+            fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, BinErr> {
+                Err(BinErr("unexpected".into()))
+            }
+            fn serialize_struct(
+                self,
+                _: &'static str,
+                _: usize,
+            ) -> Result<Self::SerializeStruct, BinErr> {
+                Err(BinErr("unexpected".into()))
+            }
+            fn serialize_struct_variant(
+                self,
+                _: &'static str,
+                _: u32,
+                _: &'static str,
+                _: usize,
+            ) -> Result<Self::SerializeStructVariant, BinErr> {
+                Err(BinErr("unexpected".into()))
+            }
+        }
+
+        // Strict non-human-readable f32-slice deserializer rejecting `deserialize_any`.
+        struct BinF32ElemDe([u8; 4]);
+        impl<'de> Deserializer<'de> for BinF32ElemDe {
+            type Error = BinErr;
+            fn is_human_readable(&self) -> bool {
+                false
+            }
+            fn deserialize_f32<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, BinErr> {
+                visitor.visit_f32(f32::from_le_bytes(self.0))
+            }
+            fn deserialize_any<V: Visitor<'de>>(self, _: V) -> Result<V::Value, BinErr> {
+                Err(BinErr("binary deserializer forbids deserialize_any".into()))
+            }
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f64 char str string
+                bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                tuple_struct map struct enum identifier ignored_any
+            }
+        }
+        struct BinF32SeqDe {
+            items: std::vec::IntoIter<[u8; 4]>,
+        }
+        impl<'de> SeqAccess<'de> for BinF32SeqDe {
+            type Error = BinErr;
+            fn next_element_seed<T: de::DeserializeSeed<'de>>(
+                &mut self,
+                seed: T,
+            ) -> Result<Option<T::Value>, BinErr> {
+                match self.items.next() {
+                    Some(bytes) => seed.deserialize(BinF32ElemDe(bytes)).map(Some),
+                    None => Ok(None),
+                }
+            }
+        }
+        impl<'de> Deserializer<'de> for BinF32SeqDe {
+            type Error = BinErr;
+            fn is_human_readable(&self) -> bool {
+                false
+            }
+            fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, BinErr> {
+                visitor.visit_seq(self)
+            }
+            fn deserialize_any<V: Visitor<'de>>(self, _: V) -> Result<V::Value, BinErr> {
+                Err(BinErr("binary deserializer forbids deserialize_any".into()))
+            }
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 f64 char str string
+                bytes byte_buf option unit unit_struct newtype_struct tuple
+                tuple_struct map struct enum identifier ignored_any
+            }
+        }
+
+        let vals = vec![1.5_f32, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.0_f32];
+        let raw_bytes = super::f32_vec_serde::serialize(&vals, BinF32SeqSer).unwrap();
+        let decoded =
+            super::f32_vec_serde::deserialize(BinF32SeqDe { items: raw_bytes.into_iter() })
+                .unwrap();
+        assert_eq!(decoded.len(), 5);
+        assert_eq!(decoded[0], 1.5);
+        assert!(decoded[1].is_nan());
+        assert!(decoded[2].is_infinite() && decoded[2].is_sign_positive());
+        assert!(decoded[3].is_infinite() && decoded[3].is_sign_negative());
+        assert_eq!(decoded[4].to_bits(), (-0.0_f32).to_bits());
+
+        // Nested DataType::Map containing non-finite Float and VectorData round-trips cleanly.
+        let mut map = std::collections::HashMap::new();
+        map.insert(b"f_nan".to_vec(), super::DataType::Float(OrderedFloat(f64::NAN)));
+        map.insert(b"f_inf".to_vec(), super::DataType::Float(OrderedFloat(f64::INFINITY)));
+        map.insert(b"f_ninf".to_vec(), super::DataType::Float(OrderedFloat(f64::NEG_INFINITY)));
+        map.insert(
+            b"vec".to_vec(),
+            super::DataType::Vector(super::HashableVectorData(
+                super::VectorData::new(3, vec![f32::NAN, f32::INFINITY, -1.25]).unwrap(),
+            )),
+        );
+        let nested = super::DataType::Map(super::JsonSafeMap(map));
+        let encoded_map = serde_json::to_vec(&nested).unwrap();
+        let decoded_map: super::DataType = serde_json::from_slice(&encoded_map).unwrap();
+        assert_eq!(decoded_map, nested);
+
+        // VectorData::euclidean_distance uses SIMD + f64 fallback for extreme magnitudes.
+        assert_eq!(
+            super::VectorData::new(0, vec![])
+                .unwrap()
+                .euclidean_distance(&super::VectorData::new(0, vec![]).unwrap()),
+            None
+        );
+        let big = super::VectorData::new(16, vec![1.0e20_f32; 16]).unwrap();
+        let zero = super::VectorData::new(16, vec![0.0_f32; 16]).unwrap();
+        let big_dist = big.euclidean_distance(&zero).unwrap();
+        assert!(big_dist.is_finite() && (big_dist - 4.0e20_f32).abs() < 1e15);
+        let tiny = super::VectorData::new(16, vec![1.0e-25_f32; 16]).unwrap();
+        let tiny_dist = tiny.euclidean_distance(&zero).unwrap();
+        assert!((tiny_dist - 4.0e-25_f32).abs() < 1e-30);
     }
 }

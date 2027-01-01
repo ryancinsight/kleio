@@ -28,10 +28,17 @@ fn try_push_bounded<T>(
     remaining_after: usize,
 ) -> Result<(), OxidbError> {
     if vec.len() == vec.capacity() {
-        let extra = vec.len().max(1).min(remaining_after.saturating_add(1));
-        vec.try_reserve(extra).map_err(|e| {
-            OxidbError::Deserialization(format!("Failed to grow deserialized vector: {e}"))
-        })?;
+        let remaining_total = remaining_after.saturating_add(1);
+        let extra = vec.len().max(1).min(remaining_total);
+        if extra == remaining_total {
+            vec.try_reserve_exact(extra).map_err(|e| {
+                OxidbError::Deserialization(format!("Failed to grow deserialized vector: {e}"))
+            })?;
+        } else {
+            vec.try_reserve(extra).map_err(|e| {
+                OxidbError::Deserialization(format!("Failed to grow deserialized vector: {e}"))
+            })?;
+        }
     }
     vec.push(item);
     Ok(())
@@ -171,19 +178,21 @@ impl Deserialize for Vec<u8> {
                     )));
                 }
                 Ok(n) => {
-                    if data.is_empty() && n == remaining {
-                        data.try_reserve_exact(n).map_err(|e| {
-                            OxidbError::Deserialization(format!(
-                                "Failed to allocate {n} bytes for byte vector: {e}"
-                            ))
-                        })?;
-                    } else if data.capacity() - data.len() < n {
-                        let grow = n.max(data.len()).min(remaining);
-                        data.try_reserve(grow).map_err(|e| {
-                            OxidbError::Deserialization(format!(
-                                "Failed to allocate buffer for byte vector: {e}"
-                            ))
-                        })?;
+                    if data.capacity() - data.len() < n {
+                        if n == remaining {
+                            data.try_reserve_exact(n).map_err(|e| {
+                                OxidbError::Deserialization(format!(
+                                    "Failed to allocate {n} bytes for byte vector: {e}"
+                                ))
+                            })?;
+                        } else {
+                            let grow = n.max(data.len()).min(remaining);
+                            data.try_reserve(grow).map_err(|e| {
+                                OxidbError::Deserialization(format!(
+                                    "Failed to allocate buffer for byte vector: {e}"
+                                ))
+                            })?;
+                        }
                     }
                     data.extend_from_slice(&chunk[..n]);
                     remaining -= n;
@@ -639,11 +648,18 @@ where
         let mut map = HashMap::new();
 
         // Read each key-value pair before growing storage so truncated prefixes
-        // never speculatively allocate.
+        // never speculatively allocate, and duplicate keys at capacity update
+        // in place without triggering a reservation or rehash.
         for idx in 0..len {
             let key = K::deserialize(reader)?;
             let value = V::deserialize(reader)?;
             if map.len() == map.capacity() {
+                if !map.is_empty() {
+                    if let Some(existing) = map.get_mut(&key) {
+                        *existing = value;
+                        continue;
+                    }
+                }
                 let remaining = len - idx;
                 let extra = map.len().max(1).min(remaining);
                 map.try_reserve(extra).map_err(|e| {
