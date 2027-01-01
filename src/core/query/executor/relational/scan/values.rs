@@ -68,12 +68,11 @@ mod tests {
             .unwrap();
         assert!(matches!(fallback, Cow::Owned(_)));
         assert_eq!(fallback.into_owned().as_ptr(), pointer); // no second owned copy
-        assert!(
-            borrow_or_owned(Err(OxidbError::NotImplemented { feature: "fixture".into() }), || Ok(
-                None
-            ))
-            .unwrap()
-            .is_none()
-        );
+        assert!(borrow_or_owned(
+            Err(OxidbError::NotImplemented { feature: "fixture".into() }),
+            || Ok(None)
+        )
+        .unwrap()
+        .is_none());
     }
 }

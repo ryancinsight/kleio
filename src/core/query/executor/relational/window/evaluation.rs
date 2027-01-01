@@ -2,9 +2,8 @@
 use super::super::ast::OrderItem;
 use super::partition::partition_indices;
 use super::{
-    ColInfo, DataType, EvalCtx, EvalRow, Frame, OrderKey, OxidbError, PartitionCtx,
-    RectangularRows, ScalarExpr, WindowCall, cmp_order_val, column_slot, compute_partition,
-    eval_expr,
+    cmp_order_val, column_slot, compute_partition, eval_expr, ColInfo, DataType, EvalCtx, EvalRow,
+    Frame, OrderKey, OxidbError, PartitionCtx, RectangularRows, ScalarExpr, WindowCall,
 };
 use crate::core::query::row_batch::RowBatch;
 use std::borrow::Cow;

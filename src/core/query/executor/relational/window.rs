@@ -11,7 +11,7 @@ pub(super) use evaluation::eval_windows;
 
 use super::agg::AggCall;
 use super::ast::{EvalRow, ScalarExpr, WindowFunc, WindowSpec};
-use super::eval::{ColInfo, EvalCtx, eval_expr, resolve_column_index, values_order};
+use super::eval::{eval_expr, resolve_column_index, values_order, ColInfo, EvalCtx};
 use super::frame::Frame;
 use crate::core::common::OxidbError;
 use crate::core::query::row_batch::RectangularRows;
