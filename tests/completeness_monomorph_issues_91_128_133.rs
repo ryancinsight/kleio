@@ -10,7 +10,7 @@ use kleio::core::query::executor::QueryExecutor;
 use kleio::core::rag::document::Document;
 use kleio::core::rag::embedder::SemanticEmbedder;
 use kleio::core::rag::graphrag::{
-    GraphRAGConfig, GraphRAGContext, GraphRAGEngine, GraphRAGEngineImpl,
+    GraphRAGConfig, GraphRAGContext, GraphRAGEngine, GraphRAGEngineBuilder, GraphRAGEngineImpl,
 };
 use kleio::core::rag::hybrid::HybridRAGEngineBuilder;
 use kleio::core::rag::retriever::{InMemoryRetriever, Retriever, SimilarityMetric};
@@ -652,12 +652,149 @@ fn monomorphized_vector_tx_manager_and_rag_stack() {
         let hybrid = HybridRAGEngineBuilder::new()
             .with_vector_retriever(retriever)
             .with_graph_engine(Arc::new(graph_engine))
-            .with_embedding_model(embedder)
+            .with_embedding_model(embedder.clone())
             .with_vector_weight(0.6)
             .build()
             .unwrap();
 
         let results = hybrid.query("vector similarity", None).await.unwrap();
         assert!(!results.is_empty());
+
+        // Fully monomorphized GraphRAGEngineBuilder (no Box<dyn GraphStore> / dyn EmbeddingModel)
+        let mut built_mono: GraphRAGEngineImpl<SemanticEmbedder, InMemoryGraphStore> =
+            GraphRAGEngineBuilder::new()
+                .with_graph_store(InMemoryGraphStore::new())
+                .with_embedder(embedder)
+                .with_max_depth(3)
+                .with_similarity_threshold(-1.0)
+                .build()
+                .unwrap();
+        let b1 = built_mono
+            .add_document(&Document::new("b1".into(), "builder node one".into()))
+            .await
+            .unwrap();
+        let b2 = built_mono
+            .add_document(&Document::new("b2".into(), "builder node two".into()))
+            .await
+            .unwrap();
+        built_mono.add_relationship(b1, b2, "BUILT_TO", 0.75).await.unwrap();
+        let built_paths = built_mono.get_reasoning_paths(b1, b2, 2).await.unwrap();
+        assert_eq!(built_paths.len(), 1);
+        assert!(built_paths[0]
+            .description
+            .contains("builder node one --[BUILT_TO]--> builder node two"));
     });
+}
+
+#[test]
+fn issue_91_deeply_nested_programmatic_predicate_rejected_before_wal_mutation() {
+    let dir = tempfile::tempdir().unwrap();
+    let kv_path = dir.path().join("kv.db");
+    let wal_path = dir.path().join("wal.log");
+    let store = SimpleFileKvStore::new(&kv_path).unwrap();
+    let wal_writer = WalWriter::new(wal_path.clone(), WalWriterConfig::default());
+    let log_manager = Arc::new(LogManager::new());
+    let mut executor =
+        QueryExecutor::new(store, dir.path().to_path_buf(), wal_writer, log_manager).unwrap();
+
+    Command::CreateTable {
+        table_name: "deep_tbl".into(),
+        columns: vec![ColumnDef {
+            name: "id".into(),
+            data_type: ColumnType::Integer,
+            is_primary_key: true,
+            is_unique: true,
+            is_nullable: false,
+            is_auto_increment: false,
+            default_expr: None,
+            check_expr: None,
+            sequence: None,
+        }],
+        if_not_exists: false,
+    }
+    .process(&mut executor)
+    .unwrap();
+
+    let wal_before = std::fs::read(&wal_path).unwrap_or_default();
+
+    // Construct a deeply nested tree exceeding MAX_DEPTH (256) — must fail cleanly
+    // without overflowing the stack or mutating WAL.
+    let mut deep = SqlConditionTree::Comparison(SqlSimpleCondition {
+        column: "id".into(),
+        operator: "=".into(),
+        value: ConditionValue::Literal(DataType::Integer(1)),
+    });
+    for _ in 0..300 {
+        deep = SqlConditionTree::Not(Box::new(deep));
+    }
+
+    let err = Command::Select {
+        columns: SelectColumnSpec::All,
+        source: "deep_tbl".into(),
+        condition: Some(deep),
+        order_by: None,
+        limit: None,
+    }
+    .process(&mut executor)
+    .unwrap_err();
+    assert!(err.to_string().contains("nesting depth"), "expected nesting depth error, got {err:?}");
+    assert_eq!(std::fs::read(&wal_path).unwrap_or_default(), wal_before);
+
+    // A nested tree within the limit (depth 32) executes cleanly on empty table.
+    let mut ok_tree = SqlConditionTree::Comparison(SqlSimpleCondition {
+        column: "id".into(),
+        operator: "=".into(),
+        value: ConditionValue::Literal(DataType::Integer(1)),
+    });
+    for _ in 0..32 {
+        ok_tree = SqlConditionTree::Not(Box::new(ok_tree));
+    }
+    Command::Select {
+        columns: SelectColumnSpec::All,
+        source: "deep_tbl".into(),
+        condition: Some(ok_tree),
+        order_by: None,
+        limit: None,
+    }
+    .process(&mut executor)
+    .unwrap();
+}
+
+#[test]
+fn issue_128_vector_column_nonfinite_f32_roundtrips_without_corrupting_scans() {
+    let mut db = Connection::open_in_memory().unwrap();
+    db.execute("CREATE TABLE vecs (id INTEGER PRIMARY KEY, emb VECTOR[4])").unwrap();
+    db.execute_with_params(
+        "INSERT INTO vecs VALUES (?, ?)",
+        &[Value::Integer(1), Value::Vector(vec![1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY])],
+    )
+    .unwrap();
+    db.execute_with_params(
+        "INSERT INTO vecs VALUES (?, ?)",
+        &[Value::Integer(2), Value::Vector(vec![0.5, -0.25, 3.0, 4.0])],
+    )
+    .unwrap();
+
+    let rows = data_rows(db.execute("SELECT id, emb FROM vecs").unwrap());
+    assert_eq!(rows.len(), 2);
+    let mut saw_nonfinite = false;
+    let mut saw_finite = false;
+    for row in rows {
+        match (&row[0], &row[1]) {
+            (Value::Integer(1), Value::Vector(v)) => {
+                assert_eq!(v.len(), 4);
+                assert_eq!(v[0], 1.0);
+                assert!(v[1].is_nan());
+                assert!(v[2].is_infinite() && v[2].is_sign_positive());
+                assert!(v[3].is_infinite() && v[3].is_sign_negative());
+                saw_nonfinite = true;
+            }
+            (Value::Integer(2), Value::Vector(v)) => {
+                assert_eq!(v, &vec![0.5, -0.25, 3.0, 4.0]);
+                saw_finite = true;
+            }
+            other => panic!("unexpected row: {other:?}"),
+        }
+    }
+    assert!(saw_nonfinite && saw_finite);
 }

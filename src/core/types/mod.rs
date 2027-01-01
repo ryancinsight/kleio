@@ -599,10 +599,106 @@ impl DataType {
     }
 }
 
+mod f32_vec_serde {
+    use serde::de::{SeqAccess, Visitor};
+    use serde::ser::SerializeSeq;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub(super) fn serialize<S: Serializer>(data: &[f32], serializer: S) -> Result<S::Ok, S::Error> {
+        if !serializer.is_human_readable() {
+            return data.serialize(serializer);
+        }
+        let mut seq = serializer.serialize_seq(Some(data.len()))?;
+        for &v in data {
+            if v.is_finite() {
+                seq.serialize_element(&v)?;
+            } else if v.is_nan() {
+                seq.serialize_element("NaN")?;
+            } else if v.is_sign_positive() {
+                seq.serialize_element("Infinity")?;
+            } else {
+                seq.serialize_element("-Infinity")?;
+            }
+        }
+        seq.end()
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Vec<f32>, D::Error> {
+        if !deserializer.is_human_readable() {
+            return Vec::<f32>::deserialize(deserializer);
+        }
+
+        struct F32Elem(f32);
+
+        impl<'de> Deserialize<'de> for F32Elem {
+            fn deserialize<D2: Deserializer<'de>>(d: D2) -> Result<Self, D2::Error> {
+                struct ElemVisitor;
+                impl Visitor<'_> for ElemVisitor {
+                    type Value = F32Elem;
+
+                    fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                        f.write_str("a finite f32 or \"NaN\"/\"Infinity\"/\"-Infinity\"")
+                    }
+
+                    fn visit_f32<E: serde::de::Error>(self, v: f32) -> Result<Self::Value, E> {
+                        Ok(F32Elem(v))
+                    }
+
+                    fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
+                        Ok(F32Elem(v as f32))
+                    }
+
+                    fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<Self::Value, E> {
+                        Ok(F32Elem(v as f32))
+                    }
+
+                    fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<Self::Value, E> {
+                        Ok(F32Elem(v as f32))
+                    }
+
+                    fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Self::Value, E> {
+                        match v {
+                            "NaN" => Ok(F32Elem(f32::NAN)),
+                            "Infinity" => Ok(F32Elem(f32::INFINITY)),
+                            "-Infinity" => Ok(F32Elem(f32::NEG_INFINITY)),
+                            other => {
+                                Err(E::invalid_value(serde::de::Unexpected::Str(other), &self))
+                            }
+                        }
+                    }
+                }
+                d.deserialize_any(ElemVisitor)
+            }
+        }
+
+        struct VecVisitor;
+        impl<'de> Visitor<'de> for VecVisitor {
+            type Value = Vec<f32>;
+
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a sequence of f32 values")
+            }
+
+            fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+                let mut out = Vec::with_capacity(seq.size_hint().unwrap_or(0).min(1024));
+                while let Some(elem) = seq.next_element::<F32Elem>()? {
+                    out.push(elem.0);
+                }
+                Ok(out)
+            }
+        }
+
+        deserializer.deserialize_seq(VecVisitor)
+    }
+}
+
 /// Represents vector data, including its dimension and the actual vector.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct VectorData {
     pub dimension: u32,
+    #[serde(with = "f32_vec_serde")]
     pub data: Vec<f32>,
 }
 
@@ -1415,5 +1511,26 @@ mod ordered_float_tests {
             assert_eq!(decoded, OrderedFloat(value));
             assert_eq!(decoded.0.is_nan(), value.is_nan());
         }
+    }
+
+    #[test]
+    fn vector_data_serde_preserves_finite_json_and_roundtrips_nonfinite_f32() {
+        let finite = super::VectorData::new(3, vec![1.0, -2.5, 0.0]).unwrap();
+        let finite_json = serde_json::to_string(&finite).unwrap();
+        assert_eq!(finite_json, r#"{"dimension":3,"data":[1.0,-2.5,0.0]}"#);
+        assert_eq!(serde_json::from_str::<super::VectorData>(&finite_json).unwrap(), finite);
+
+        let mixed =
+            super::VectorData::new(5, vec![1.5, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, -0.0])
+                .unwrap();
+        let encoded = serde_json::to_string(&mixed).unwrap();
+        assert!(!encoded.contains("null"), "non-finite f32 must not serialize as null: {encoded}");
+        let decoded: super::VectorData = serde_json::from_str(&encoded).unwrap();
+        assert_eq!(decoded.dimension, 5);
+        assert_eq!(decoded.data[0], 1.5);
+        assert!(decoded.data[1].is_nan());
+        assert!(decoded.data[2].is_infinite() && decoded.data[2].is_sign_positive());
+        assert!(decoded.data[3].is_infinite() && decoded.data[3].is_sign_negative());
+        assert_eq!(decoded.data[4], 0.0);
     }
 }
