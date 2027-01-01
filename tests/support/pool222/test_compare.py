@@ -1,14 +1,15 @@
 """Source-only negative controls; never run Cargo or fetch a registry."""
 from pathlib import Path
 import hashlib
-import importlib.util
+import subprocess
+import types
 import json
 import os
 import tempfile
 import unittest
 from unittest.mock import patch
 
-from compare import cargo_inputs, cargo_configs, validate_cargo_configs
+from compare import PIN, blob, revision, cargo_inputs, cargo_configs, validate_cargo_configs, ensure_cargo_home
 from records import (
     ORDER, TEST, CASE, HARNESS, HOSTS, PROFILE, artifact, binary_proof,
     parse_samples, parse_warm, summarize, validate_toolchain,
@@ -22,17 +23,29 @@ def stdout():
             "finished in 0.13s\n\n")
 
 
+STRICT_RELATIVE = ".github/actions/crate-release-identity/strict_checkout.py"
+STRICT_SHA = "b940c7f106d8b9cf576523eeea202eeb5410bbfc5deff30f705a937e06cb550e"
+
+
+def committed_provider(atlas, pin, expected):
+    if revision(atlas) != pin:
+        raise ValueError("strict provider revision drift")
+    data = blob(atlas, pin, STRICT_RELATIVE)
+    if hashlib.sha256(data).hexdigest() != expected:
+        raise ValueError("strict provider committed bytes drift")
+    return data
+
+
 def load_strict():
     path = Path(os.environ.get(
-        "ATLAS_PROVIDER_TEST_PATH",
-        "../atlas-provider/.github/actions/crate-release-identity/strict_checkout.py",
+        "ATLAS_PROVIDER_TEST_PATH", "../atlas-provider/" + STRICT_RELATIVE,
     )).resolve(strict=True)
-    assert hashlib.sha256(path.read_bytes()).hexdigest() == (
-        "b940c7f106d8b9cf576523eeea202eeb5410bbfc5deff30f705a937e06cb550e"
-    )
-    spec = importlib.util.spec_from_file_location("strict_fixture", path)
-    module = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(module)
+    atlas = path.parents[3]
+    # Git may materialize CRLF on Windows. Use the same exact committed
+    # provider bytes as production, not the platform-dependent working file.
+    data = committed_provider(atlas, PIN, STRICT_SHA)
+    module = types.ModuleType("strict_fixture")
+    exec(compile(data, str(path), "exec"), module.__dict__)
     return module
 
 
@@ -43,6 +56,51 @@ class ComparatorTests(unittest.TestCase):
             f"pool222 sample={i} workers=4 slots=2 ops=16384 ns=1200 calls=2 bytes=16 "
             "w0=1:8 w1=1:8 w2=0:0 w3=0:0" for i in range(8)
         )
+
+    def test_provider_controls_use_exact_git_blob_not_worktree_line_endings(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch).resolve()
+            subprocess.check_call(["git", "init", "-q", str(root)])
+            path = root / STRICT_RELATIVE
+            path.parent.mkdir(parents=True)
+            exact = b"fixture = True\n"
+            path.write_bytes(exact)
+            subprocess.check_call(["git", "-C", str(root), "-c", "core.autocrlf=false",
+                                   "add", STRICT_RELATIVE])
+            subprocess.check_call(["git", "-C", str(root), "-c", "core.hooksPath=/dev/null",
+                                   "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid",
+                                   "commit", "-qm", "provider fixture"])
+            pin = revision(root)
+            digest = hashlib.sha256(exact).hexdigest()
+            path.write_bytes(exact.replace(b"\n", b"\r\n"))
+            self.assertNotEqual(path.read_bytes(), exact)
+            self.assertEqual(committed_provider(root, pin, digest), exact)
+            with self.assertRaises(ValueError):
+                committed_provider(root, pin, "0" * 64)
+            with self.assertRaises(ValueError):
+                committed_provider(root, "0" * 40, digest)
+
+    def test_fresh_cargo_home_is_created_before_config_binding_without_aliases(self):
+        strict = load_strict()
+        with tempfile.TemporaryDirectory() as scratch:
+            root = Path(scratch).resolve()
+            home = root / "fresh-cargo"
+            self.assertFalse(home.exists())
+            self.assertEqual(ensure_cargo_home(home, strict), home)
+            self.assertTrue(home.is_dir())
+            self.assertEqual(ensure_cargo_home(home, strict), home)
+            with self.assertRaises(FileNotFoundError):
+                ensure_cargo_home(root / "missing-parent" / "cargo", strict)
+            if os.name != "nt":
+                alias = root / "dangling"
+                alias.symlink_to(root / "not-created", target_is_directory=True)
+                with self.assertRaises((ValueError, FileNotFoundError)):
+                    ensure_cargo_home(alias, strict)
+                self.assertFalse((root / "not-created").exists())
+                alias.unlink()
+                alias.symlink_to(home, target_is_directory=True)
+                with self.assertRaises(ValueError):
+                    ensure_cargo_home(alias, strict)
 
     def test_measurement_envelope_and_worker_totals(self):
         raw = self.raw()

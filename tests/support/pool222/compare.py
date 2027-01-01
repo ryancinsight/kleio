@@ -171,6 +171,16 @@ def validate_cargo_configs(root, home, expected, strict):
     require(cargo_configs(root, home, strict) == expected, "Cargo config inventory or identity changed")
 
 
+def ensure_cargo_home(home, strict):
+    require(home.is_absolute(), "relative Cargo home")
+    if not os.path.lexists(home):
+        require(home.parent.resolve(strict=True) == home.parent
+                and strict._ordinary(home.parent.lstat(), True), "aliased Cargo home parent")
+        home.mkdir()
+    require(home.resolve(strict=True) == home and strict._ordinary(home.lstat(), True), "Cargo home alias")
+    return home
+
+
 def cargo_inputs(root, role_dir, strict, windows_env):
     # A normal hosted native toolchain, no compiler overrides or shared outputs.
     forbidden = ("CARGO_PROFILE_", "CARGO_TARGET_", "CARGO_BUILD_", "CARGO_ENCODED_",
@@ -178,7 +188,7 @@ def cargo_inputs(root, role_dir, strict, windows_env):
                  "RUSTUP_TOOLCHAIN", "CC_", "CXX_", "CFLAGS", "CXXFLAGS", "LDFLAGS", "AR_")
     require(not any(key.upper().startswith(forbidden) or key.upper() in ("CC", "CXX", "AR", "LD")
                     for key in os.environ), "unexpected inherited compiler/registry override")
-    home = Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo"))
+    home = ensure_cargo_home(Path(os.environ.get("CARGO_HOME", Path.home() / ".cargo")), strict)
     configs = cargo_configs(root, home, strict)
     env = dict(os.environ)
     env["CARGO_HOME"] = str(home)
