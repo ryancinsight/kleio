@@ -8,7 +8,7 @@ use super::{
 use crate::core::common::{OxidbError, ResultExt};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Condvar, Mutex,
+    Arc, Condvar, Mutex, MutexGuard,
 };
 use std::thread;
 use std::time::{Duration, Instant};
@@ -105,10 +105,17 @@ where
                 return Err(closed_pool());
             }
             // A first immediately ready checkout is legal even with zero budget.
-            // After waiting or retrying, budget may expire while acquiring this guard.
-            if resumed && elapsed() >= timeout {
-                return Err(OxidbError::Other("Timeout waiting for connection".into()));
-            }
+            // For positive deadlines, include initial metadata lock acquisition.
+            // After waiting or retrying, always check the clock under this guard.
+            let remaining = if !resumed && timeout.is_zero() {
+                Duration::ZERO
+            } else {
+                let remaining = timeout.saturating_sub(elapsed());
+                if remaining.is_zero() {
+                    return Err(self.timeout_handoff(inner));
+                }
+                remaining
+            };
             if let Some(candidate) = inner.reserve_ready() {
                 drop(inner);
                 let slot = SlotReservation::new(&self.inner, Some(&self.connection_available));
@@ -124,9 +131,8 @@ where
                 resumed = true;
                 continue;
             }
-            let remaining = timeout.saturating_sub(elapsed());
             if remaining.is_zero() {
-                return Err(OxidbError::Other("Timeout waiting for connection".to_string()));
+                return Err(self.timeout_handoff(inner));
             }
             if inner.reserve_capacity() {
                 // Reserve before invoking the factory: neither another checkout
@@ -158,11 +164,28 @@ where
                 .wait_timeout(inner, remaining)
                 .with_static_context("Failed to wait for connection")?;
             if timeout_result.timed_out() {
-                return Err(OxidbError::Other("Timeout waiting for connection".to_string()));
+                return Err(self.timeout_handoff(guard));
             }
             inner = guard;
             resumed = true;
         }
+    }
+
+    // A selected waiter can expire before reacquiring metadata. Pass an
+    // unconsumed notification on rather than strand another live observer.
+    fn timeout_handoff(&self, inner: MutexGuard<'_, PoolInner<F::Connection>>) -> OxidbError {
+        if inner.closed {
+            return closed_pool();
+        }
+        let free_capacity = inner.total_connections() < inner.config.max_connections;
+        let ready = !inner.available.is_empty();
+        drop(inner);
+        if free_capacity {
+            self.connection_available.notify_all();
+        } else if ready {
+            self.connection_available.notify_one();
+        }
+        OxidbError::Other("Timeout waiting for connection".into())
     }
 
     fn grant_reserved<const CREATED: bool>(

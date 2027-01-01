@@ -64,17 +64,19 @@ fn resumed_invalid_retry_rechecks_budget_when_metadata_is_reacquired() {
     thread::scope(|scope| {
         let owner = &pool;
         let waiter = scope.spawn(move || {
-            let mut first = true;
+            let mut checks = 0;
             owner.checkout_with_elapsed(Instant::now(), || {
-                if first {
-                    first = false;
-                    // The candidate and reservation are gone, but the
-                    // pre-reacquisition observation is still within budget.
-                    retry_tx.send(()).unwrap();
-                    resume_rx.recv_timeout(timeout).unwrap();
-                    Duration::ZERO
-                } else {
-                    timeout
+                checks += 1;
+                match checks {
+                    1 => Duration::ZERO,
+                    2 => {
+                        // The candidate and reservation are gone, but the
+                        // pre-reacquisition observation is still within budget.
+                        retry_tx.send(()).unwrap();
+                        resume_rx.recv_timeout(timeout).unwrap();
+                        Duration::ZERO
+                    }
+                    _ => timeout,
                 }
             })
         });
@@ -89,4 +91,78 @@ fn resumed_invalid_retry_rechecks_budget_when_metadata_is_reacquired() {
     });
     assert_eq!(pool.stats().unwrap().available, 1);
     assert_eq!(pool.get_connection().unwrap().as_ref().unwrap().connection_id(), id);
+}
+
+#[test]
+fn expiration_hands_a_ready_notification_to_the_other_live_waiter() {
+    let pool = test_pool_without_cleanup();
+    let timeout = Duration::from_secs(2);
+    pool.inner.lock().unwrap().config.connection_timeout = timeout;
+    pool.add_connection(MockConnection::new()).unwrap();
+    let held = pool.get_connection().unwrap();
+    let id = held.as_ref().unwrap().connection_id();
+    let expired = AtomicBool::new(false);
+    let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
+    thread::scope(|scope| {
+        let mut waiters = Vec::new();
+        for _ in 0..2 {
+            let waiting = waiting_tx.clone();
+            let owner = &pool;
+            let selected = &expired;
+            waiters.push(scope.spawn(move || {
+                let mut first = true;
+                owner.checkout_with_elapsed(Instant::now(), || {
+                    if first {
+                        first = false;
+                        waiting.send(()).unwrap();
+                        Duration::ZERO
+                    } else if !selected.swap(true, Ordering::AcqRel) {
+                        // Whichever waiter is selected first has expired.
+                        timeout
+                    } else {
+                        Duration::ZERO
+                    }
+                })
+            }));
+        }
+        for _ in 0..2 {
+            waiting_rx.recv_timeout(timeout).unwrap();
+        }
+        // Both signaled under metadata, so they are in the condition wait.
+        drop(pool.inner.lock().unwrap());
+        drop(held);
+        let mut timed_out = 0;
+        let mut checked_out = 0;
+        for waiter in waiters {
+            match waiter.join().unwrap() {
+                Ok(lease) => {
+                    assert_eq!(lease.as_ref().unwrap().connection_id(), id);
+                    checked_out += 1;
+                }
+                Err(OxidbError::Other(message)) => {
+                    assert_eq!(message, "Timeout waiting for connection");
+                    timed_out += 1;
+                }
+                Err(error) => {
+                    assert!(matches!(error, OxidbError::Other(_)), "unexpected checkout error")
+                }
+            }
+        }
+        assert_eq!((timed_out, checked_out), (1, 1));
+    });
+    assert_eq!(pool.stats().unwrap().available, 1);
+}
+
+#[test]
+fn initial_positive_budget_expiry_does_not_reserve_ready_but_zero_allows_it() {
+    let pool = test_pool_without_cleanup();
+    let timeout = Duration::from_secs(2);
+    pool.inner.lock().unwrap().config.connection_timeout = timeout;
+    pool.add_connection(MockConnection::new()).unwrap();
+    assert!(matches!(pool.checkout_with_elapsed(Instant::now(), || timeout),
+        Err(OxidbError::Other(message)) if message == "Timeout waiting for connection"));
+    assert_eq!(pool.stats().unwrap().available, 1);
+    pool.inner.lock().unwrap().config.connection_timeout = Duration::ZERO;
+    let lease = pool.checkout_with_elapsed(Instant::now(), || timeout).unwrap();
+    assert!(lease.as_ref().unwrap().is_valid());
 }
