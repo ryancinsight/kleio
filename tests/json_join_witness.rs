@@ -93,3 +93,69 @@ fn json_join_canonical_object_keys_and_owned_expressions() {
         assert_eq!(result.len(), if kind == "FULL" { 6 } else { 4 });
     }
 }
+
+#[test]
+fn json_join_all_kinds_agree_on_composite_structural_keys() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut conn = Connection::open_sql_transactional(dir.path().join("composite")).unwrap();
+    conn.execute("CREATE TABLE l (lid INTEGER PRIMARY KEY, k JSONB, group_id INTEGER)").unwrap();
+    conn.execute("CREATE TABLE r (rid INTEGER PRIMARY KEY, k JSONB, group_id INTEGER)").unwrap();
+    conn.execute(
+        r#"INSERT INTO l VALUES
+        (1, '{"z":[0.0],"a":true}', 7),
+        (2, '{"z":[0.0],"a":true}', 8),
+        (3, NULL, 7), (4, 'null', 7), (5, '[1]', 7)"#,
+    )
+    .unwrap();
+    conn.execute(
+        r#"INSERT INTO r VALUES
+        (10, '{"a":true,"z":[-0.0]}', 7),
+        (11, '{"z":[0.0],"a":true}', 7),
+        (20, '{"z":[0.0],"a":true}', 9),
+        (30, NULL, 7), (40, 'null', 7), (50, '[1.0]', 7)"#,
+    )
+    .unwrap();
+
+    // Use the provider's typed representation equality, not vendor JSON coercion.
+    let signed_zero_equal = serde_json::json!(0.0) == serde_json::json!(-0.0);
+    let mut matched = vec![(1, 11), (4, 40)];
+    let mut unmatched_right = vec![(0, 20), (0, 30), (0, 50)];
+    if signed_zero_equal {
+        matched.push((1, 10));
+    } else {
+        unmatched_right.push((0, 10));
+    }
+
+    let identity = |value: &Value| match value {
+        Value::Integer(id) => *id,
+        Value::Null => 0,
+        other => panic!("unexpected join identity: {other:?}"),
+    };
+    for kind in ["INNER", "LEFT", "RIGHT", "FULL"] {
+        let mut expected = matched.clone();
+        if matches!(kind, "LEFT" | "FULL") {
+            expected.extend([(2, 0), (3, 0), (5, 0)]);
+        }
+        if matches!(kind, "RIGHT" | "FULL") {
+            expected.extend(unmatched_right.iter().copied());
+        }
+        expected.sort_unstable();
+        let statements = [
+            format!("SELECT l.lid, r.rid FROM l {kind} JOIN r ON l.k = r.k AND l.group_id = r.group_id"),
+            format!("SELECT l.lid, r.rid FROM l {kind} JOIN r ON (l.k = r.k AND l.group_id = r.group_id) OR FALSE"),
+            format!("SELECT l.lid, r.rid FROM l {kind} JOIN r USING (k, group_id)"),
+            format!("SELECT l.lid, r.rid FROM l NATURAL {kind} JOIN r"),
+        ];
+        for sql in statements {
+            let mut actual: Vec<_> = query_rows(&mut conn, &sql)
+                .iter()
+                .map(|row| {
+                    assert_eq!(row.len(), 2);
+                    (identity(&row[0]), identity(&row[1]))
+                })
+                .collect();
+            actual.sort_unstable();
+            assert_eq!(actual, expected, "{sql}");
+        }
+    }
+}
