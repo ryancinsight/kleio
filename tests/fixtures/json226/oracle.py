@@ -5,8 +5,8 @@ import sys
 
 ROOT = Path(__file__).resolve().parent
 KINDS = ("INNER", "LEFT", "RIGHT", "FULL")
-PREDICATE = "l.k = r.k AND l.group_id = r.group_id"
-STRUCTURAL = "JSON_EQUALS(l.k, r.k) AND l.group_id = r.group_id"
+PREDICATE = "l.k = r.k AND l.grp = r.grp"
+STRUCTURAL = "JSON_EQUALS(l.k, r.k) AND l.grp = r.grp"
 VENDORS = ("postgresql", "mariadb")
 
 
@@ -32,7 +32,7 @@ def queries(vendor):
         result.extend([
             select(f"on-{kind}", f"l {kind} JOIN r ON {PREDICATE}"),
             select(f"nested-{kind}", f"l {kind} JOIN r ON ({PREDICATE}) OR FALSE"),
-            select(f"using-{kind}", f"l {kind} JOIN r USING (k, group_id)"),
+            select(f"using-{kind}", f"l {kind} JOIN r USING (k, grp)"),
             select(f"natural-{kind}", f"l NATURAL {kind} JOIN r"),
         ])
         if vendor == "mariadb":

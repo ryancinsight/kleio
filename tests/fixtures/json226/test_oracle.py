@@ -1,10 +1,25 @@
 """Check source fixture integrity and expected-row distinctions without a vendor database."""
+from pathlib import Path
 import sqlite3
 import unittest
 from oracle import expected, queries, setup, verify
 
 
 class Oracle(unittest.TestCase):
+    def test_fixture_schema_admits_all_columns_in_kleio_profile(self):
+        # The leased SQL profile currently admits only ASCII alphanumeric
+        # identifiers starting with a letter. Keep the equivalent fixtures
+        # within that subset; this test is not a general SQL grammar verifier.
+        ddl = [line for line in setup("postgresql").splitlines()
+               if line.startswith("CREATE TABLE ")]
+        self.assertEqual(len(ddl), 2)
+        rust = (Path(__file__).resolve().parents[2] / "json_join_witness.rs").read_text()
+        for line in ddl:
+            name, columns = line.removeprefix("CREATE TABLE ").removesuffix(");").split(" (", 1)
+            for identifier in [name, *(column.strip().split()[0] for column in columns.split(","))]:
+                self.assertRegex(identifier, r"^[A-Za-z][A-Za-z0-9]*$")
+            self.assertIn(f'"{line.removesuffix(";")}"', rust)
+
     def test_independent_raw_text_engine(self):
         # SQLite TEXT gives independent equality, NULL and join algebra for the
         # MariaDB raw-text subset only. It says nothing about MariaDB JSON_EQUALS.

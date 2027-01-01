@@ -98,8 +98,8 @@ fn json_join_canonical_object_keys_and_owned_expressions() {
 fn json_join_all_kinds_agree_on_composite_structural_keys() {
     let dir = tempfile::tempdir().unwrap();
     let mut conn = Connection::open_sql_transactional(dir.path().join("composite")).unwrap();
-    conn.execute("CREATE TABLE l (lid INTEGER PRIMARY KEY, k JSONB, group_id INTEGER)").unwrap();
-    conn.execute("CREATE TABLE r (rid INTEGER PRIMARY KEY, k JSONB, group_id INTEGER)").unwrap();
+    conn.execute("CREATE TABLE l (lid INTEGER PRIMARY KEY, k JSONB, grp INTEGER)").unwrap();
+    conn.execute("CREATE TABLE r (rid INTEGER PRIMARY KEY, k JSONB, grp INTEGER)").unwrap();
     conn.execute(
         r#"INSERT INTO l VALUES
         (1, '{"z":[0.0],"a":true}', 7),
@@ -141,9 +141,9 @@ fn json_join_all_kinds_agree_on_composite_structural_keys() {
         }
         expected.sort_unstable();
         let statements = [
-            format!("SELECT l.lid, r.rid FROM l {kind} JOIN r ON l.k = r.k AND l.group_id = r.group_id"),
-            format!("SELECT l.lid, r.rid FROM l {kind} JOIN r ON (l.k = r.k AND l.group_id = r.group_id) OR FALSE"),
-            format!("SELECT l.lid, r.rid FROM l {kind} JOIN r USING (k, group_id)"),
+            format!("SELECT l.lid, r.rid FROM l {kind} JOIN r ON l.k = r.k AND l.grp = r.grp"),
+            format!("SELECT l.lid, r.rid FROM l {kind} JOIN r ON (l.k = r.k AND l.grp = r.grp) OR FALSE"),
+            format!("SELECT l.lid, r.rid FROM l {kind} JOIN r USING (k, grp)"),
             format!("SELECT l.lid, r.rid FROM l NATURAL {kind} JOIN r"),
         ];
         for sql in statements {
