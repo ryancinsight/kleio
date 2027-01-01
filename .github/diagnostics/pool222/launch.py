@@ -20,7 +20,7 @@ ROLES = {
     "exact-gate": HEAD,
 }
 DIAGNOSTIC = {
-    "coordinator.py": "2749446c361780af3ee58a4964d5bcc68104854c490e63d9ba5dfe03533b1025",
+    "coordinator.py": "05596f5a981c4df571bbc5c08fb115024119c8602119fb0f2ee723964326144d",
     "diagnostic_prepare.py": "4a9cd52e2b2f68b1b0960315408a0d40e1260fec382194ae0584b7e000042d4a",
     "diagnostics_records.py": "ba310954310a56428191b41cc0259790a91ded9c607c034d9c0261b14d0c986d",
     "overlay.py": "02714f975035fabae954387650518a280c2cb81a321203c0324167f3c0ff6b6f",
@@ -92,29 +92,67 @@ def source_head(root, expected):
             git(root, "rev-parse", "HEAD").decode().strip() == expected, "checkout identity drift")
 
 
+def github_identity():
+    run = os.environ["GITHUB_RUN_ID"]
+    attempt = os.environ["GITHUB_RUN_ATTEMPT"]
+    require(re.fullmatch("[1-9][0-9]*", run) and re.fullmatch("[1-9][0-9]*", attempt),
+            "missing or malformed GitHub run identity")
+    return {"repository": os.environ["GITHUB_REPOSITORY"],
+            "event": os.environ["GITHUB_EVENT_NAME"], "run_id": run, "attempt": attempt,
+            "runner_environment": os.environ["RUNNER_ENVIRONMENT"]}
+
+
 def validate_event():
     require(os.environ["DIAGNOSTIC_PR_BASE"] == HEAD
             and os.environ["EXPECTED_BASE"] == BASE
             and os.environ["EXPECTED_HEAD"] == HEAD
             and os.environ["GITHUB_EVENT_NAME"] == "pull_request"
             and os.environ["GITHUB_REPOSITORY"] == "ryancinsight/kleio"
-            and os.environ["RUNNER_ENVIRONMENT"] == "github-hosted",
+            and os.environ["RUNNER_ENVIRONMENT"] == "github-hosted"
+            and re.fullmatch("[0-9a-f]{40}", os.environ["DIAGNOSTIC_PR_HEAD"]),
             "diagnostic event, current parent head, or native runner changed")
+    return github_identity()
+
+
+def source_inventory(source, diagnostic_head):
+    source_head(source, diagnostic_head)
+    require(git(source, "merge-base", HEAD, diagnostic_head).decode().strip() == HEAD,
+            "diagnostic branch does not descend from reviewed parent")
+    changed = git(source, "diff", "--name-status", "--no-renames", HEAD, diagnostic_head).decode().splitlines()
+    allowed = {SOURCE_FOLDER + "/" + name for name in (*DIAGNOSTIC, "launch.py")} | {
+        ".github/workflows/pool-history-diagnostic.yml"
+    }
+    require(len(changed) == len(allowed) and set(changed) == {"A\t" + x for x in allowed},
+            "diagnostic branch changes production or omits reviewed infrastructure")
+    inventory = {}
+    for relative in sorted(allowed):
+        raw = git(source, "show", diagnostic_head + ":" + relative)
+        digest = sha(raw)
+        checked_bytes(source / relative, digest)
+        if relative.startswith(SOURCE_FOLDER + "/"):
+            name = Path(relative).name
+            require(digest == (DIAGNOSTIC[name] if name in DIAGNOSTIC
+                               else sha(Path(__file__).read_bytes())),
+                    "diagnostic launcher or script differs from reviewed source")
+        inventory[relative] = digest
+    tree = git(source, "rev-parse", diagnostic_head + "^{tree}").decode().strip()
+    require(re.fullmatch("[0-9a-f]{40}", tree), "invalid diagnostic tree")
+    return {"diagnostic_tree": tree, "source_digests": inventory}
+
+
+def launch_manifest(root, source, atlas):
+    identity = validate_event()
+    head = os.environ["DIAGNOSTIC_PR_HEAD"]
+    return {"head": HEAD, "base": BASE, "diagnostic_head": head,
+            **source_inventory(source, head), "github": identity,
+            "script_digests": dict(SCRIPTS), "role_revisions": ROLES,
+            "source": str(source), "atlas": str(atlas), "root": str(root)}
 
 
 def prepare(source, atlas, temp):
     validate_event()
     ordinary(temp, True)
-    diagnostic_head = os.environ["DIAGNOSTIC_PR_HEAD"]
-    source_head(source, diagnostic_head)
-    require(git(source, "merge-base", HEAD, diagnostic_head).decode().strip() == HEAD,
-            "diagnostic branch does not descend from reviewed parent")
-    changed = git(source, "diff", "--name-only", HEAD, diagnostic_head).decode().splitlines()
-    allowed = {SOURCE_FOLDER + "/" + name for name in (*DIAGNOSTIC, "launch.py")} | {
-        ".github/workflows/pool-history-diagnostic.yml"
-    }
-    require(len(changed) == len(allowed) and set(changed) == allowed,
-            "diagnostic branch changes production or omits reviewed infrastructure")
+    source_inventory(source, os.environ["DIAGNOSTIC_PR_HEAD"])
     source_head(atlas, ATLAS)
     # Only source bytes, never the staged checkout's import cache or executables.
     contents = {name: checked_bytes(source / SOURCE_FOLDER / name, digest)
@@ -143,8 +181,7 @@ def prepare(source, atlas, temp):
         source_head(root / role, ref)
         require(not (root / role / ".git/objects/info/alternates").exists(),
                 "role clone unexpectedly uses alternates")
-    manifest = {"head": HEAD, "base": BASE, "diagnostic_head": os.environ["DIAGNOSTIC_PR_HEAD"],
-                "atlas": str(atlas), "root": str(root)}
+    manifest = launch_manifest(root, source, atlas)
     with (root / "launch.json").open("x", encoding="utf-8") as stream:
         json.dump(manifest, stream, sort_keys=True)
     return root
@@ -162,16 +199,15 @@ def verify_root(root, temp):
     ordinary(manifest_path)
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     atlas = Path(manifest["atlas"])
-    require(manifest == {"head": HEAD, "base": BASE,
-                         "diagnostic_head": os.environ["DIAGNOSTIC_PR_HEAD"],
-                         "atlas": str(atlas), "root": str(root)}, "private launch receipt drift")
+    source = Path(manifest["source"])
+    require(manifest == launch_manifest(root, source, atlas), "private launch receipt drift")
     source_head(atlas, ATLAS)
     for role, revision in ROLES.items():
         source_head(root / role, revision)
     verify_bundle(root / "scripts")
     output = temp / "kleio222-diagnostic"
     require(not os.path.lexists(output), "diagnostic output root already exists")
-    return atlas
+    return atlas, sha(manifest_path.read_bytes())
 
 
 def main():
@@ -184,8 +220,9 @@ def main():
                       Path(arguments[1]).absolute(), temp))
     elif mode == "run" and len(arguments) == 1:
         root = Path(arguments[0])
-        atlas = verify_root(root, temp)
-        env = {**os.environ, "VERIFIED_ATLAS_CHECKOUT": str(atlas)}
+        atlas, receipt_digest = verify_root(root, temp)
+        env = {**os.environ, "VERIFIED_ATLAS_CHECKOUT": str(atlas),
+               "VERIFIED_LAUNCH_RECEIPT_SHA256": receipt_digest}
         # The complete hash-checked bundle has no shadow or pycache entries.
         command = [sys.executable, "-I", "-S", "-B", str(root / "scripts/coordinator.py")]
         raise SystemExit(subprocess.call(command, cwd=root, env=env))

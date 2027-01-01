@@ -67,7 +67,7 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $launcher = Join-Path $PWD 'diagnostic-source/.github/diagnostics/pool222/launch.py'
-          if ((Get-FileHash -Algorithm SHA256 $launcher).Hash.ToLowerInvariant() -ne '095f2015512568c36b4dee72850d135cd3c8d45e6ac32a89619994767513bc3a') { throw 'Diagnostic launcher drift' }
+          if ((Get-FileHash -Algorithm SHA256 $launcher).Hash.ToLowerInvariant() -ne '149382fc5d7159471336b79838cd14c549edaf580cb5721eb5b3968191aff72a') { throw 'Diagnostic launcher drift' }
           $root = & python -I -S -B $launcher prepare (Join-Path $PWD 'diagnostic-source') (Join-Path $PWD 'atlas-provider')
           if ($LASTEXITCODE -ne 0 -or @($root).Count -ne 1 -or !$root) { throw 'Private diagnostic setup failed' }
           "KLEIO_DIAGNOSTIC_ROOT=$root" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
@@ -128,16 +128,59 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $launcher = Join-Path $PWD 'diagnostic-source/.github/diagnostics/pool222/launch.py'
-          if ((Get-FileHash -Algorithm SHA256 $launcher).Hash.ToLowerInvariant() -ne '095f2015512568c36b4dee72850d135cd3c8d45e6ac32a89619994767513bc3a') { throw 'Diagnostic launcher drift' }
+          if ((Get-FileHash -Algorithm SHA256 $launcher).Hash.ToLowerInvariant() -ne '149382fc5d7159471336b79838cd14c549edaf580cb5721eb5b3968191aff72a') { throw 'Diagnostic launcher drift' }
           python -I -S -B $launcher run $env:KLEIO_DIAGNOSTIC_ROOT
           if ($LASTEXITCODE -ne 0) { throw 'Diagnostic execution or evidence failed' }
 
+      - name: Require complete successful diagnostic receipts
+        if: success()
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $root = Join-Path $env:RUNNER_TEMP 'kleio222-diagnostic'
+          $files = @('launch.json','run.json','captures.json','rows.json','summary.json')
+          $roles = @('old','r1','r3','r2','r1','r2','old','r3','r2','r3','r1','old','r3','old','r2','r1')
+          foreach ($role in @('old','r1','r2','r3')) {
+            foreach ($file in @('receipt.json','cargo.txt','cargo.txt.stderr','rustc.txt','rustc.txt.stderr',
+                                'cargo-path.txt','cargo-path.txt.stderr','rustc-path.txt','rustc-path.txt.stderr',
+                                'fetch.log','fetch.log.stderr','build.jsonl','build.jsonl.stderr')) {
+              $files += "$role/$file"
+            }
+          }
+          for ($i=0; $i -lt $roles.Count; $i++) {
+            $files += "$i-$($roles[$i]).stdout"
+            $files += "$i-$($roles[$i]).stdout.stderr"
+          }
+          foreach ($file in $files) {
+            if (!(Test-Path -LiteralPath (Join-Path $root $file) -PathType Leaf)) {
+              throw "Missing successful diagnostic receipt: $file"
+            }
+          }
+
       - name: Retain diagnostic observations (never a production qualification)
-        if: always()
+        if: success()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: kleio222-history-diagnostic-${{ runner.os }}
           path: |
+            ${{ runner.temp }}/kleio222-diagnostic/*/receipt.json
+            ${{ runner.temp }}/kleio222-diagnostic/*/cargo.txt*
+            ${{ runner.temp }}/kleio222-diagnostic/*/rustc.txt*
+            ${{ runner.temp }}/kleio222-diagnostic/*/*-path.txt*
+            ${{ runner.temp }}/kleio222-diagnostic/*/fetch.log*
+            ${{ runner.temp }}/kleio222-diagnostic/*/build.jsonl*
+            ${{ runner.temp }}/kleio222-diagnostic/*.stdout*
+            ${{ runner.temp }}/kleio222-diagnostic/*.json
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Retain failed diagnostic evidence separately
+        if: failure() || cancelled()
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: kleio222-history-diagnostic-failed-${{ runner.os }}
+          path: |
+            ${{ runner.temp }}/kleio222-private-*/launch.json
             ${{ runner.temp }}/kleio222-diagnostic/*/receipt.json
             ${{ runner.temp }}/kleio222-diagnostic/*/cargo.txt*
             ${{ runner.temp }}/kleio222-diagnostic/*/rustc.txt*

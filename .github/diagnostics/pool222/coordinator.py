@@ -1,5 +1,6 @@
 # Generated from verified R3 compare.py; diagnostic only.
 # Launched only from a private, hash-verified script bundle by launch.py.
+import stat
 import sys
 from pathlib import Path
 
@@ -16,10 +17,61 @@ from compare import (
     validate_toolchain, Path, json, os, re, sys, time, uuid,
 )
 from diagnostic_prepare import FINAL, prepare_roles
+from overlay import ROLES as ROLE_REVISIONS
 from diagnostics_records import (
     BLOCKS, ORDER, ROLES, parse_diagnostic, summarize_diagnostic, verify_schedule,
     verify_receipt_roles,
 )
+
+def launch_receipt(here):
+    def ordinary_source(path):
+        info = path.lstat()
+        require(path.resolve(strict=True) == path and stat.S_ISREG(info.st_mode)
+                and info.st_nlink == 1 and not (getattr(info, "st_file_attributes", 0) & 0x400),
+                "diagnostic launch source alias")
+
+    path = here / "launch.json"
+    ordinary_source(path)
+    data = path.read_bytes()
+    digest = os.environ["VERIFIED_LAUNCH_RECEIPT_SHA256"]
+    require(re.fullmatch("[0-9a-f]{64}", digest) and sha(data) == digest,
+            "verified launch receipt changed")
+    receipt = json.loads(data.decode())
+    role_revisions = {**ROLE_REVISIONS, "exact-gate": FINAL}
+    github = {"repository": os.environ["GITHUB_REPOSITORY"],
+              "event": os.environ["GITHUB_EVENT_NAME"], "run_id": os.environ["GITHUB_RUN_ID"],
+              "attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+              "runner_environment": os.environ["RUNNER_ENVIRONMENT"]}
+    require(receipt["head"] == FINAL and receipt["base"] == BASE
+            and receipt["diagnostic_head"] == os.environ["DIAGNOSTIC_PR_HEAD"]
+            and receipt["github"] == github and receipt["role_revisions"] == role_revisions
+            and receipt["root"] == str(here)
+            and receipt["atlas"] == os.environ["VERIFIED_ATLAS_CHECKOUT"]
+            and re.fullmatch("[0-9a-f]{40}", receipt["diagnostic_tree"]),
+            "diagnostic launch provenance drift")
+    bundle = here / "scripts"
+    expected = receipt["script_digests"]
+    require(set(expected) == {"coordinator.py", "diagnostic_prepare.py", "diagnostics_records.py",
+                             "overlay.py", "compare.py", "records.py", "evidence.py", "windows_env.py"}
+            and {p.name for p in bundle.iterdir()} == set(expected),
+            "diagnostic bundle inventory drift")
+    for name, expected_hash in expected.items():
+        p = bundle / name
+        ordinary_source(p)
+        require(re.fullmatch("[0-9a-f]{64}", expected_hash)
+                and sha(p.read_bytes()) == expected_hash, "diagnostic script byte drift")
+    inventory = receipt["source_digests"]
+    diagnostic_scripts = {"coordinator.py", "diagnostic_prepare.py", "diagnostics_records.py", "overlay.py"}
+    prefix = ".github/diagnostics/pool222/"
+    required_sources = {prefix + name for name in diagnostic_scripts | {"launch.py"}} | {
+        ".github/workflows/pool-history-diagnostic.yml"
+    }
+    require(set(inventory) == required_sources and
+            all(re.fullmatch("[0-9a-f]{64}", h) for h in inventory.values()) and
+            all(inventory[prefix + name] == expected[name] for name in diagnostic_scripts),
+            "diagnostic source inventory drift")
+    return receipt, data, digest
+
 
 def main():
     require(sys.dont_write_bytecode, "invoke with Python -B")
@@ -35,13 +87,19 @@ def main():
     here = Path.cwd().resolve()
     source = {role: here / role for role in ROLES}
     gate = here / "exact-gate"
+    launch, launch_bytes, launch_sha = launch_receipt(here)
     run = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True) / "kleio222-diagnostic"
     run.mkdir()
     run_identity = {"nonce": uuid.uuid4().hex, "root": str(run), "base": BASE,
                     "head": head, "atlas_provider": PIN, "native_target": host,
-                    "diagnostic_schedule": list(ORDER), "kind": "TLS source call diagnostic"}
+                    "diagnostic_schedule": list(ORDER), "kind": "TLS source call diagnostic",
+                    "diagnostic_head": launch["diagnostic_head"],
+                    "diagnostic_tree": launch["diagnostic_tree"], "github": launch["github"],
+                    "script_digests": launch["script_digests"], "source_digests": launch["source_digests"],
+                    "role_revisions": launch["role_revisions"], "launch_receipt_sha256": launch_sha}
     strict, process, epoch_provider, windows_env = provider_modules(Path(os.environ["VERIFIED_ATLAS_CHECKOUT"]), gate, run)
     evidence = Evidence(strict, run)
+    evidence.write(run / "launch.json", launch_bytes)
     evidence.write_json(run / "run.json", run_identity)
     identities = prepare_roles(strict, source, gate)
     deadline = time.monotonic() + 70 * 60
@@ -129,7 +187,11 @@ def main():
     def verify_roles():
         evidence.verify_all()
         verify_configs()
-        require(evidence.read_json(run / "run.json") == run_identity, "run identity drift")
+        require(evidence.read_json(run / "run.json") == run_identity
+                and launch_receipt(here) == (launch, launch_bytes, launch_sha)
+                and evidence.read(run / "launch.json") == launch_bytes
+                and sha(evidence.read(run / "launch.json")) == run_identity["launch_receipt_sha256"],
+                "run or launch receipt identity drift")
         for role, root in source.items():
             receipt = receipts[role]
             require(evidence.read_json(run / role / "receipt.json") == receipt, "role receipt changed")
