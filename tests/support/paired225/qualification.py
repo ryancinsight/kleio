@@ -1,7 +1,7 @@
 """Hosted, source-pinned #225 role/source/build/measurement coordinator (R4)."""
 from __future__ import annotations
 import hashlib, json, os, re, shutil, subprocess, sys, time, tomllib, uuid
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 
 ROOT=(Path(os.environ['RUNNER_TEMP']).resolve(strict=True)/'kleio225-qualified')
 ROOT.mkdir(exist_ok=False)
@@ -217,6 +217,38 @@ def create_run():
   for sub in ('target','intermediate','artifacts'):(run/role/sub).mkdir(parents=True)
  write_json(run/'run.json',{'nonce':run.name,'root':str(run.resolve()),'base':BASE,'head':HEAD,'overlay':OVERLAY,'pin':PIN})
  return run.resolve()
+def workspace_feature_contract(m, root, manifest):
+ # cargo metadata resolves the complete workspace even with --no-default-features.
+ # The seven sample applications explicitly consume kleio's empty default marker.
+ # cargo test -p kleio-db below still rejects any compiled feature whatsoever.
+ rid=root['id']; declared=manifest['features']
+ require(declared==root['features'] and declared=={'default':[],'rag_examples':[],'legacy_examples':[]},
+         'root feature declaration changed')
+ require(m['resolve']['root']==rid,'wrong metadata resolve root')
+ members=set(m['workspace_members']);packages={x['id']:x for x in m['packages']}
+ expected={'file_server','graphrag_demo','oxidb_datatype_constraint_tests','performance_demo',
+           'simple_blog_example','todo_app','user_auth_files'}
+ path_type=PureWindowsPath if re.match(r'^[A-Za-z]:[\\/]',root['manifest_path']) else PurePosixPath
+ seen=set()
+ for node in m['resolve']['nodes']:
+  for edge in node['deps']:
+   if edge['pkg']!=rid:continue
+   pkg=packages[node['id']]
+   require(node['id'] in members and pkg['name'] in expected and pkg['name'] not in seen,
+           'unexpected workspace edge activates root feature')
+   require(edge['name']=='kleio' and edge['dep_kinds']==[{'kind':None,'target':None}],
+           'unexpected active root edge kind')
+   deps=[d for d in pkg['dependencies'] if d['name']=='kleio-db']
+   require(len(deps)==1,'ambiguous workspace root dependency')
+   d=deps[0]
+   require(d['source'] is None and d['kind'] is None and d['target'] is None and d['optional'] is False and
+           d['rename']=='kleio' and d['uses_default_features'] is True and d['features']==[] and
+           path_type(d['path'])==path_type(root['manifest_path']).parent,'unexpected root dependency features')
+   seen.add(pkg['name'])
+ require(seen==expected,'workspace default-feature edge coverage incomplete')
+ node=[n for n in m['resolve']['nodes'] if n['id']==rid]
+ require(len(node)==1 and node[0]['features']==['default'],'unexpected root metadata features')
+
 def metadata_contract(raw,source,env):
  m=json.loads(raw,object_pairs_hook=unique,parse_constant=bad_constant)
  require(Path(m['workspace_root']).resolve()==source,'Cargo metadata workspace root drift')
@@ -226,8 +258,7 @@ def metadata_contract(raw,source,env):
  local_ids=set(m['workspace_members'])
  require(all((p.get('source')=='registry+https://github.com/rust-lang/crates.io-index') or
              (p.get('source') is None and p['id'] in local_ids and Path(p['manifest_path']).resolve().is_relative_to(source)) for p in packages),'nonregistry dependency source')
- node=[n for n in m['resolve']['nodes'] if n['id']==roots[0]['id']]
- require(len(node)==1 and node[0]['features']==[],'unexpected root features')
+ workspace_feature_contract(m,roots[0],tomllib.loads((source/'Cargo.toml').read_text()))
  return roots[0]['id']
 
 def artifact_identity(directory,path,*,hash_bytes=False):
