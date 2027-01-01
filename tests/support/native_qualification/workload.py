@@ -3,6 +3,7 @@ from pathlib import Path
 import json
 import sys
 import time
+from types import ModuleType
 
 from evidence import file_proof
 from inputs import (PROVIDERS, cargo_inputs, validate_cargo_configs, sha)
@@ -21,12 +22,24 @@ class RuntimeProviders:
     not a sandbox against hostile Python or native processes.
     """
 
-    def __init__(self, strict, run):
+    def __init__(self, strict, process, epoch_provider, windows_env, run):
         self.strict = strict
+        self.modules = self.live_modules(strict, process, epoch_provider, windows_env)
         self.run = Path(run)
         self.directory = self.run / "providers"
         self.directory_identity = self.checked_directory()
         self.proofs = self.inventory()
+
+    @staticmethod
+    def live_modules(strict, process, epoch_provider, windows_env):
+        modules = {"strict_checkout": strict, "process_tree": process,
+                   "output_epoch": epoch_provider, "windows_env": windows_env,
+                   "darwin_process": getattr(process, "darwin_process", None),
+                   "windows_process": getattr(process, "windows_process", None)}
+        require(all(isinstance(module, ModuleType) and sys.modules.get(name) is module
+                    and module.__name__ == name for name, module in modules.items()),
+                "runtime provider live module identity mismatch")
+        return modules
 
     def checked_directory(self):
         info = self.directory.lstat()
@@ -44,13 +57,16 @@ class RuntimeProviders:
             path = self.directory / name
             proof = file_proof(self.strict, self.run, path)[0]
             require(proof["sha256"] == expected, "runtime provider source changed: " + name)
-            module = sys.modules.get(path.stem)
-            if module is not None:
-                require(Path(module.__file__) == path, "runtime provider import alias")
+            module = self.modules[path.stem]
+            require(sys.modules.get(path.stem) is module and Path(module.__file__) == path,
+                    "runtime provider import alias")
             proofs[name] = proof
         return proofs
 
-    def verify(self):
+    def verify(self, strict, process, epoch_provider, windows_env):
+        current = self.live_modules(strict, process, epoch_provider, windows_env)
+        require(all(current[name] is saved for name, saved in self.modules.items()),
+                "runtime provider object changed")
         require(self.inventory() == self.proofs, "runtime provider file identity changed")
 
 
@@ -96,7 +112,7 @@ class WorkloadRun:
         self.bindings = {(b.role, b.target): b for b in bindings}
         self.descriptors = {test.target: test for test in tests}
         self.deadline = time.monotonic() + budget_seconds
-        self.runtime = RuntimeProviders(strict, self.run)
+        self.runtime = RuntimeProviders(strict, process, epoch_provider, windows_env, self.run)
         self.evidence.write_json(self.run / "runtime-providers.json", self.runtime.proofs)
         self.envs, self.configs, self.preflight, self.executable = {}, {}, {}, {}
         self.roster = ReceiptRoster(evidence, strict, self.run, run_identity, host,
@@ -107,7 +123,7 @@ class WorkloadRun:
 
     def verify_configs(self):
         require(self.verify_launch() is True, "private launch revalidation did not succeed")
-        self.runtime.verify()
+        self.runtime.verify(self.strict, self.process, self.epoch_provider, self.windows_env)
         require(self.evidence.read_json(self.run / "runtime-providers.json") == self.runtime.proofs,
                 "retained runtime provider proofs changed")
         require(self.evidence.read_json(self.run / "run.json") == self.run_identity,

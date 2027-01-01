@@ -56,11 +56,14 @@ fixed descriptor for pool #228 or two fixed JSON descriptors for #229. All
 role/test directories are independently prepared before Cargo, with separate
 fresh output epochs for multiple tests. The constructor retains the six pinned
 runtime-provider copy proofs; each protected operation verifies exact inventory,
-directory/file identity, digest, and any loaded module origin. This is drift
+directory/file identity, digest, and exact live module objects (including both
+eagerly loaded process siblings) and origin. This is drift
 detection at trusted process boundaries, not a hostile-code sandbox. Reviewed
 source identity callback must enforce the appropriate registry-only lock prior
 to Cargo fetch, and the launch callback must explicitly return True only after
 its exact private source inventory checks. Workload parsers and postflight
 callbacks are mandatory: retained replay and original exact verdict must pass.
-This is a subsequent provider-only source slice, not activation in either
+The shared receipt roster requires the exact ABBA/BAAB role order crossed with
+the fixed one- or two-test order (8 or 16 captures); truncated, reordered or
+imbalanced schedules are rejected. This is a subsequent provider-only source slice, not activation in either
 consumer until separately reviewed and exact hosted checks pass.
