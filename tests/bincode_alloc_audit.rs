@@ -287,7 +287,24 @@ fn json_value_hash_zero_alloc_on_sorted_objects_and_deep_tail_nesting() {
         "depth-2 sorted object tree should allocate at most 1 frame stack buffer, got {c_wide}"
     );
 
+    fn drop_json_iteratively(root: serde_json::Value) {
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            match node {
+                serde_json::Value::Array(arr) => stack.extend(arr),
+                serde_json::Value::Object(map) => {
+                    for (_, child) in map {
+                        stack.push(child);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
     // 3. Deeply nested JSON (2,000 levels) hashes iteratively without stack overflow.
+    // Dismantle the tree iteratively at the end because serde_json::Value's own Drop
+    // is recursive and overflows Windows's 1 MiB debug thread stack at depth 2,000.
     let mut deep_pos = serde_json::json!(0.0);
     let mut deep_neg = serde_json::json!(-0.0);
     for _ in 0..2_000 {
@@ -303,6 +320,8 @@ fn json_value_hash_zero_alloc_on_sorted_objects_and_deep_tail_nesting() {
     let deep_neg = JsonValue(deep_neg);
     let (hd1, bd1, cd1) = measure_allocs(|| hash_of(&deep_pos));
     let (hd2, bd2, cd2) = measure_allocs(|| hash_of(&deep_neg));
+    drop_json_iteratively(deep_pos.0);
+    drop_json_iteratively(deep_neg.0);
     assert_eq!(hd1, hd2, "deeply nested signed zeros must hash identically");
     assert_eq!(
         (bd1, cd1),
