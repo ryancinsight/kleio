@@ -48,6 +48,21 @@ class Oracle(unittest.TestCase):
             self.assertNotIn("\t3\t30\n", actual)
             self.assertIn("on-INNER\t4\t40\n", actual)
 
+    def test_mariadb_structural_guard_and_historical_null_failure(self):
+        maria = queries("mariadb")
+        guarded = [line for line in maria.splitlines() if "'structural-" in line]
+        self.assertEqual(len(guarded), 3)
+        for line in guarded:
+            self.assertIn("l.k IS NOT NULL AND r.k IS NOT NULL AND JSON_EQUALS(l.k, r.k)", line)
+        # Preserve the exact 11.4.14 INNER null-match failure as a negative
+        # control rather than teaching Kleio or the expected table bad parity.
+        qualified = expected("mariadb")
+        regressed = qualified.replace("structural-INNER\t1\t11\n",
+                                     "structural-INNER\t1\t11\nstructural-INNER\t1\t30\n", 1)
+        with self.assertRaises(ValueError):
+            verify("mariadb", regressed)
+        self.assertEqual(len(qualified.splitlines()), 68)
+
     def test_reject_omitted_and_wrong_vendor_rows(self):
         pg = expected("postgresql")
         verify("postgresql", pg)

@@ -6,7 +6,14 @@ import sys
 ROOT = Path(__file__).resolve().parent
 KINDS = ("INNER", "LEFT", "RIGHT", "FULL")
 PREDICATE = "l.k = r.k AND l.grp = r.grp"
-STRUCTURAL = "JSON_EQUALS(l.k, r.k) AND l.grp = r.grp"
+# MariaDB documents JSON_EQUALS(NULL, ...) as SQL NULL, but 11.4.14
+# Item_func_json_equals::val_bool returns true with null_value set. The hosted
+# a1b6e76 oracle observed spurious SQL-NULL matches in all three join kinds.
+# See MariaDB/server tag mariadb-11.4.14, sql/item_jsonfunc.cc:633,
+# and retained failure artifact 18388952767 (run 53107639566).
+# Guard the structural comparator explicitly; raw text equality stays unguarded.
+STRUCTURAL = ("l.k IS NOT NULL AND r.k IS NOT NULL AND "
+              "JSON_EQUALS(l.k, r.k) AND l.grp = r.grp")
 VENDORS = ("postgresql", "mariadb")
 
 
