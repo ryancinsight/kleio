@@ -18,12 +18,21 @@ immutable launcher, provider-source and private checkout checks.
 
 A `ReceiptRoster` is keyed by (role, test). Construct it from exact predeclared
 roles/tests, exact run identity, trusted host and immutable evidence root.
-Its `verify_inputs` callback is mandatory and must independently reverify source
+Provide a frozen `SourceBinding` per role/test from independently reviewed
+source roots, Git identity and expected digest inventory. Common lock,
+allocator and toolchain must match across roles; each shared test harness
+must also match. Its `verify_inputs` callback is mandatory and must independently reverify source
 identity, role-specific configuration, fresh output epoch and toolchain proofs
-before any capture; no-op hooks are only for isolated synthetic tests. Each
-capture binds role/test and artifact/receipt proof; the workload adapter must
-retain raw stdout/stderr proof, exact ordered sample identity and independently
-replay all captures. Do not replace an existing pass rule with a receipt check.
+before any capture and explicitly return `True`; mutation or another return
+is rejected. No-op hooks are only for isolated synthetic tests. The exact
+reviewed capture schedule is declared in advance, and each capture binds
+role/test, sequence, actual invocation, case/filter count, raw stdout/stderr
+proof, expected source, and artifact/receipt proof. `replay_captures` repeats
+these checks before returning raw data; workload adapters parse exact samples
+and apply their original pass rules. A receipt cannot establish the actual
+command executed by an untrusted caller: the pinned private launcher must
+provide the actual process invocation and retained streams. Do not replace
+an existing pass rule with a receipt check.
 
 Future incremental wiring order:
 1. Independently inspect this provider and replay historical compiler records.
