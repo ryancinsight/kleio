@@ -104,13 +104,30 @@ fn capacity_one_reserves_creation_through_late_success_error_and_panic() {
     for phase in 0..3 {
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
         let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (expired_tx, expired_rx) = std::sync::mpsc::channel();
         let release = Mutex::new(release_rx);
         let calls = Arc::new(AtomicUsize::new(0));
         let observed = calls.clone();
         let factory = TestFactory(move |request: CreationRequest<'_>| {
             if observed.fetch_add(1, Ordering::Relaxed) == 0 {
                 entered_tx.send(()).unwrap();
-                release.lock().unwrap().recv_timeout(Duration::from_secs(5)).unwrap();
+                let release = release.lock().unwrap();
+                // Observe A's own deadline, not another caller's OS wait result.
+                // Early platform timer returns simply recheck the monotonic budget.
+                loop {
+                    match request.cancellation() {
+                        Some(CreationCancellation::DeadlineExpired) => break,
+                        Some(CreationCancellation::PoolClosed) => {
+                            panic!("pool closed before release")
+                        }
+                        None => assert_eq!(
+                            release.recv_timeout(request.remaining().unwrap()),
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                        ),
+                    }
+                }
+                expired_tx.send(()).unwrap();
+                release.recv_timeout(Duration::from_secs(5)).unwrap();
                 assert_eq!(request.cancellation(), Some(CreationCancellation::DeadlineExpired));
                 match phase {
                     0 => {}
@@ -146,6 +163,10 @@ fn capacity_one_reserves_creation_through_late_success_error_and_panic() {
                 Err(OxidbError::Other(message)) if message == "Timeout waiting for connection");
             let reserved = pool.stats().unwrap();
             let attempts = calls.load(Ordering::Relaxed);
+            expired_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            // The factory confirms its own expiry while still owning the slot.
+            let expired = pool.stats().unwrap();
+            assert_eq!((expired.available, expired.in_use, expired.total), (0, 1, 1));
             release_tx.send(()).unwrap();
             assert!(rejected);
             assert!(b_timed_out);
