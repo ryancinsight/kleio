@@ -240,6 +240,15 @@ pub(crate) fn scan_table_maps<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync +
     executor: &super::super::QueryExecutor<S>,
     table: &str,
 ) -> Result<Vec<StoredRow>, OxidbError> {
+    scan_table_maps_with(executor, table, |_| {})
+}
+
+/// Observe disjoint metadata keys in the same transaction-visible scan as rows.
+pub(super) fn scan_table_maps_with<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
+    executor: &super::super::QueryExecutor<S>,
+    table: &str,
+    mut observe_metadata: impl FnMut(&[u8]),
+) -> Result<Vec<StoredRow>, OxidbError> {
     let Some(schema) = executor.get_table_schema(table)? else {
         return Err(OxidbError::TableNotFound(table.to_owned()));
     };
@@ -247,10 +256,9 @@ pub(crate) fn scan_table_maps<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync +
     schemas.insert(table.to_owned(), (*schema).clone());
     let mut out = Vec::new();
     visit_visible(executor, |key, bytes| {
-        if !key.starts_with(b"sys:")
-            && !key.starts_with(b"schema:")
-            && match_row_table(key, &schemas).is_some()
-        {
+        if key.starts_with(b"sys:") {
+            observe_metadata(key);
+        } else if !key.starts_with(b"schema:") && match_row_table(key, &schemas).is_some() {
             out.push((key.to_vec(), decode_row_map(bytes)?));
         }
         Ok(())

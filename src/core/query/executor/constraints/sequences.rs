@@ -74,27 +74,71 @@ pub(crate) fn observe_seq<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'st
     Ok(())
 }
 
+/// Collected sequence keys, separated from the row keys before mutation.
+pub(super) struct TableSequenceKeys<'a> {
+    table: &'a str,
+    prefix: String,
+    keys: Option<RowBatch<u8>>,
+}
+
+impl<'a> TableSequenceKeys<'a> {
+    pub(super) fn new(table: &'a str) -> Self {
+        Self { table, prefix: format!("{SEQ_PREFIX}{table}."), keys: None }
+    }
+
+    pub(super) fn observe(&mut self, key: &[u8]) {
+        if key.starts_with(self.prefix.as_bytes()) {
+            self.keys.get_or_insert_with(RowBatch::new).push_row(key.iter().copied());
+        }
+    }
+
+    pub(super) fn delete<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
+        self,
+        executor: &mut super::super::QueryExecutor<S>,
+    ) -> Result<(), OxidbError> {
+        if let Some(keys) = self.keys {
+            for key in keys.iter() {
+                super::foreign_key::delete_raw_key(executor, key)?;
+            }
+        }
+        let mem_prefix = format!("{}.", self.table);
+        executor.auto_increment_state.retain(|k, _| !k.starts_with(&mem_prefix));
+        Ok(())
+    }
+}
+
 /// Delete sequence metadata belonging to `table`.
 pub(crate) fn drop_table_seqs<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
     executor: &mut super::super::QueryExecutor<S>,
     table: &str,
 ) -> Result<(), OxidbError> {
-    let prefix = format!("{SEQ_PREFIX}{table}.");
-    // Collect only matching keys while the read guard is held; delete after
-    // releasing it. Unrelated visible row values need never be copied.
-    let mut keys = None::<RowBatch<u8>>;
+    let mut keys = TableSequenceKeys::new(table);
     super::validate::visit_visible(executor, |key, _| {
-        if key.starts_with(prefix.as_bytes()) {
-            keys.get_or_insert_with(RowBatch::new).push_row(key.iter().copied());
-        }
+        keys.observe(key);
         Ok(())
     })?;
-    if let Some(keys) = keys {
-        for key in keys.iter() {
-            super::foreign_key::delete_raw_key(executor, key)?;
+    keys.delete(executor)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn collected_sequence_keys_are_exact_prefix_and_stable() {
+        let mut keys = TableSequenceKeys::new("item");
+        for key in [
+            b"sys:seq:items.id".as_slice(),
+            b"sys:seq:item.second",
+            b"item_pk_id_1",
+            b"sys:other:item.id",
+            b"sys:seq:item.first",
+        ] {
+            keys.observe(key);
         }
+        let keys = keys.keys.unwrap();
+        assert_eq!(keys.len(), 2);
+        assert_eq!(&keys[0], b"sys:seq:item.second");
+        assert_eq!(&keys[1], b"sys:seq:item.first");
     }
-    let mem_prefix = format!("{table}.");
-    executor.auto_increment_state.retain(|k, _| !k.starts_with(&mem_prefix));
-    Ok(())
 }
