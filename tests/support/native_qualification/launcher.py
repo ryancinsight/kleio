@@ -1,0 +1,276 @@
+"""Private, pinned native qualification launcher. Workloads supply policy only."""
+import hashlib
+import importlib
+import json
+import os
+from pathlib import Path
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+from typing import NamedTuple
+import unittest
+
+SHARED = "tests/support/native_qualification/"
+LAUNCHER = SHARED + "launcher.py"
+
+
+class LaunchPolicy(NamedTuple):
+    repository: str
+    base_ref: str
+    historical: str
+    provider_commit: str
+    provider_tree: str
+    adapter_prefix: str
+    policy_path: str
+    pins: tuple[tuple[str, str], ...]
+    tests: tuple[str, ...]
+    expected_tests: int
+    adapter_module: str
+    prefix: str
+
+
+def require(condition, detail):
+    if not condition:
+        raise ValueError(detail)
+
+
+def sha(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def git(root, *args):
+    return subprocess.check_output(
+        ["git", "--no-replace-objects", "-c", "core.hooksPath=/dev/null",
+         "-C", str(root), *args], timeout=45,
+        env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
+    )
+
+
+def revision(root, spec):
+    return git(root, "rev-parse", spec).decode().strip()
+
+
+def committed(root, head, path):
+    entries = git(root, "ls-tree", "-rz", head, "--", path).split(b"\0")
+    require(len(entries) == 2 and not entries[-1], "missing or ambiguous launcher source")
+    meta, actual = entries[0].decode().split("\t", 1)
+    mode, kind, oid = meta.split()
+    require(mode == "100644" and kind == "blob" and actual == path
+            and re.fullmatch(r"[0-9a-f]{40}", oid), "nonordinary launcher source")
+    return git(root, "cat-file", "blob", oid)
+
+
+def event_identity(env, event, policy):
+    require(env["GITHUB_EVENT_NAME"] == "pull_request", "wrong qualification event")
+    head, base = env["EXPECTED_HEAD"], env["EXPECTED_BASE"]
+    pr = event["pull_request"]
+    require(event["repository"]["full_name"] == env["GITHUB_REPOSITORY"] == policy.repository
+            and pr["head"]["sha"] == head and pr["base"]["sha"] == base
+            and pr["base"]["ref"] == policy.base_ref, "qualification event identity mismatch")
+    for value in (head, base, env["GITHUB_SHA"], env["GITHUB_WORKFLOW_SHA"]):
+        require(re.fullmatch(r"[0-9a-f]{40}", value), "invalid qualification Git identity")
+    for value in (env["GITHUB_RUN_ID"], env["GITHUB_RUN_ATTEMPT"]):
+        require(re.fullmatch(r"[1-9][0-9]*", value), "invalid qualification run identity")
+    require(type(event["number"]) is int and event["number"] > 0,
+            "invalid qualification PR identity")
+    return {"head": head, "pr_base": base, "event": env["GITHUB_EVENT_NAME"],
+            "repository": env["GITHUB_REPOSITORY"], "pr": event["number"],
+            "run_id": env["GITHUB_RUN_ID"], "attempt": env["GITHUB_RUN_ATTEMPT"],
+            "event_sha": env["GITHUB_SHA"], "workflow_sha": env["GITHUB_WORKFLOW_SHA"],
+            "host": env["EXPECTED_TARGET"], "runner_os": env["RUNNER_OS"]}
+
+
+def verify_source_identity(candidate, identity, policy):
+    head, base = identity["head"], identity["pr_base"]
+    require(revision(candidate, "HEAD") == head, "candidate revision mismatch")
+    require(revision(candidate, base + "^{tree}") == policy.provider_tree
+            and git(candidate, "merge-base", base, head).decode().strip() == base,
+            "current PR base differs from exact provider-only source")
+    require(revision(candidate, policy.provider_commit + "^{tree}") == policy.provider_tree,
+            "reviewed provider object changed")
+    require(git(candidate, "merge-base", policy.historical, base).decode().strip()
+            == policy.historical, "provider base diverged from historical control")
+    return revision(candidate, "HEAD^{tree}")
+
+
+def private_inventory(private, expected):
+    directory = private.lstat()
+    require(private.resolve(strict=True) == private and stat.S_ISDIR(directory.st_mode)
+            and not (getattr(directory, "st_file_attributes", 0) & 0x400),
+            "private source directory alias")
+    require({p.name for p in private.iterdir()} == set(expected), "private source inventory drift")
+    snapshot = {"": (directory.st_dev, directory.st_ino)}
+    for name, digest in expected.items():
+        item = private / name
+        info = item.lstat()
+        require(stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and not item.is_symlink()
+                and not (getattr(info, "st_file_attributes", 0) & 0x400)
+                and sha(item.read_bytes()) == digest, "private pinned source drift: " + name)
+        after = item.lstat()
+        require((info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_size,
+                 info.st_mtime_ns, info.st_ctime_ns) ==
+                (after.st_dev, after.st_ino, after.st_mode, after.st_nlink, after.st_size,
+                 after.st_mtime_ns, after.st_ctime_ns), "private source changed during verification")
+        snapshot[name] = (after.st_dev, after.st_ino, after.st_mode, after.st_nlink,
+                          after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+    return snapshot
+
+
+def validate_policy(policy, launcher_sha, policy_sha):
+    require(type(policy) is LaunchPolicy, "invalid launcher policy")
+    for value in (policy.historical, policy.provider_commit, policy.provider_tree):
+        require(re.fullmatch(r"[0-9a-f]{40}", value), "invalid pinned Git object")
+    require(re.fullmatch(r"tests/support/[A-Za-z0-9_]+/", policy.adapter_prefix)
+            and policy.adapter_prefix != SHARED
+            and policy.policy_path == policy.adapter_prefix + "launch.py",
+            "invalid workload prefix or policy source")
+    require(re.fullmatch(r"kleio[0-9]+-private-", policy.prefix), "invalid private prefix")
+    require(type(policy.pins) is tuple and all(type(item) is tuple and len(item) == 2
+                                               for item in policy.pins), "mutable source pins")
+    pins = dict(policy.pins)
+    require(len(pins) == len(policy.pins) and LAUNCHER not in pins
+            and policy.policy_path not in pins, "duplicate launcher policy pins")
+    pins.update({LAUNCHER: launcher_sha, policy.policy_path: policy_sha})
+    require(all(re.fullmatch(r"[0-9a-f]{64}", digest) for digest in pins.values()),
+            "invalid source digest")
+    names = []
+    for path in pins:
+        prefix = SHARED if path.startswith(SHARED) else policy.adapter_prefix
+        require(path.startswith(prefix) and re.fullmatch(r"[a-z][a-z0-9_]*\.py", path[len(prefix):]),
+                "invalid private source path")
+        names.append(Path(path).stem)
+    require(len(names) == len(set(names)), "duplicate private import name")
+    require(type(policy.tests) is tuple and policy.tests and len(set(policy.tests)) == len(policy.tests)
+            and all(name.startswith("test_") and name in names for name in policy.tests)
+            and type(policy.expected_tests) is int and policy.expected_tests > 0
+            and policy.adapter_module in names and policy.adapter_module not in policy.tests,
+            "invalid private workload control roster")
+    require(all(SHARED + name + ".py" in pins
+                for name in ("evidence", "inputs", "native", "receipts", "workload")),
+            "missing mandatory shared provider source")
+    return pins
+
+
+def verify_adapter_inventory(candidate, head, policy, pins):
+    entries = git(candidate, "ls-tree", "-rz", head, "--", policy.adapter_prefix).split(b"\0")
+    actual = set()
+    for entry in entries:
+        if entry:
+            meta, name = entry.decode().split("\t", 1)
+            require(meta.startswith("100644 blob ") and name not in actual,
+                    "invalid adapter source inventory")
+            actual.add(name)
+    require(actual == {name for name in pins if name.startswith(policy.adapter_prefix)},
+            "adapter source inventory differs from exact policy")
+
+
+def stage(private, candidate, head, pins):
+    expected = {}
+    for relative, digest in pins.items():
+        name = Path(relative).name
+        require(name not in expected, "duplicate private import name")
+        data = committed(candidate, head, relative)
+        require(sha(data) == digest, "committed launcher source drift: " + relative)
+        with (private / name).open("xb") as stream:
+            stream.write(data)
+        expected[name] = digest
+    private_inventory(private, expected)
+    return expected
+
+
+def verify_imports(private, names, loaded):
+    for name in names:
+        if name not in sys.modules:
+            require(name not in loaded, "private module disappeared: " + name)
+            continue
+        module = sys.modules[name]
+        require(getattr(module, "__file__", None) == str(private / (name + ".py")),
+                "foreign private module: " + name)
+        require(name not in loaded or loaded[name] is module,
+                "private module object changed: " + name)
+        loaded[name] = module
+
+
+def launch(policy, launcher_sha, policy_sha):
+    require(sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode,
+            "private launcher requires Python -I -S -B")
+    pins = validate_policy(policy, launcher_sha, policy_sha)
+    env = os.environ
+    event = json.loads(Path(env["GITHUB_EVENT_PATH"]).read_text())
+    identity = event_identity(env, event, policy)
+    candidate = (Path.cwd() / "candidate").resolve(strict=True)
+    head = identity["head"]
+    tree = verify_source_identity(candidate, identity, policy)
+    verify_adapter_inventory(candidate, head, policy, pins)
+    for relative, digest in pins.items():
+        if relative.startswith(SHARED):
+            require(sha(committed(candidate, policy.provider_commit, relative)) == digest,
+                    "candidate shared source differs from reviewed provider")
+    identity.update(tree=tree, provider=policy.provider_commit,
+                    provider_tree=policy.provider_tree, historical=policy.historical,
+                    launcher_sha256=launcher_sha, policy_sha256=policy_sha, source_sha256=pins)
+    with tempfile.TemporaryDirectory(prefix=policy.prefix, dir=env["RUNNER_TEMP"]) as temp:
+        private = Path(temp).resolve(strict=True)
+        expected = stage(private, candidate, head, pins)
+        modules = tuple(Path(name).stem for name in expected)
+        require(not any(name in sys.modules for name in modules), "private import shadow")
+        loaded = {}
+        private_identity = private_inventory(private, expected)
+
+        def verify_launch():
+            require(private_inventory(private, expected) == private_identity,
+                    "private source identity changed")
+            verify_imports(private, modules, loaded)
+            require(revision(candidate, "HEAD") == head
+                    and revision(candidate, "HEAD^{tree}") == tree,
+                    "candidate launch identity drift")
+            return True
+
+        sys.path.insert(0, str(private))
+        try:
+            atlas = (Path.cwd() / "atlas-provider").resolve(strict=True)
+            # Import only from the staged input provider, whose runtime pins
+            # govern the strict checkout and process implementation.
+            inputs = importlib.import_module("inputs")
+            require(revision(atlas, "HEAD") == inputs.PIN, "Atlas test provider identity mismatch")
+            os.environ["ATLAS_PROVIDER_TEST_PATH"] = str(
+                atlas / ".github/actions/crate-release-identity/strict_checkout.py")
+            suite = unittest.defaultTestLoader.loadTestsFromNames(policy.tests)
+            verify_launch()
+            result = unittest.TextTestRunner(verbosity=2).run(suite)
+            require(result.wasSuccessful() and not result.skipped
+                    and result.testsRun == policy.expected_tests,
+                    "workload comparator controls failed or skipped")
+            verify_launch()
+            print(json.dumps(identity, sort_keys=True))
+            adapter = importlib.import_module(policy.adapter_module)
+            verify_launch()
+            adapter.main(identity, verify_launch)
+            verify_launch()
+        finally:
+            sys.path.remove(str(private))
+
+def bootstrap(policy_path, policy_sha, launcher_sha):
+    """Call only from the workflow's digest-checked launcher blob bootstrap."""
+    candidate = (Path.cwd() / "candidate").resolve(strict=True)
+    head = os.environ["EXPECTED_HEAD"]
+    require(re.fullmatch(r"[0-9a-f]{40}", head) and revision(candidate, "HEAD") == head,
+            "candidate bootstrap revision mismatch")
+    require(re.fullmatch(r"tests/support/[a-z][a-z0-9_]*/launch\.py", policy_path)
+            and re.fullmatch(r"[0-9a-f]{64}", policy_sha)
+            and re.fullmatch(r"[0-9a-f]{64}", launcher_sha), "invalid bootstrap policy pin")
+    raw = committed(candidate, head, policy_path)
+    require(sha(raw) == policy_sha and sha(committed(candidate, head, LAUNCHER)) == launcher_sha,
+            "bootstrap source digest mismatch")
+    namespace = {"__name__": "pinned_policy"}
+    exec(compile(raw, "pinned-workload-policy", "exec"), namespace)
+    policy = namespace["define"](LaunchPolicy)
+    require(type(policy) is LaunchPolicy and policy.policy_path == policy_path,
+            "bootstrap policy source mismatch")
+    launch(policy, launcher_sha, policy_sha)
+
+
+if __name__ == "__main__":
+    raise SystemExit("execute the workflow's pinned bootstrap")

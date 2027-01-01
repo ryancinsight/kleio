@@ -67,3 +67,15 @@ The shared receipt roster requires the exact ABBA/BAAB role order crossed with
 the fixed one- or two-test order (8 or 16 captures); truncated, reordered or
 imbalanced schedules are rejected. This is a subsequent provider-only source slice, not activation in either
 consumer until separately reviewed and exact hosted checks pass.
+
+The private launcher accepts an immutable per-workload policy, not an
+alternate coordinator. The workflow must first digest-check the regular
+committed launcher itself; `bootstrap` then checks the policy blob before
+executing it. The policy binds the historical control and reviewed provider
+tree, exact source inventory and private test roster. Only the declared
+Python files are staged; source and live module identity are rechecked at
+protected boundaries. The adapter still supplies the exact workload
+descriptors, pre/postflight contracts and historical overlay recipe.
+`prepare_overlay` admits only pinned Rust test files, checks the resulting
+Git diff and bytes, and optionally requires a fixed overlay tree/commit.
+This is a private trusted-source boundary, not a sandbox for hostile code.
