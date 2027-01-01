@@ -220,6 +220,7 @@ const SMALL_PK_READ_CHUNK_BYTES: usize = 128;
 fn read_pk_chunked<const CHUNK: usize, R: Read>(
     reader: &mut R,
     pk_len: usize,
+    is_last_entry: bool,
     bytes: &mut Vec<u8>,
 ) -> Result<(), OxidbError> {
     let mut chunk = [0u8; CHUNK];
@@ -235,15 +236,21 @@ fn read_pk_chunked<const CHUNK: usize, R: Read>(
             }
             Ok(n) => {
                 if bytes.capacity() - bytes.len() < n {
-                    if n == remaining {
+                    if is_last_entry && n == remaining {
                         bytes.try_reserve_exact(n).map_err(|e| {
                             OxidbError::Deserialization(format!(
                                 "Cannot reserve PrimaryKeyList bytes: {e}"
                             ))
                         })?;
-                    } else {
+                    } else if is_last_entry {
                         let grow = n.max(bytes.len()).min(remaining);
                         bytes.try_reserve(grow).map_err(|e| {
+                            OxidbError::Deserialization(format!(
+                                "Cannot reserve PrimaryKeyList bytes: {e}"
+                            ))
+                        })?;
+                    } else {
+                        bytes.try_reserve(n).map_err(|e| {
                             OxidbError::Deserialization(format!(
                                 "Cannot reserve PrimaryKeyList bytes: {e}"
                             ))
@@ -264,9 +271,10 @@ fn read_pk_chunked<const CHUNK: usize, R: Read>(
 fn read_pk_large<R: Read>(
     reader: &mut R,
     pk_len: usize,
+    is_last_entry: bool,
     bytes: &mut Vec<u8>,
 ) -> Result<(), OxidbError> {
-    read_pk_chunked::<READ_CHUNK_BYTES, R>(reader, pk_len, bytes)
+    read_pk_chunked::<READ_CHUNK_BYTES, R>(reader, pk_len, is_last_entry, bytes)
 }
 
 impl Deserialize for PrimaryKeyList {
@@ -299,10 +307,18 @@ impl Deserialize for PrimaryKeyList {
                 )));
             }
 
-            if pk_len <= SMALL_PK_READ_CHUNK_BYTES {
-                read_pk_chunked::<SMALL_PK_READ_CHUNK_BYTES, R>(reader, pk_len, &mut bytes)?;
-            } else {
-                read_pk_large(reader, pk_len, &mut bytes)?;
+            if pk_len > 0 {
+                let is_last_entry = idx + 1 == len;
+                if pk_len <= SMALL_PK_READ_CHUNK_BYTES {
+                    read_pk_chunked::<SMALL_PK_READ_CHUNK_BYTES, R>(
+                        reader,
+                        pk_len,
+                        is_last_entry,
+                        &mut bytes,
+                    )?;
+                } else {
+                    read_pk_large(reader, pk_len, is_last_entry, &mut bytes)?;
+                }
             }
 
             if offsets.is_empty() {

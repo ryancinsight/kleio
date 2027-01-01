@@ -229,6 +229,28 @@ fn primary_key_list_retries_interrupted_and_handles_multi_chunk_entries() {
 }
 
 #[test]
+fn primary_key_list_many_small_keys_avoids_quadratic_reallocation() {
+    let mut list = PrimaryKeyList::new();
+    for i in 0u64..500 {
+        list.push(&i.to_be_bytes());
+    }
+    let encoded = bincode_compat::serialize_to_vec(&list).unwrap();
+    let (decoded, bytes, calls) = measure_allocs(|| {
+        bincode_compat::deserialize::<_, PrimaryKeyList>(&mut encoded.as_slice()).unwrap()
+    });
+    assert_eq!(decoded, list);
+    eprintln!("PrimaryKeyList(500 x 8B) deserialize: calls={calls}, bytes={bytes}");
+    assert!(
+        calls <= 32,
+        "deserializing 500 small primary keys should grow geometrically (<= 32 alloc calls), got {calls} calls ({bytes} bytes)"
+    );
+    assert!(
+        bytes <= 32_768,
+        "deserializing 4 KiB of primary keys should allocate <= 32 KiB total, got {bytes} bytes ({calls} calls)"
+    );
+}
+
+#[test]
 fn json_value_hash_zero_alloc_on_sorted_objects_and_deep_tail_nesting() {
     use kleio::core::types::JsonValue;
     use std::collections::hash_map::DefaultHasher;

@@ -253,7 +253,7 @@ impl std::hash::Hash for JsonValue {
                     if map.is_empty() {
                         None
                     } else {
-                        let is_sorted = {
+                        let is_sorted = map.len() <= 1 || {
                             let mut keys = map.keys();
                             let mut prev = keys.next().map(String::as_str);
                             let mut sorted = true;
