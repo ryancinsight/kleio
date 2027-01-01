@@ -132,7 +132,7 @@ fn insert_rows<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'static>(
                 stmt.table
             )));
         }
-        put_raw_key(executor, key.clone(), encode_row_map(candidate.clone())?)?;
+        put_raw_key(executor, key.clone(), encode_row_map(&candidate)?)?;
         insert_with_indexes(executor, &stmt.table, &schema, &key, &candidate, &indexes)?;
         if let (Some(mapping), Some(batch)) = (projection, projected.as_mut()) {
             batch.try_push_row(mapping.project(&candidate))?;
@@ -309,7 +309,7 @@ fn apply_conflict_update<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'sta
     if new_key != old_key {
         delete_raw_key(executor, old_key)?;
     }
-    put_raw_key(executor, new_key.clone(), encode_row_map(updated.clone())?)?;
+    put_raw_key(executor, new_key.clone(), encode_row_map(&updated)?)?;
     update_row_in_table_indexes(executor, table, old_key, old_row, &new_key, &updated)?;
     Ok(Some(updated))
 }

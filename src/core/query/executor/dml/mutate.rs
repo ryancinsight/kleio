@@ -67,7 +67,7 @@ pub(super) fn exec_update<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'st
             }
             delete_raw_key(executor, &old_key)?;
         }
-        put_raw_key(executor, new_key.clone(), encode_row_map(new_row.clone())?)?;
+        put_raw_key(executor, new_key.clone(), encode_row_map(&new_row)?)?;
         update_row_in_table_indexes(executor, &stmt.table, &old_key, &old_row, &new_key, &new_row)?;
         updated_count += 1;
         if !stmt.returning.is_empty() {

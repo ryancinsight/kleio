@@ -63,7 +63,7 @@ pub(super) fn create_as<S: KeyValueStore<Vec<u8>, Vec<u8>> + Send + Sync + 'stat
             map.insert(col.name.as_bytes().to_vec(), value);
         }
         let key = encode_row_key(&name, &schema, &map)?;
-        put_raw_key(executor, key, encode_row_map(map)?)?;
+        put_raw_key(executor, key, encode_row_map(&map)?)?;
     }
     Ok(())
 }

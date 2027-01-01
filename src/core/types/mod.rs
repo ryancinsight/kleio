@@ -2,8 +2,8 @@
 
 use serde::{Deserialize, Serialize};
 use serde_json; // For JsonBlob
-use serde_with::{base64::Base64, base64::Standard, formats::Padded, serde_as, Same};
-use std::collections::HashMap; // Added for SimpleMap // Refined imports
+use serde_with::serde_as;
+use std::collections::HashMap;
 
 // Re-export ID types from their actual location in common::types::ids
 pub use crate::core::common::types::ids::{PageId, SlotId, TransactionId};
@@ -37,50 +37,16 @@ pub mod row {
     pub use crate::core::common::types::row::*;
 }
 
+mod json_safe_map;
+pub(crate) use json_safe_map::serialize_json_map;
+use json_safe_map::MapCodec;
 #[serde_as]
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct JsonSafeMap(
     // Ensures keys (Vec<u8>) are serialized/deserialized as Base64 strings with standard padding.
     // Values (DataType) use their existing Serialize/Deserialize impls via `Same`.
-    #[serde_as(as = "HashMap<Base64<Standard, Padded>, Same>")] pub HashMap<Vec<u8>, DataType>, // Made field pub for direct construction/access if needed
+    #[serde_as(as = "MapCodec")] pub HashMap<Vec<u8>, DataType>,
 );
-
-impl std::hash::Hash for JsonSafeMap {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        // Hash the length of the map
-        self.0.len().hash(state);
-        // Sort keys for consistent hashing
-        let mut sorted_keys: Vec<_> = self.0.keys().collect();
-        sorted_keys.sort();
-        for key in sorted_keys {
-            key.hash(state);
-            self.0[key].hash(state);
-        }
-    }
-}
-
-impl PartialOrd for JsonSafeMap {
-    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
-        Some(self.cmp(other))
-    }
-}
-
-impl Ord for JsonSafeMap {
-    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
-        // Compare by length first
-        match self.0.len().cmp(&other.0.len()) {
-            std::cmp::Ordering::Equal => {
-                // If same length, compare sorted key-value pairs
-                let mut self_pairs: Vec<_> = self.0.iter().collect();
-                let mut other_pairs: Vec<_> = other.0.iter().collect();
-                self_pairs.sort_by_key(|(k, _)| *k);
-                other_pairs.sort_by_key(|(k, _)| *k);
-                self_pairs.cmp(&other_pairs)
-            }
-            other => other,
-        }
-    }
-}
 
 // Legacy DataType for compatibility with existing code
 // This will be gradually migrated to use CommonDataType and Value
