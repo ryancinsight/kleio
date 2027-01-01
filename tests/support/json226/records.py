@@ -96,7 +96,9 @@ def summarize(rows):
                 for scenario, count in scenarios.items()
                 for seq in range(len(ORDER)) for sample in range(count)}
     actual = {}
+    fields = {"test", "scenario", "sequence", "role", "sample", "ns_x10000", "calls", "bytes"}
     for row in rows:
+        require(set(row) == fields and type(row["sample"]) is int, "malformed observation fields")
         require(type(row["sequence"]) is int and 0 <= row["sequence"] < len(ORDER),
                 "invalid sequence")
         seq = row["sequence"]
@@ -105,7 +107,7 @@ def summarize(rows):
         require(key in expected and key not in actual, "duplicate/foreign observation")
         require(all(type(row[field]) is int and row[field] >= 0
                     for field in ("ns_x10000", "calls", "bytes"))
-                and row["ns_x10000"] > 0, "invalid metrics")
+                and row["ns_x10000"] > 0 and row["calls"] < 2**64 and row["bytes"] < 2**64, "invalid metrics")
         actual[key] = row
     require(set(actual) == expected, "missing observations")
     summary = []

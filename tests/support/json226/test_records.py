@@ -1,6 +1,6 @@
 """Source-only controls: no native Rust or vendor database invocation."""
 import unittest
-from records import CASES, JOIN, ORDER, PROFILES, TRAVERSAL, parse_samples, summarize
+from records import CASES, JOIN, ORDER, PAIRS, PROFILES, TRAVERSAL, parse_samples, summarize
 
 
 def stdout(test):
@@ -69,8 +69,20 @@ class Records(unittest.TestCase):
         rows = observations()
         one = next(x for x in rows if x["role"] == "candidate")
         one["calls"] += 1
+        self.assertFalse(summarize(rows)["passed"])
+        one["calls"] -= 1
         one["bytes"] += 1
         self.assertFalse(summarize(rows)["passed"])
+
+    def test_raw_and_paired_gates_are_independently_required(self):
+        for base, candidate in (([14, 13, 2, 5], [11, 10, 14, 6]),
+                                ([11, 8, 13, 4], [8, 14, 9, 7])):
+            sequence_ns = {seq: time for (b, c), old, new in zip(PAIRS, base, candidate, strict=True)
+                           for seq, time in ((b, old), (c, new))}
+            rows = observations()
+            for row in rows:
+                row["ns_x10000"] = sequence_ns[row["sequence"]] * 10_000
+            self.assertFalse(summarize(rows)["passed"])
 
     def test_runtime_limit_exact_boundary(self):
         rows = observations()
