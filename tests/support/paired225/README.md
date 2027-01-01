@@ -9,7 +9,11 @@ regression, keeps the baseline engine and lock unchanged, and adds exactly six
 candidate test files in a **separately committed measurement-only overlay**.
 
 Each native platform uses freshly separated external role targets and build
-intermediates. Fetch is permitted only after the exact registry-only lock has
+intermediates. Cargo reports release test executables in the verified role
+intermediate/release/deps directory, never an arbitrary target/other role.
+The Windows runner selects the actual VS 2022 x64 Microsoft linker and SDK
+environment, not Git Bash link.exe; the explicit linker fingerprint is part
+of both build receipts. Fetch is permitted only after the exact registry-only lock has
 been checked for a service-held dependency; builds and metadata are then
 locked and offline. Cargo metadata itself may initialize the private
 intermediate directory. Preserve both preflight directories in separate role-

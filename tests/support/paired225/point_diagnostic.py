@@ -94,7 +94,7 @@ def build(root,role):
     ensure_dirs(root,role,source,env,False)
     output_epoch.verify_epoch(rq,env,source,q.strict,epoch)
     p=Path(record['artifact_source'])
-    artifact=q.artifact_identity(Path(env['CARGO_TARGET_DIR'])/'release'/'deps',p,hash_bytes=True)
+    artifact=q.artifact_identity(Path(env['CARGO_BUILD_BUILD_DIR'])/'release'/'deps',p,hash_bytes=True)
     q.require(artifact['file_identity']==record['source_identity'],'diagnostic executable identity drift')
     receipt={'role':role,'engine':REVISIONS[role],'checkout':commit,'lock':LOCKS[role],
              'tree':q.git_raw(source,'rev-parse','HEAD^{tree}').decode().strip(),'source':str(source),
@@ -125,12 +125,12 @@ def verify_role(root,r,env):
     actual=q.artifact_contract((rq/'build.jsonl').read_text(),source,current_env,pkg,harness=(TEST,))[TEST]
     q.require(actual==r['record'],'diagnostic artifact report changed')
     p=Path(actual['artifact_source'])
-    q.require(q.artifact_identity(Path(env['CARGO_TARGET_DIR'])/'release'/'deps',p,hash_bytes=True)==r['artifact'],
+    q.require(q.artifact_identity(Path(env['CARGO_BUILD_BUILD_DIR'])/'release'/'deps',p,hash_bytes=True)==r['artifact'],
               'diagnostic executable mutated after measurement')
 
 def call(r,env,case,ignored):
     p=Path(r['record']['artifact_source'])
-    q.require(q.artifact_identity(Path(env['CARGO_TARGET_DIR'])/'release'/'deps',p,hash_bytes=True)==r['artifact'],'diagnostic artifact changed')
+    q.require(q.artifact_identity(Path(env['CARGO_BUILD_BUILD_DIR'])/'release'/'deps',p,hash_bytes=True)==r['artifact'],'diagnostic artifact changed')
     argv=[str(p),case,'--exact','--nocapture','--test-threads=1']
     if ignored:argv+=['--ignored']
     return q.native(argv,cwd=r['source'],env=env,timeout=180,stdout_limit=32768,stderr_limit=262144)

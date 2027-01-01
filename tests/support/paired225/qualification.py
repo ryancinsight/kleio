@@ -1,7 +1,7 @@
 """Hosted, source-pinned #225 role/source/build/measurement coordinator (R4)."""
 from __future__ import annotations
 import hashlib, json, os, re, shutil, subprocess, sys, time, tomllib, uuid
-import output_epoch
+import output_epoch, windows_env
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 ROOT=(Path(os.environ['RUNNER_TEMP']).resolve(strict=True)/'kleio225-qualified')
@@ -17,7 +17,7 @@ if not re.fullmatch(r'[0-9a-f]{40}',HEAD):raise ValueError('unbound candidate re
 OVERLAY=None
 TREES={}
 ALLOWED={'tests/support/paired225/qualification.py','tests/support/paired225/measure.py',
-         'tests/support/paired225/README.md','.github/workflows/rust.yml','tests/support/paired225/output_epoch.py',
+         'tests/support/paired225/README.md','.github/workflows/rust.yml','tests/support/paired225/output_epoch.py','tests/support/paired225/windows_env.py',
          'src/core/query/executor/relational/project.rs','tests/no_window_projection_225.rs',
          '.github/workflows/window-cost.yml','tests/support/paired225/point_diagnostic.py','tests/point_cost_225.rs'}
 PIN='35f487503a971e26cd52f9bc3444d4a88eb20421'
@@ -177,8 +177,9 @@ def cargo_env(run,role,source):
  env={k:os.environ[k] for k in ('HOME','PATH','TMPDIR','TMP','TEMP','SYSTEMROOT','SystemRoot','USERPROFILE','LOCALAPPDATA','APPDATA','COMSPEC','ComSpec','PATHEXT','WINDIR','LANG','LC_ALL') if k in os.environ}
  env.update(CARGO_HOME=str(cargo_home),RUSTUP_HOME=str(rustup_home),CARGO_TARGET_DIR=str(out),CARGO_BUILD_BUILD_DIR=str(intermediate),
             CARGO_NET_OFFLINE='true',GIT_NO_LAZY_FETCH='1',CARGO_TERM_COLOR='never')
- conf=configs(source,cargo_home)
+ env.update(windows_env.compile_environment(env));conf=configs(source,cargo_home)
  exe={name:shutil.which(name,path=env.get('PATH')) for name in ('cargo','rustc')}
+ if windows_env.LINKER_KEY in env:exe['linker']=env[windows_env.LINKER_KEY]
  require(all(exe.values()),'missing pinned local toolchain')
  fingerprint={'environment_sha256':{k:hashlib.sha256(v.encode()).hexdigest() for k,v in sorted(env.items()) if k not in ('CARGO_TARGET_DIR','CARGO_BUILD_BUILD_DIR')},
               'config_sha256':conf,'toolchain_shims':{k:{'path':str(Path(v).resolve()),'sha256':sha(Path(v).resolve())} for k,v in exe.items()},
@@ -309,7 +310,7 @@ def artifact_contract(lines,source,env,package_id,*,harness=HARNESS):
   require(obj['package_id']==package_id and Path(obj['manifest_path']).resolve()==source/'Cargo.toml','artifact package mismatch')
   require(Path(target['src_path']).resolve()==source/f'tests/{name}.rs','artifact source mismatch')
   p=Path(obj['executable'])
-  directory=Path(env['CARGO_TARGET_DIR'])/'release'/'deps'
+  directory=Path(env['CARGO_BUILD_BUILD_DIR'])/'release'/'deps'
   identity=artifact_identity(directory,p)
   profile=obj['profile']
   require(profile['test'] is True and profile['opt_level']=='3' and obj['features']==[],'nonrelease or unexpected feature artifact')
@@ -364,7 +365,7 @@ def build_role(run,role):
  for name,record in records.items():
   src=Path(record['artifact_source']);dest=rq/'artifacts'/(name+('.exe' if os.name=='nt' else ''))
   require(not dest.exists(),'artifact destination already exists')
-  origin=artifact_identity(Path(env['CARGO_TARGET_DIR'])/'release'/'deps',src,hash_bytes=True)
+  origin=artifact_identity(Path(env['CARGO_BUILD_BUILD_DIR'])/'release'/'deps',src,hash_bytes=True)
   require(origin['file_identity']==record['source_identity'],'origin executable identity changed since Cargo output')
   shutil.copy2(src,dest)
   copied=artifact_identity(rq/'artifacts',dest,hash_bytes=True)
@@ -392,7 +393,7 @@ def check_receipt(run,role):
   p=rq/'artifacts'/(name+('.exe' if os.name=='nt' else ''))
   copied=artifact_identity(rq/'artifacts',p,hash_bytes=True)
   require(r=={**actual[name],'artifact_path':str(p),**copied},'receipt artifact path/hash/role mismatch')
-  origin=artifact_identity(Path(env['CARGO_TARGET_DIR'])/'release'/'deps',actual[name]['artifact_source'],hash_bytes=True)
+  origin=artifact_identity(Path(env['CARGO_BUILD_BUILD_DIR'])/'release'/'deps',actual[name]['artifact_source'],hash_bytes=True)
   require(origin['file_identity']==r['source_identity'] and origin['sha256']==r['sha256'],'source/copy artifact drift')
  distinct_artifacts(receipt['records'])
  return receipt,env
