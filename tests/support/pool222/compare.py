@@ -161,7 +161,7 @@ def cargo_configs(root, home, strict):
             proof, raw = file_proof(strict, directory, config, read=True)
             data = tomllib.loads(raw.decode())
             require(not any(key in data for key in ("source", "patch", "replace", "registries",
-                                                    "build", "target", "profile", "env")),
+                                                    "build", "target", "profile", "env", "include")),
                     "Cargo config changes build identity")
             configs[str(config)] = proof
     return configs

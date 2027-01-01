@@ -300,6 +300,9 @@ class ComparatorTests(unittest.TestCase):
             config.write_text("[build]\nrustflags = ['-Copt-level=0']\n")
             with self.assertRaises(ValueError):
                 cargo_configs(source, home, strict)
+            config.write_text('include = ["unreviewed.toml"]\n')
+            with self.assertRaises(ValueError):
+                cargo_configs(source, home, strict)
             config.unlink()
             if os.name != "nt":
                 config.symlink_to(root / "missing")
