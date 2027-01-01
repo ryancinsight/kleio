@@ -42,6 +42,69 @@ impl LaneKernel<f32> for CosineMomentsKernel<'_> {
     }
 }
 
+struct DotAndNormKernel<'a> {
+    v1: &'a [f32],
+    v2: &'a [f32],
+}
+
+impl LaneKernel<f32> for DotAndNormKernel<'_> {
+    type Output = (f32, f32);
+
+    #[inline(always)]
+    fn call<A: SimdArch + SimdKernel<f32>>(self, simd: Simd<f32, A>) -> Self::Output {
+        let lanes = <A as SimdStorage<f32>>::LANE_COUNT;
+        let chunks = self.v1.len() / lanes;
+        let a = simd.view(self.v1);
+        let b = simd.view(self.v2);
+
+        let mut dot_acc = simd.splat(0.0);
+        let mut norm2_acc = simd.splat(0.0);
+        for chunk in 0..chunks {
+            let va = Vector::from_view_chunk(&a, chunk);
+            let vb = Vector::from_view_chunk(&b, chunk);
+            dot_acc = va.mul_add(vb, dot_acc);
+            norm2_acc = vb.mul_add(vb, norm2_acc);
+        }
+
+        let mut dot = dot_acc.sum_reduce();
+        let mut norm2 = norm2_acc.sum_reduce();
+        let tail = chunks * lanes;
+        for (&x, &y) in self.v1[tail..].iter().zip(&self.v2[tail..]) {
+            dot = x.mul_add(y, dot);
+            norm2 = y.mul_add(y, norm2);
+        }
+        (dot, norm2)
+    }
+}
+
+struct SquaredNormKernel<'a> {
+    v: &'a [f32],
+}
+
+impl LaneKernel<f32> for SquaredNormKernel<'_> {
+    type Output = f32;
+
+    #[inline(always)]
+    fn call<A: SimdArch + SimdKernel<f32>>(self, simd: Simd<f32, A>) -> Self::Output {
+        let lanes = <A as SimdStorage<f32>>::LANE_COUNT;
+        let chunks = self.v.len() / lanes;
+        let a = simd.view(self.v);
+
+        let mut acc = simd.splat(0.0);
+        for chunk in 0..chunks {
+            let va = Vector::from_view_chunk(&a, chunk);
+            acc = va.mul_add(va, acc);
+        }
+
+        let mut norm_sq = acc.sum_reduce();
+        let tail = chunks * lanes;
+        for &x in &self.v[tail..] {
+            norm_sq = x.mul_add(x, norm_sq);
+        }
+        norm_sq
+    }
+}
+
 struct SquaredL2Kernel<'a> {
     v1: &'a [f32],
     v2: &'a [f32],
@@ -250,11 +313,158 @@ pub fn normalize_in_place(v: &mut [f32]) -> Result<(), OxidbError> {
     Ok(())
 }
 
+/// Returns `Some(‖v‖₂)` when `‖v‖₂²` is finite and `>= f32::MIN_POSITIVE`, or `None` when
+/// `v` is empty, zero, non-finite, or requires the `f64` overflow/subnormal fallback.
+#[inline]
+#[must_use]
+pub fn finite_l2_norm(v: &[f32]) -> Option<f32> {
+    let norm_sq = vectorize(SquaredNormKernel { v });
+    if norm_sq.is_finite() && norm_sq >= f32::MIN_POSITIVE {
+        Some(norm_sq.sqrt())
+    } else {
+        None
+    }
+}
+
+/// Precomputed query state for repeated cosine similarity comparisons against one query vector.
+///
+/// Computing `‖query‖₂` once avoids re-accumulating `query · query` and `sqrt(‖query‖₂²)` on
+/// every candidate while preserving exact `f64` overflow/subnormal fallback and error ordering
+/// (`VectorDimensionMismatch` before `VectorMagnitudeZero`).
+#[derive(Debug, Clone, Copy)]
+pub struct PreparedCosineQuery<'a> {
+    query: &'a [f32],
+    norm_f32: Option<f32>,
+    fallback_norm_f64: Option<f64>,
+}
+
+impl<'a> PreparedCosineQuery<'a> {
+    /// Precomputes the L2 norm of `query` once for repeated cosine scoring.
+    #[inline]
+    #[must_use]
+    pub fn new(query: &'a [f32]) -> Self {
+        let norm_sq = vectorize(SquaredNormKernel { v: query });
+        if norm_sq.is_finite() && norm_sq >= f32::MIN_POSITIVE {
+            Self { query, norm_f32: Some(norm_sq.sqrt()), fallback_norm_f64: None }
+        } else {
+            let sum_sq: f64 = query.iter().map(|&a| f64::from(a) * f64::from(a)).sum();
+            Self { query, norm_f32: None, fallback_norm_f64: Some(sum_sq.sqrt()) }
+        }
+    }
+
+    /// Borrow the underlying query slice.
+    #[inline]
+    #[must_use]
+    pub const fn query(&self) -> &'a [f32] {
+        self.query
+    }
+
+    /// Computes cosine similarity against `candidate`, only accumulating `dot(query, candidate)`
+    /// and `‖candidate‖₂²` in a fused SIMD pass.
+    pub fn similarity(&self, candidate: &[f32]) -> Result<f32, OxidbError> {
+        if self.query.len() != candidate.len() {
+            return Err(OxidbError::VectorDimensionMismatch {
+                dim1: self.query.len(),
+                dim2: candidate.len(),
+            });
+        }
+
+        if let Some(query_norm) = self.norm_f32 {
+            let (dot_prod, norm_sq_cand) =
+                vectorize(DotAndNormKernel { v1: self.query, v2: candidate });
+            if norm_sq_cand.is_finite() && norm_sq_cand >= f32::MIN_POSITIVE && dot_prod.is_finite()
+            {
+                let denom = query_norm * norm_sq_cand.sqrt();
+                if denom.is_finite() && denom >= f32::MIN_POSITIVE {
+                    return Ok(dot_prod / denom);
+                }
+            }
+        } else if self.fallback_norm_f64 == Some(0.0) {
+            return Err(OxidbError::VectorMagnitudeZero);
+        }
+
+        self.similarity_f64_fallback(candidate)
+    }
+
+    /// Computes cosine similarity against `candidate` using a pre-cached candidate L2 norm
+    /// (from [`finite_l2_norm`]) when available, reducing the inner loop to a single SIMD dot
+    /// product with zero `sqrt` calls.
+    pub fn similarity_with_norm(
+        &self,
+        candidate: &[f32],
+        candidate_norm_f32: Option<f32>,
+    ) -> Result<f32, OxidbError> {
+        if self.query.len() != candidate.len() {
+            return Err(OxidbError::VectorDimensionMismatch {
+                dim1: self.query.len(),
+                dim2: candidate.len(),
+            });
+        }
+
+        if let (Some(query_norm), Some(cand_norm)) = (self.norm_f32, candidate_norm_f32) {
+            let dot_prod = hermes_simd::dot(self.query, candidate).map_err(|_| {
+                OxidbError::VectorDimensionMismatch {
+                    dim1: self.query.len(),
+                    dim2: candidate.len(),
+                }
+            })?;
+            if dot_prod.is_finite() {
+                let denom = query_norm * cand_norm;
+                if denom.is_finite() && denom >= f32::MIN_POSITIVE {
+                    return Ok(dot_prod / denom);
+                }
+            }
+            return self.similarity_f64_fallback(candidate);
+        }
+
+        self.similarity(candidate)
+    }
+
+    fn similarity_f64_fallback(&self, candidate: &[f32]) -> Result<f32, OxidbError> {
+        let mut sum_dot = 0.0_f64;
+        let mut sum_sq_cand = 0.0_f64;
+        let norm_query = match self.fallback_norm_f64 {
+            Some(n) => {
+                if n == 0.0 {
+                    return Err(OxidbError::VectorMagnitudeZero);
+                }
+                for (&a, &b) in self.query.iter().zip(candidate.iter()) {
+                    let af = f64::from(a);
+                    let bf = f64::from(b);
+                    sum_dot += af * bf;
+                    sum_sq_cand += bf * bf;
+                }
+                n
+            }
+            None => {
+                let mut sum_sq_query = 0.0_f64;
+                for (&a, &b) in self.query.iter().zip(candidate.iter()) {
+                    let af = f64::from(a);
+                    let bf = f64::from(b);
+                    sum_dot += af * bf;
+                    sum_sq_query += af * af;
+                    sum_sq_cand += bf * bf;
+                }
+                if sum_sq_query == 0.0 {
+                    return Err(OxidbError::VectorMagnitudeZero);
+                }
+                sum_sq_query.sqrt()
+            }
+        };
+        if sum_sq_cand == 0.0 {
+            return Err(OxidbError::VectorMagnitudeZero);
+        }
+        Ok((sum_dot / (norm_query * sum_sq_cand.sqrt())) as f32)
+    }
+}
+
 /// Computes similarity scores between `query` and each candidate vector in order.
 ///
 /// Uses Moirai's adaptive data-parallel runtime (`moirai-parallel`) over `hermes-simd`
 /// kernels: small batches run inline without scheduling overhead while large batches
-/// fan out across the shared Moirai scheduler. Propagates the first error in input order.
+/// fan out across the shared Moirai scheduler. For [`SimilarityMetric::Cosine`], the
+/// query L2 norm is computed once via [`PreparedCosineQuery`] and reused across all
+/// candidates. Propagates the first error in input order.
 pub fn batch_similarity<V: AsRef<[f32]> + Sync>(
     metric: SimilarityMetric,
     query: &[f32],
@@ -262,8 +472,15 @@ pub fn batch_similarity<V: AsRef<[f32]> + Sync>(
 ) -> Result<Vec<f32>, OxidbError> {
     use moirai_parallel::ParallelSlice;
 
-    let results: Vec<Result<f32, OxidbError>> =
-        candidates.par().map_collect(|cand| metric.calculate(query, cand.as_ref()));
+    let results: Vec<Result<f32, OxidbError>> = match metric {
+        SimilarityMetric::Cosine => {
+            let prepared = PreparedCosineQuery::new(query);
+            candidates.par().map_collect(|cand| prepared.similarity(cand.as_ref()))
+        }
+        SimilarityMetric::DotProduct | SimilarityMetric::Euclidean => {
+            candidates.par().map_collect(|cand| metric.calculate(query, cand.as_ref()))
+        }
+    };
     results.into_iter().collect()
 }
 
@@ -483,6 +700,71 @@ mod tests {
         normalize_in_place(&mut tiny).unwrap();
         for &x in &tiny {
             assert_relative_eq!(x, 0.25, epsilon = 1e-6);
+        }
+    }
+
+    #[test]
+    fn test_prepared_cosine_query_matches_cosine_similarity_across_edge_cases() {
+        let queries: Vec<Vec<f32>> = vec![
+            vec![],
+            vec![0.0, 0.0, 0.0],
+            vec![1.0, 2.0, 3.0],
+            (0..37).map(|i| (i as f32) * 0.25 - 4.0).collect(),
+            vec![1.0e20_f32; 17],
+            vec![1.0e-25_f32; 17],
+            vec![1.0e-22_f32, 1.5e-22_f32],
+            vec![f32::NAN, 1.0],
+            vec![f32::INFINITY, 1.0],
+        ];
+        let candidates: Vec<Vec<f32>> = vec![
+            vec![],
+            vec![0.0, 0.0, 0.0],
+            vec![4.0, 5.0, 6.0],
+            vec![1.0, 2.0],
+            (0..37).map(|i| ((i * 3 % 11) as f32) * 0.5 - 2.0).collect(),
+            vec![1.0e20_f32; 17],
+            vec![1.0e-25_f32; 17],
+            vec![1.5e-22_f32, 1.0e-22_f32],
+            vec![1.0, 0.0],
+            vec![0.0, 0.0],
+            vec![f32::NAN, 2.0],
+        ];
+
+        for q in &queries {
+            let prepared = PreparedCosineQuery::new(q);
+            for c in &candidates {
+                let expected = cosine_similarity(q, c);
+                let actual = prepared.similarity(c);
+                let actual_cached = prepared.similarity_with_norm(c, finite_l2_norm(c));
+                for got in [actual, actual_cached] {
+                    match (&expected, &got) {
+                        (Ok(e), Ok(a)) if e.is_nan() => assert!(a.is_nan()),
+                        (Ok(e), Ok(a)) => assert_relative_eq!(*a, *e, epsilon = 1e-6),
+                        (
+                            Err(OxidbError::VectorDimensionMismatch { dim1: e1, dim2: e2 }),
+                            Err(OxidbError::VectorDimensionMismatch { dim1: a1, dim2: a2 }),
+                        ) => assert_eq!((e1, e2), (a1, a2)),
+                        (
+                            Err(OxidbError::VectorMagnitudeZero),
+                            Err(OxidbError::VectorMagnitudeZero),
+                        ) => {}
+                        _ => panic!(
+                            "mismatch for q={q:?}, c={c:?}: expected={expected:?}, got={got:?}"
+                        ),
+                    }
+                }
+            }
+        }
+
+        // batch_similarity with Cosine must also match element-wise cosine_similarity.
+        let q: Vec<f32> = (0..37).map(|i| (i as f32) * 0.25 - 4.0).collect();
+        let batch_cands: Vec<Vec<f32>> =
+            (0..64).map(|row| (0..37).map(|i| ((i + row) as f32) * 0.1 - 1.5).collect()).collect();
+        let batch = batch_similarity(SimilarityMetric::Cosine, &q, &batch_cands).unwrap();
+        assert_eq!(batch.len(), batch_cands.len());
+        for (score, cand) in batch.iter().zip(&batch_cands) {
+            let expected = cosine_similarity(&q, cand).unwrap();
+            assert_relative_eq!(*score, expected, epsilon = 1e-6);
         }
     }
 }

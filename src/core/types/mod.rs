@@ -182,57 +182,127 @@ impl std::hash::Hash for JsonValue {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
         use serde_json::Value;
 
-        enum Work<'a> {
-            Val(&'a Value),
-            Key(&'a str),
+        enum Frame<'a> {
+            Array(std::slice::Iter<'a, Value>),
+            SortedObject(serde_json::map::Iter<'a>),
+            UnsortedObject(std::vec::IntoIter<(&'a str, &'a Value)>),
+        }
+
+        impl<'a> Frame<'a> {
+            #[inline]
+            fn next_item(&mut self) -> Option<(Option<&'a str>, &'a Value)> {
+                match self {
+                    Self::Array(iter) => iter.next().map(|v| (None, v)),
+                    Self::SortedObject(iter) => iter.next().map(|(k, v)| (Some(k.as_str()), v)),
+                    Self::UnsortedObject(iter) => iter.next().map(|(k, v)| (Some(k), v)),
+                }
+            }
+
+            #[inline]
+            fn is_empty(&self) -> bool {
+                match self {
+                    Self::Array(iter) => iter.len() == 0,
+                    Self::SortedObject(iter) => iter.len() == 0,
+                    Self::UnsortedObject(iter) => iter.len() == 0,
+                }
+            }
         }
 
         // Iterative structural hashing avoids call-stack overflow on deep JSON,
-        // skips heap allocation for scalar values, canonicalizes `-0.0 == 0.0`,
-        // and stays key-order independent even if `preserve_order` is enabled.
-        let mut stack: Vec<Work<'_>> = Vec::new();
-        let mut current = Work::Val(&self.0);
+        // canonicalizes `-0.0 == 0.0`, stays key-order independent even if
+        // `preserve_order` is enabled, and avoids heap allocations for scalars,
+        // flat arrays/objects, and tail-nested structures when object keys are
+        // already in sorted order (always true for the default BTreeMap map).
+        let mut stack: Vec<Frame<'_>> = Vec::new();
+        let mut current_frame: Option<Frame<'_>> = None;
+        let mut current_val: &Value = &self.0;
+
         loop {
-            match current {
-                Work::Key(k) => k.hash(state),
-                Work::Val(v) => match v {
-                    Value::Null => 0u8.hash(state),
-                    Value::Bool(b) => {
-                        1u8.hash(state);
-                        b.hash(state);
+            let next_frame = match current_val {
+                Value::Null => {
+                    0u8.hash(state);
+                    None
+                }
+                Value::Bool(b) => {
+                    1u8.hash(state);
+                    b.hash(state);
+                    None
+                }
+                Value::Number(n) => {
+                    2u8.hash(state);
+                    json_number::hash(n, state);
+                    None
+                }
+                Value::String(s) => {
+                    3u8.hash(state);
+                    s.hash(state);
+                    None
+                }
+                Value::Array(arr) => {
+                    4u8.hash(state);
+                    arr.len().hash(state);
+                    if arr.is_empty() {
+                        None
+                    } else {
+                        Some(Frame::Array(arr.iter()))
                     }
-                    Value::Number(n) => {
-                        2u8.hash(state);
-                        json_number::hash(n, state);
-                    }
-                    Value::String(s) => {
-                        3u8.hash(state);
-                        s.hash(state);
-                    }
-                    Value::Array(arr) => {
-                        4u8.hash(state);
-                        arr.len().hash(state);
-                        for elem in arr.iter().rev() {
-                            stack.push(Work::Val(elem));
+                }
+                Value::Object(map) => {
+                    5u8.hash(state);
+                    map.len().hash(state);
+                    if map.is_empty() {
+                        None
+                    } else {
+                        let is_sorted = {
+                            let mut keys = map.keys();
+                            let mut prev = keys.next().map(String::as_str);
+                            let mut sorted = true;
+                            for k in keys {
+                                if let Some(p) = prev {
+                                    if p > k.as_str() {
+                                        sorted = false;
+                                        break;
+                                    }
+                                }
+                                prev = Some(k.as_str());
+                            }
+                            sorted
+                        };
+                        if is_sorted {
+                            Some(Frame::SortedObject(map.iter()))
+                        } else {
+                            let mut entries: Vec<(&str, &Value)> =
+                                map.iter().map(|(k, val)| (k.as_str(), val)).collect();
+                            entries.sort_unstable_by_key(|(k, _)| *k);
+                            Some(Frame::UnsortedObject(entries.into_iter()))
                         }
                     }
-                    Value::Object(map) => {
-                        5u8.hash(state);
-                        map.len().hash(state);
-                        let mut entries: Vec<(&str, &Value)> =
-                            map.iter().map(|(k, val)| (k.as_str(), val)).collect();
-                        entries.sort_unstable_by_key(|(a, _)| *a);
-                        for (k, val) in entries.into_iter().rev() {
-                            stack.push(Work::Val(val));
-                            stack.push(Work::Key(k));
-                        }
-                    }
-                },
-            }
-            let Some(next) = stack.pop() else {
-                break;
+                }
             };
-            current = next;
+
+            if let Some(child_frame) = next_frame {
+                if let Some(parent_frame) = current_frame.replace(child_frame) {
+                    if !parent_frame.is_empty() {
+                        stack.push(parent_frame);
+                    }
+                }
+            }
+
+            loop {
+                if let Some(frame) = current_frame.as_mut() {
+                    if let Some((key, val)) = frame.next_item() {
+                        if let Some(k) = key {
+                            k.hash(state);
+                        }
+                        current_val = val;
+                        break;
+                    }
+                }
+                match stack.pop() {
+                    Some(parent) => current_frame = Some(parent),
+                    None => return,
+                }
+            }
         }
     }
 }

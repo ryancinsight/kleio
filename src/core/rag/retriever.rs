@@ -51,11 +51,26 @@ impl Retriever for InMemoryRetriever {
 
         let mut scored_documents: Vec<(f32, &Document)> = Vec::with_capacity(self.documents.len());
 
-        for doc in &self.documents {
-            if let Some(doc_embedding) = &doc.embedding {
-                let score =
-                    metric.calculate(query_embedding.as_slice(), doc_embedding.as_slice())?;
-                scored_documents.push((score, doc));
+        match metric {
+            SimilarityMetric::Cosine => {
+                let prepared = crate::core::vector::similarity::PreparedCosineQuery::new(
+                    query_embedding.as_slice(),
+                );
+                for doc in &self.documents {
+                    if let Some(doc_embedding) = &doc.embedding {
+                        let score = prepared.similarity(doc_embedding.as_slice())?;
+                        scored_documents.push((score, doc));
+                    }
+                }
+            }
+            SimilarityMetric::DotProduct | SimilarityMetric::Euclidean => {
+                for doc in &self.documents {
+                    if let Some(doc_embedding) = &doc.embedding {
+                        let score = metric
+                            .calculate(query_embedding.as_slice(), doc_embedding.as_slice())?;
+                        scored_documents.push((score, doc));
+                    }
+                }
             }
         }
 

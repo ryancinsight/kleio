@@ -133,8 +133,10 @@ impl<E: crate::core::rag::embedder::EmbeddingModel + Send + Sync + ?Sized, G: Gr
             });
         }
 
-        // Retrieve nodes based on query embedding similarity
+        // Retrieve nodes based on query embedding similarity (precomputing query L2 norm once)
         let query_embedding = self.embedder.embed(&context.query).await?;
+        let prepared_query =
+            crate::core::vector::similarity::PreparedCosineQuery::new(&query_embedding.vector);
 
         // Score references first so only the top `max_results` nodes are cloned.
         let mut matching_docs: Vec<(&KnowledgeNode, f64)> = self
@@ -142,10 +144,7 @@ impl<E: crate::core::rag::embedder::EmbeddingModel + Send + Sync + ?Sized, G: Gr
             .values()
             .filter_map(|node| {
                 node.embedding.as_ref().and_then(|embedding| {
-                    match crate::core::vector::similarity::cosine_similarity(
-                        &query_embedding.vector,
-                        &embedding.vector,
-                    ) {
+                    match prepared_query.similarity(&embedding.vector) {
                         Ok(similarity) => {
                             let similarity_f64 = f64::from(similarity);
                             if similarity_f64 >= context.similarity_threshold {

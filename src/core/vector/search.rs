@@ -47,8 +47,10 @@ fn cmp_similarity_desc(a: f32, b: f32) -> std::cmp::Ordering {
     }
 }
 
-fn cosine_similarity(a: &[f32], b: &[f32]) -> Result<f32, VectorError> {
-    match crate::core::vector::similarity::cosine_similarity(a, b) {
+fn map_cosine_result(
+    res: Result<f32, crate::core::common::OxidbError>,
+) -> Result<f32, VectorError> {
+    match res {
         Ok(score) => Ok(score),
         Err(crate::core::common::OxidbError::VectorMagnitudeZero) => Ok(0.0),
         Err(crate::core::common::OxidbError::VectorDimensionMismatch { .. }) => {
@@ -58,22 +60,19 @@ fn cosine_similarity(a: &[f32], b: &[f32]) -> Result<f32, VectorError> {
     }
 }
 
-fn top_k_similarity<'a, T, I, D>(
-    query: &[f32],
-    vectors: I,
+#[cfg(test)]
+fn cosine_similarity(a: &[f32], b: &[f32]) -> Result<f32, VectorError> {
+    map_cosine_result(crate::core::vector::similarity::cosine_similarity(a, b))
+}
+
+fn select_top_k<T, D>(
+    mut scored: Vec<(usize, f32)>,
     k: usize,
     mut data_at: D,
-) -> Result<Vec<SimilarityResult<T>>, VectorError>
+) -> Vec<SimilarityResult<T>>
 where
-    I: Iterator<Item = &'a [f32]>,
     D: FnMut(usize) -> Option<T>,
 {
-    // Score into (index, similarity) first so we only clone data for the top-k winners.
-    let mut scored: Vec<(usize, f32)> = vectors
-        .enumerate()
-        .map(|(idx, vector)| Ok((idx, cosine_similarity(query, vector)?)))
-        .collect::<Result<Vec<_>, VectorError>>()?;
-
     let take_k = k.min(scored.len());
     if take_k < scored.len() && take_k > 0 {
         scored.select_nth_unstable_by(take_k, |a, b| cmp_similarity_desc(a.1, b.1));
@@ -83,14 +82,35 @@ where
     }
     scored.sort_unstable_by(|a, b| cmp_similarity_desc(a.1, b.1));
 
-    Ok(scored
+    scored
         .into_iter()
         .map(|(idx, similarity)| SimilarityResult { index: idx, similarity, data: data_at(idx) })
-        .collect())
+        .collect()
+}
+
+fn top_k_similarity<'a, T, I, D>(
+    query: &[f32],
+    vectors: I,
+    k: usize,
+    data_at: D,
+) -> Result<Vec<SimilarityResult<T>>, VectorError>
+where
+    I: Iterator<Item = &'a [f32]>,
+    D: FnMut(usize) -> Option<T>,
+{
+    let prepared = crate::core::vector::similarity::PreparedCosineQuery::new(query);
+    // Score into (index, similarity) first so we only clone data for the top-k winners.
+    let scored: Vec<(usize, f32)> = vectors
+        .enumerate()
+        .map(|(idx, vector)| Ok((idx, map_cosine_result(prepared.similarity(vector))?)))
+        .collect::<Result<Vec<_>, VectorError>>()?;
+
+    Ok(select_top_k(scored, k, data_at))
 }
 
 /// High-performance similarity search over a flat contiguous [`VectorIndex`].
-/// Delegates cosine similarity to [`crate::core::vector::similarity::cosine_similarity`].
+/// Precomputes the query L2 norm once via [`crate::core::vector::similarity::PreparedCosineQuery`]
+/// and reuses cached candidate norms stored on [`VectorIndex`].
 pub fn similarity_search<T: DatabaseValue>(
     query: &[f32],
     database: &VectorIndex<T>,
@@ -99,8 +119,21 @@ pub fn similarity_search<T: DatabaseValue>(
     if query.len() != database.dimension() {
         return Err(VectorError::DimensionMismatch);
     }
+    if k == 0 || database.data.is_empty() {
+        return Ok(Vec::new());
+    }
 
-    top_k_similarity(query, database.vectors().iter(), k, |idx| database.data(idx).cloned())
+    let prepared = crate::core::vector::similarity::PreparedCosineQuery::new(query);
+    let mut scored = Vec::with_capacity(database.data.len());
+    for (idx, (vector, &cached_norm)) in
+        database.vectors().iter().zip(database.norms.iter()).enumerate()
+    {
+        let norm_opt = (cached_norm > 0.0).then_some(cached_norm);
+        let sim = map_cosine_result(prepared.similarity_with_norm(vector, norm_opt))?;
+        scored.push((idx, sim));
+    }
+
+    Ok(select_top_k(scored, k, |idx| database.data(idx).cloned()))
 }
 
 /// Flat CSR-backed result sets for [`bulk_similarity_search`].
@@ -248,6 +281,8 @@ impl<'a> VectorSlices<'a> {
 /// Vector index for efficient similarity search backed by a flat contiguous buffer.
 pub struct VectorIndex<T: DatabaseValue> {
     vectors: Vec<f32>,
+    /// Cached finite positive L2 norms for each vector (`0.0` sentinel triggers f64/zero fallback).
+    norms: Vec<f32>,
     data: Vec<T>,
     dimension: usize,
 }
@@ -255,7 +290,7 @@ pub struct VectorIndex<T: DatabaseValue> {
 impl<T: DatabaseValue> VectorIndex<T> {
     /// Create a new vector index.
     pub fn new(dimension: usize) -> Self {
-        Self { vectors: Vec::new(), data: Vec::new(), dimension }
+        Self { vectors: Vec::new(), norms: Vec::new(), data: Vec::new(), dimension }
     }
 
     /// Add a vector with associated data.
@@ -263,7 +298,9 @@ impl<T: DatabaseValue> VectorIndex<T> {
         if vector.len() != self.dimension {
             return Err(VectorError::DimensionMismatch);
         }
+        let cached_norm = crate::core::vector::similarity::finite_l2_norm(&vector).unwrap_or(0.0);
         self.vectors.extend_from_slice(&vector);
+        self.norms.push(cached_norm);
         self.data.push(data);
         Ok(())
     }
@@ -286,6 +323,7 @@ impl<T: DatabaseValue> VectorIndex<T> {
     /// Reserve capacity for efficient bulk loading.
     pub fn reserve(&mut self, additional: usize) {
         self.vectors.reserve(additional.saturating_mul(self.dimension));
+        self.norms.reserve(additional);
         self.data.reserve(additional);
     }
 

@@ -21,7 +21,10 @@ pub use search::{
     BulkSimilarityResults, DatabaseValue, OperationResult, SerializationError, SimilarityResult,
     VectorError, VectorIndex, VectorOperation, VectorSlices,
 };
-pub use similarity::{cosine_similarity, dot_product, normalize_in_place, SimilarityMetric};
+pub use similarity::{
+    cosine_similarity, dot_product, finite_l2_norm, normalize_in_place, PreparedCosineQuery,
+    SimilarityMetric,
+};
 pub use storage::{VectorEntry, VectorStore};
 pub use transaction::{TransactionId, VectorTransactionManager};
 

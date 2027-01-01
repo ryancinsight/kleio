@@ -227,3 +227,91 @@ fn primary_key_list_retries_interrupted_and_handles_multi_chunk_entries() {
     let decoded: PrimaryKeyList = bincode_compat::deserialize(&mut reader).unwrap();
     assert_eq!(decoded, list);
 }
+
+#[test]
+fn json_value_hash_zero_alloc_on_sorted_objects_and_deep_tail_nesting() {
+    use kleio::core::types::JsonValue;
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    fn hash_of(v: &JsonValue) -> u64 {
+        let mut h = DefaultHasher::new();
+        v.hash(&mut h);
+        h.finish()
+    }
+
+    // 1. Scalar, flat array, flat sorted object, and tail-nested objects all hash with 0 heap allocations.
+    let flat_obj = JsonValue(serde_json::json!({
+        "a": 1,
+        "b": "hello",
+        "c": true,
+        "d": null,
+        "e": -0.0,
+    }));
+    let flat_obj_pos = JsonValue(serde_json::json!({
+        "a": 1,
+        "b": "hello",
+        "c": true,
+        "d": null,
+        "e": 0.0,
+    }));
+    let flat_arr = JsonValue(serde_json::json!([1, 2, 3, -0.0, "x", null, false]));
+    let tail_nested_neg = JsonValue(serde_json::json!({"a": {"b": [-0.0]}}));
+    let tail_nested_pos = JsonValue(serde_json::json!({"a": {"b": [0.0]}}));
+
+    let (h1, b1, c1) = measure_allocs(|| hash_of(&flat_obj));
+    let (h2, b2, c2) = measure_allocs(|| hash_of(&flat_obj_pos));
+    assert_eq!(h1, h2, "signed zero inside object must hash identically");
+    assert_eq!((b1, c1), (0, 0), "flat sorted object hashing must not allocate");
+    assert_eq!((b2, c2), (0, 0), "flat sorted object hashing must not allocate");
+
+    let (_, b_arr, c_arr) = measure_allocs(|| hash_of(&flat_arr));
+    assert_eq!((b_arr, c_arr), (0, 0), "flat array hashing must not allocate");
+
+    let (ht1, bt1, ct1) = measure_allocs(|| hash_of(&tail_nested_neg));
+    let (ht2, bt2, ct2) = measure_allocs(|| hash_of(&tail_nested_pos));
+    assert_eq!(ht1, ht2, "tail-nested signed zero must hash identically");
+    assert_eq!((bt1, ct1), (0, 0), "tail-nested sorted object/array hashing must not allocate");
+    assert_eq!((bt2, ct2), (0, 0), "tail-nested sorted object/array hashing must not allocate");
+
+    // 2. Non-tail nested structure allocates only the frame stack (never a per-object key Vec).
+    let wide_nested = JsonValue(serde_json::json!({
+        "a": {"x": 1, "y": 2, "z": 3},
+        "b": {"p": 4, "q": 5, "r": 6},
+        "c": [1, 2, 3],
+        "d": {"m": 7, "n": 8},
+    }));
+    let (_, _, c_wide) = measure_allocs(|| hash_of(&wide_nested));
+    assert!(
+        c_wide <= 1,
+        "depth-2 sorted object tree should allocate at most 1 frame stack buffer, got {c_wide}"
+    );
+
+    // 3. Deeply nested JSON (2,000 levels) hashes iteratively without stack overflow.
+    let mut deep_pos = serde_json::json!(0.0);
+    let mut deep_neg = serde_json::json!(-0.0);
+    for _ in 0..2_000 {
+        let mut m1 = serde_json::Map::new();
+        m1.insert("k".to_string(), deep_pos);
+        deep_pos = serde_json::Value::Object(m1);
+
+        let mut m2 = serde_json::Map::new();
+        m2.insert("k".to_string(), deep_neg);
+        deep_neg = serde_json::Value::Object(m2);
+    }
+    let deep_pos = JsonValue(deep_pos);
+    let deep_neg = JsonValue(deep_neg);
+    let (hd1, bd1, cd1) = measure_allocs(|| hash_of(&deep_pos));
+    let (hd2, bd2, cd2) = measure_allocs(|| hash_of(&deep_neg));
+    assert_eq!(hd1, hd2, "deeply nested signed zeros must hash identically");
+    assert_eq!(
+        (bd1, cd1),
+        (0, 0),
+        "single-branch deep object chain should tail-optimize with 0 allocs"
+    );
+    assert_eq!(
+        (bd2, cd2),
+        (0, 0),
+        "single-branch deep object chain should tail-optimize with 0 allocs"
+    );
+}

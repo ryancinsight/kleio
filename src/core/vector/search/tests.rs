@@ -155,3 +155,52 @@ fn test_similarity_search_nan_sorts_last_without_panic() {
     assert_eq!(sliced[1].data, Some(TestValue("y".to_string())));
     assert!(sliced[2].similarity.is_nan());
 }
+
+#[test]
+fn test_similarity_search_cached_norms_extreme_zero_and_k_zero() {
+    // 1. k == 0 and empty index still validate dimensions.
+    let mut empty = VectorIndex::<TestValue>::new(3);
+    assert!(matches!(
+        similarity_search(&[1.0, 2.0], &empty, 0),
+        Err(VectorError::DimensionMismatch)
+    ));
+    assert!(similarity_search(&[1.0, 2.0, 3.0], &empty, 5).unwrap().is_empty());
+
+    empty.add(vec![1.0, 0.0, 0.0], TestValue("x".to_string())).unwrap();
+    assert!(similarity_search(&[1.0, 0.0, 0.0], &empty, 0).unwrap().is_empty());
+
+    // 2. Mix of normal, zero, overflow-magnitude (~1e20), and subnormal-square (~1e-25) vectors.
+    let mut index = VectorIndex::new(4);
+    let raw = [
+        (vec![0.0, 0.0, 0.0, 0.0], "zero"),
+        (vec![1.0e20, 1.0e20, 0.0, 0.0], "big"),
+        (vec![1.0e-25, 1.0e-25, 0.0, 0.0], "tiny"),
+        (vec![0.0, 0.0, 3.0, 4.0], "orth"),
+        (vec![2.0, 2.0, 0.0, 0.0], "normal"),
+    ];
+    for (v, label) in &raw {
+        index.add(v.clone(), TestValue((*label).to_string())).unwrap();
+    }
+
+    let slices: Vec<&[f32]> = raw.iter().map(|(v, _)| v.as_slice()).collect();
+    let labels: Vec<TestValue> = raw.iter().map(|(_, l)| TestValue((*l).to_string())).collect();
+
+    for query in [
+        vec![1.0_f32, 1.0, 0.0, 0.0],
+        vec![1.0e20_f32, 1.0e20, 0.0, 0.0],
+        vec![1.0e-25_f32, 1.0e-25, 0.0, 0.0],
+        vec![0.0_f32, 0.0, 0.0, 0.0],
+    ] {
+        let indexed = similarity_search(&query, &index, 5).unwrap();
+        let uncached = slice_based_search(&query, &slices, &labels, 5).unwrap();
+        assert_eq!(indexed.len(), uncached.len());
+        for (a, b) in indexed.iter().zip(&uncached) {
+            assert!(
+                (a.similarity - b.similarity).abs() < 1e-6,
+                "query={query:?}: indexed={} vs uncached={}",
+                a.similarity,
+                b.similarity
+            );
+        }
+    }
+}
