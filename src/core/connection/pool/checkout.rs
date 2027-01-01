@@ -110,18 +110,20 @@ where
             // A first immediately ready checkout is legal even with zero budget.
             // For positive deadlines, include initial metadata lock acquisition.
             // After waiting or retrying, always check the clock under this guard.
-            let remaining = if !resumed && timeout.is_zero() {
+            // Compare durations directly on the warm ready path. Only the
+            // slower condition wait needs the remaining-duration subtraction.
+            let spent = if !resumed && timeout.is_zero() {
                 Duration::ZERO
             } else {
-                let remaining = timeout.saturating_sub(elapsed());
-                if remaining.is_zero() {
+                let spent = elapsed();
+                if spent >= timeout {
                     return Err(if resumed {
                         self.timeout_handoff(inner)
                     } else {
                         OxidbError::Other("Timeout waiting for connection".into())
                     });
                 }
-                remaining
+                spent
             };
             if let Some(candidate) = inner.reserve_ready() {
                 drop(inner);
@@ -138,7 +140,7 @@ where
                 resumed = true;
                 continue;
             }
-            if remaining.is_zero() {
+            if timeout.is_zero() {
                 return Err(OxidbError::Other("Timeout waiting for connection".into()));
             }
             if inner.reserve_capacity() {
@@ -165,6 +167,8 @@ where
                     });
             }
 
+            // spent < timeout here; saturation also preserves the full Duration range.
+            let remaining = timeout.saturating_sub(spent);
             // Reuse the returned guard when checking availability after a notification.
             let (guard, timeout_result) = self
                 .inner

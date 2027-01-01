@@ -187,3 +187,26 @@ fn initial_positive_budget_expiry_does_not_reserve_ready_but_zero_allows_it() {
     let lease = pool.checkout_with_elapsed(Instant::now(), || timeout).unwrap();
     assert!(lease.as_ref().unwrap().is_valid());
 }
+
+#[test]
+fn ready_deadline_comparison_preserves_nanoseconds_and_full_duration_range() {
+    let pool = test_pool_without_cleanup();
+    let id = MockConnection::new();
+    let expected = id.connection_id();
+    seed_ready(&pool, id);
+    pool.inner.lock().unwrap().config.connection_timeout = Duration::MAX;
+    let lease = pool
+        .checkout_with_elapsed(Instant::now(), || Duration::MAX - Duration::from_nanos(1))
+        .unwrap();
+    assert_eq!(lease.as_ref().unwrap().connection_id(), expected);
+    drop(lease);
+    assert!(matches!(pool.checkout_with_elapsed(Instant::now(), || Duration::MAX),
+        Err(OxidbError::Other(message)) if message == "Timeout waiting for connection"));
+    pool.inner.lock().unwrap().config.connection_timeout = Duration::from_nanos(1);
+    assert!(matches!(pool.checkout_with_elapsed(Instant::now(), || Duration::MAX),
+        Err(OxidbError::Other(message)) if message == "Timeout waiting for connection"));
+    let stats = pool.stats().unwrap();
+    assert_eq!((stats.available, stats.in_use, stats.total), (1, 0, 1));
+    let lease = pool.checkout_with_elapsed(Instant::now(), || Duration::ZERO).unwrap();
+    assert_eq!(lease.as_ref().unwrap().connection_id(), expected);
+}
