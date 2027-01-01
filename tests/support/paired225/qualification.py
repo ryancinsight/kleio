@@ -1,6 +1,7 @@
 """Hosted, source-pinned #225 role/source/build/measurement coordinator (R4)."""
 from __future__ import annotations
 import hashlib, json, os, re, shutil, subprocess, sys, time, tomllib, uuid
+import output_epoch
 from pathlib import Path, PurePosixPath, PureWindowsPath
 
 ROOT=(Path(os.environ['RUNNER_TEMP']).resolve(strict=True)/'kleio225-qualified')
@@ -16,7 +17,7 @@ if not re.fullmatch(r'[0-9a-f]{40}',HEAD):raise ValueError('unbound candidate re
 OVERLAY=None
 TREES={}
 ALLOWED={'tests/support/paired225/qualification.py','tests/support/paired225/measure.py',
-         'tests/support/paired225/README.md','.github/workflows/rust.yml',
+         'tests/support/paired225/README.md','.github/workflows/rust.yml','tests/support/paired225/output_epoch.py',
          'src/core/query/executor/relational/project.rs','tests/no_window_projection_225.rs',
          '.github/workflows/window-cost.yml','tests/support/paired225/point_diagnostic.py','tests/point_cost_225.rs'}
 PIN='35f487503a971e26cd52f9bc3444d4a88eb20421'
@@ -345,6 +346,7 @@ def build_role(run,role):
  run_doc=run_identity(run); identity=source_identity(role); source=Path(identity['source_root'])
  env,inputs=cargo_env(run,role,source)
  validate_dirs(run,role,source,env,fresh=True)
+ initial=output_epoch.before_metadata(run/role,env,source,strict)
  versions=tool_versions(source,env)
  rq=run/role
  meta_cmd,cmd=commands()
@@ -353,11 +355,12 @@ def build_role(run,role):
  log_result(rq/'fetch.log',cp)
  meta=native(meta_cmd,cwd=source,env=env,timeout=120); log_result(rq/'metadata.json',meta)
  package_id=metadata_contract(meta.stdout,source,env)
+ epoch=output_epoch.rotate_after_metadata(run/role,env,source,strict,initial)
  validate_dirs(run,role,source,env,fresh=True)
  cp=native(cmd,cwd=source,env=env,timeout=1200);log_result(rq/'build.jsonl',cp)
  records=artifact_contract(cp.stdout.decode('utf-8'),source,env,package_id)
  require(source_identity(role)==identity and cargo_env(run,role,source)==(env,inputs),'source/compiler inputs changed during build')
- validate_dirs(run,role,source,env,fresh=False)
+ validate_dirs(run,role,source,env,fresh=False);output_epoch.verify_epoch(run/role,env,source,strict,epoch)
  for name,record in records.items():
   src=Path(record['artifact_source']);dest=rq/'artifacts'/(name+('.exe' if os.name=='nt' else ''))
   require(not dest.exists(),'artifact destination already exists')
@@ -368,7 +371,7 @@ def build_role(run,role):
   require(copied['sha256']==origin['sha256'],'copied executable digest mismatch')
   record.update(artifact_path=str(dest),**copied)
  distinct_artifacts(records)
- receipt={'run':run_doc,'identity':identity,'inputs':inputs,'versions':versions,'metadata_command':meta_cmd,
+ receipt={'run':run_doc,'identity':identity,'output_epoch':epoch,'inputs':inputs,'versions':versions,'metadata_command':meta_cmd,
           'build_command':cmd,'fetch_command':['cargo','fetch','--locked'],'fetch_sha256':sha(rq/'fetch.log'),'fetch_stderr_sha256':sha(rq/'fetch.log.stderr'),'metadata_sha256':sha(rq/'metadata.json'),'metadata_stderr_sha256':sha(rq/'metadata.json.stderr'),
           'log_sha256':sha(rq/'build.jsonl'),'log_stderr_sha256':sha(rq/'build.jsonl.stderr'),'records':records}
  write_json(rq/'receipt.json',receipt)
@@ -377,7 +380,7 @@ def check_receipt(run,role):
  doc=run_identity(run); identity=source_identity(role); source=Path(identity['source_root'])
  env,inputs=cargo_env(run,role,source); rq=run/role; receipt=read_json(rq/'receipt.json')
  require(receipt['run']==doc and receipt['identity']==identity and receipt['inputs']==inputs,'receipt role/source/run/environment mismatch')
- validate_dirs(run,role,source,env,fresh=False)
+ validate_dirs(run,role,source,env,fresh=False);output_epoch.verify_epoch(run/role,env,source,strict,receipt['output_epoch'])
  meta_cmd,build_cmd=commands()
  require(receipt['metadata_command']==meta_cmd and receipt['build_command']==build_cmd and receipt['fetch_command']==['cargo','fetch','--locked'],'receipt command identity mismatch')
  for field,path in [('fetch_sha256','fetch.log'),('fetch_stderr_sha256','fetch.log.stderr'),('metadata_sha256','metadata.json'),('metadata_stderr_sha256','metadata.json.stderr'),('log_sha256','build.jsonl'),('log_stderr_sha256','build.jsonl.stderr')]:

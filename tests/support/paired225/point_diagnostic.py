@@ -3,6 +3,7 @@ import json, os, statistics, time
 from pathlib import Path
 import qualification as q
 import measure as m
+import output_epoch
 
 PROVIDER='b65224058783b4d6eb1c35a9dbf521d943bd1e1e'
 REVISIONS={'baseline':q.BASE,'provider':PROVIDER,'candidate':q.HEAD}
@@ -74,11 +75,13 @@ def build(root,role):
     source=rq/'source';commit=prepare(root,role,source)
     env,inputs=q.cargo_env(root,role,source)
     ensure_dirs(root,role,source,env,True)
+    initial=output_epoch.before_metadata(rq,env,source,q.strict)
     versions=q.tool_versions(source,env)
     q.log_result(rq/'fetch.log',q.native(['cargo','fetch','--locked'],cwd=source,env=dict(env,CARGO_NET_OFFLINE='false'),timeout=300))
     meta=q.native(['cargo','metadata','--offline','--locked','--format-version','1','--no-default-features'],cwd=source,env=env,timeout=120)
     q.log_result(rq/'metadata.json',meta)
     pkg=q.metadata_contract(meta.stdout,source,env)
+    epoch=output_epoch.rotate_after_metadata(rq,env,source,q.strict,initial)
     ensure_dirs(root,role,source,env,True)
     cmd=diagnostic_command()
     cp=q.native(cmd,cwd=source,env=env,timeout=1200)
@@ -89,12 +92,13 @@ def build(root,role):
     q.strict.strict_checkout(source,commit,required=('Cargo.toml','Cargo.lock',FIXTURE))
     q.require(q.sha(source/'Cargo.lock')==LOCKS[role],'diagnostic lock changed')
     ensure_dirs(root,role,source,env,False)
+    output_epoch.verify_epoch(rq,env,source,q.strict,epoch)
     p=Path(record['artifact_source'])
     artifact=q.artifact_identity(Path(env['CARGO_TARGET_DIR'])/'release'/'deps',p,hash_bytes=True)
     q.require(artifact['file_identity']==record['source_identity'],'diagnostic executable identity drift')
     receipt={'role':role,'engine':REVISIONS[role],'checkout':commit,'lock':LOCKS[role],
              'tree':q.git_raw(source,'rev-parse','HEAD^{tree}').decode().strip(),'source':str(source),
-             'inputs':inputs,'versions':versions,'command':cmd,'metadata_sha256':q.sha(rq/'metadata.json'),
+             'output_epoch':epoch,'inputs':inputs,'versions':versions,'command':cmd,'metadata_sha256':q.sha(rq/'metadata.json'),
              'metadata_stderr_sha256':q.sha(rq/'metadata.json.stderr'),'fetch_sha256':q.sha(rq/'fetch.log'),
              'fetch_stderr_sha256':q.sha(rq/'fetch.log.stderr'),'build_sha256':q.sha(rq/'build.jsonl'),
              'build_stderr_sha256':q.sha(rq/'build.jsonl.stderr'),'record':record,'artifact':artifact}
@@ -104,6 +108,7 @@ def build(root,role):
 def verify_role(root,r,env):
     role=r['role'];source=Path(r['source']);rq=root/role
     ensure_dirs(root,role,source,env,False)
+    output_epoch.verify_epoch(rq,env,source,q.strict,r['output_epoch'])
     q.require(r['engine']==REVISIONS[role] and r['lock']==LOCKS[role],'diagnostic role revision mismatch')
     q.strict.strict_checkout(source,r['checkout'],required=('Cargo.toml','Cargo.lock',FIXTURE))
     q.require(q.sha(source/'Cargo.lock')==r['lock'] and

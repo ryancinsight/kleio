@@ -11,7 +11,11 @@ candidate test files in a **separately committed measurement-only overlay**.
 Each native platform uses freshly separated external role targets and build
 intermediates. Fetch is permitted only after the exact registry-only lock has
 been checked for a service-held dependency; builds and metadata are then
-locked and offline. The role receipt binds the actual toolchain/version,
+locked and offline. Cargo metadata itself may initialize the private
+intermediate directory. Preserve both preflight directories in separate role-
+scoped archives, record bounded no-follow inventories and directory identities,
+and create new empty directories at the same exact metadata-proven paths
+before compilation. No preflight output is deleted or reused. The role receipt binds the actual toolchain/version,
 environment and configuration fingerprint, effective Cargo paths, fresh
 executable identity and build logs. Distinct regular single-link files and
 source/copy checksums are verified before measuring.
