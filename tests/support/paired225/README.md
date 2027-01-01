@@ -1,0 +1,33 @@
+# Historical #225 paired qualification
+
+This one-time current-base qualification is scoped to PR #227 and is part of
+all three existing required Rust CI checks. The comparator binds the checked
+PR head, exact reviewed engine tree, original base, locked registry inputs,
+and exact Atlas provider pin. It rejects production drift from that reviewed
+engine, keeps the baseline engine and lock unchanged, and adds exactly six
+candidate test files in a **separately committed measurement-only overlay**.
+
+Each native platform uses freshly separated external role targets and build
+intermediates. Fetch is permitted only after the exact registry-only lock has
+been checked for a service-held dependency; builds and metadata are then
+locked and offline. The role receipt binds the actual toolchain/version,
+environment and configuration fingerprint, effective Cargo paths, fresh
+executable identity and build logs. Distinct regular single-link files and
+source/copy checksums are verified before measuring.
+
+ABBA/BAAB order uses the same output-verifying scenarios in both roles:
+Tyche/Hermes vector dispatch, sequence drop, extended INSERT, materialized
+INSERT SELECT/trigger, compact posting, window matrix, and window grouping.
+The ordinary allocation counter control passes on each binary before any
+measurement. Both pooled median and median paired runtime ratios must remain
+at or below 1.10; allocation attempts and requested bytes may not increase.
+No failure is tolerated by skip, averaging away a regression, or manifest
+pinning. These are calling-thread allocation requests, not retained memory,
+RSS or cache-hit measurements.
+
+Current normal Rust tests, window comparison, PostgreSQL and MariaDB source
+oracles, and independently required release/ratchet gates are not replaced.
+Linux also compiles the all-feature package for wasm32. If the one-time
+historical qualifier is removed following qualification, preserve the
+ordinary regression tests, WASM check, and strict current-base required
+checks; recheck exact final production/lock identity before merging.

@@ -61,3 +61,82 @@ jobs:
 
       - name: Test documentation examples
         run: cargo test --locked --doc -p kleio-db
+
+      # Retain the current required Linux check identity while qualifying the
+      # browser-compatible package, not just its native configuration.
+      - name: Check WASM all features
+        if: runner.os == 'Linux'
+        run: |
+          rustup target add wasm32-unknown-unknown --toolchain 1.97.0
+          cargo check --locked -p kleio-db --target wasm32-unknown-unknown --all-features
+
+      # Immutable historical #225 comparison, inside all three existing
+      # required checks. No publishing or credential access. Exact source/base
+      # drift fails in the comparator; it never silently skips a changed base.
+      - name: Checkout exact #225 candidate
+        if: github.event_name == 'pull_request' && github.event.pull_request.number == 227
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          path: candidate
+          fetch-depth: 0
+          persist-credentials: false
+          submodules: false
+          lfs: false
+
+      - name: Checkout exact #225 historical control
+        if: github.event_name == 'pull_request' && github.event.pull_request.number == 227
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.base.sha }}
+          path: control
+          persist-credentials: false
+          submodules: false
+          lfs: false
+
+      - name: Checkout landed Atlas qualification provider
+        if: github.event_name == 'pull_request' && github.event.pull_request.number == 227
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ryancinsight/atlas
+          ref: 35f487503a971e26cd52f9bc3444d4a88eb20421
+          path: atlas-provider
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            .github/actions/crate-release-identity/strict_checkout.py
+            scripts/process_tree.py
+            scripts/darwin_process.py
+            scripts/windows_process.py
+          persist-credentials: false
+          submodules: false
+          lfs: false
+
+      - name: Setup qualification Python
+        if: github.event_name == 'pull_request' && github.event.pull_request.number == 227
+        uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
+        with:
+          python-version: '3.11'
+
+      - name: Exact #225 paired release allocation and runtime
+        if: github.event_name == 'pull_request' && github.event.pull_request.number == 227
+        shell: bash
+        env:
+          EXPECTED_BASE: ${{ github.event.pull_request.base.sha }}
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: python -B candidate/tests/support/paired225/measure.py
+
+      - name: Retain exact #225 qualification evidence
+        if: always() && github.event_name == 'pull_request' && github.event.pull_request.number == 227
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: kleio225-paired-${{ runner.os }}
+          path: |
+            ${{ runner.temp }}/kleio225-qualified/runs/**/run.json
+            ${{ runner.temp }}/kleio225-qualified/runs/**/receipt.json
+            ${{ runner.temp }}/kleio225-qualified/runs/**/metadata.json
+            ${{ runner.temp }}/kleio225-qualified/runs/**/fetch.log*
+            ${{ runner.temp }}/kleio225-qualified/runs/**/build.jsonl*
+            ${{ runner.temp }}/kleio225-qualified/runs/**/measurements/*.stdout*
+            ${{ runner.temp }}/kleio225-qualified/runs/**/measurements/*.json
+          if-no-files-found: error
+          retention-days: 14
