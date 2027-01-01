@@ -64,6 +64,9 @@ def provider_modules(atlas, candidate, run, base):
     require(sha(windows) == "92754f310ce14f8ed687f3ef88f378e1fc5d75b6491936463a01dc97ca0e37cd",
             "native Windows provider drift")
     (directory / "windows_env.py").write_bytes(windows)
+    names = ("strict_checkout", "process_tree", "darwin_process", "windows_process",
+             "output_epoch", "windows_env")
+    require(not any(name in sys.modules for name in names), "runtime provider import shadow")
     sys.path.insert(0, str(directory))
     import strict_checkout
     import process_tree
@@ -139,3 +142,56 @@ def cargo_inputs(root, role_dir, strict, windows_env):
     env.update(CARGO_INCREMENTAL="0", CARGO_TERM_COLOR="never",
                CARGO_NET_OFFLINE="true", GIT_NO_LAZY_FETCH="1")
     return env, configs
+
+
+def prepare_overlay(strict, baseline, candidate, base, head, files, *, author, message,
+                    expected_tree=None, expected_commit=None, date=None):
+    """Add only reviewed test inputs to the historical control's Git tree.
+
+    The adapter supplies exact target/source/digests and its separate identity
+    checks. Optional deterministic JSON commit/tree pins remain mandatory when
+    that adapter calls this helper; pool historically has a run-local commit.
+    """
+    from launcher import committed
+    import re
+
+    require(type(files) is tuple and files, "overlay must have immutable file roster")
+    strict.strict_checkout(baseline, base, required=("Cargo.toml", "Cargo.lock"))
+    strict.strict_checkout(candidate, head, required=("Cargo.toml", "Cargo.lock"))
+    targets = []
+    prepared = []
+    for target, source, digest in files:
+        for relative in (target, source):
+            require(re.fullmatch(r"tests/[A-Za-z0-9_/-]+\.rs", relative)
+                    and all(part not in ("", ".", "..") for part in relative.split("/")),
+                    "non-test historical overlay path")
+        require(target not in targets and re.fullmatch(r"[0-9a-f]{64}", digest),
+                "duplicate or invalid overlay source")
+        target_path = baseline / target
+        require(not os.path.lexists(target_path), "historical overlay path already exists")
+        data = committed(candidate, head, source)
+        require(sha(data) == digest, "historical overlay bytes differ")
+        targets.append(target)
+        prepared.append((target_path, target, data))
+    for target_path, target, data in prepared:
+        target_path.parent.mkdir(parents=True, exist_ok=True)
+        with target_path.open("xb") as stream:
+            stream.write(data)
+        git(baseline, "add", "--", target)
+    tree = git(baseline, "write-tree").decode().strip()
+    require(tree != revision(baseline, base + "^{tree}") and
+            (expected_tree is None or tree == expected_tree), "historical overlay tree mismatch")
+    env = {**os.environ, "GIT_AUTHOR_NAME": author, "GIT_COMMITTER_NAME": author,
+           "GIT_AUTHOR_EMAIL": "qualification@localhost", "GIT_COMMITTER_EMAIL": "qualification@localhost"}
+    if date is not None:
+        env.update(GIT_AUTHOR_DATE=date, GIT_COMMITTER_DATE=date)
+    commit = git(baseline, "-c", "commit.gpgsign=false", "commit-tree", tree, "-p", base,
+                 "-m", message, env=env).decode().strip()
+    require(expected_commit is None or commit == expected_commit, "historical overlay commit mismatch")
+    require(git(baseline, "diff", "--name-status", base, commit).decode().splitlines()
+            == sorted("A\t" + target for target in targets), "historical production changed")
+    for _, target, data in prepared:
+        require(committed(baseline, commit, target) == data, "historical overlay Git bytes changed")
+    git(baseline, "update-ref", "HEAD", commit, base)
+    strict.strict_checkout(baseline, commit, required=("Cargo.toml", "Cargo.lock"))
+    return commit

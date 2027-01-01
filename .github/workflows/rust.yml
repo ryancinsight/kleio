@@ -60,14 +60,20 @@ jobs:
               raise SystemExit("checked out revision mismatch")
           prefix = "tests/support/native_qualification/"
           pins = {
-              "README.md": "00b38e7b30771ca56acca2d2101a0652aa0bc1ae4f17167c596c16fef2fcf444",
+              "README.md": "f9732a971f98436c202b7c68578f59b3cbfebecef6373a0e9bc4a52adcb959f9",
+              "candidate_handoff.py": "dcb539a1371ada8f0ab28ee57fe2beb6dbfb253bfdee55854887fc2c61628c35",
+              "test_candidate_handoff.py": "03ef364e81b969d46ada344970668e1f0ea5c1d9734418aa1ff5642d11a1e955",
               "evidence.py": "2134208f66fd02008df96ef0ccc9cf08b62d25254679d254729450f507fef2a5",
-              "inputs.py": "e30524a1e7c816ad122295a42bb1ffb3a55c99a2cada4638d1c53081670c9700",
+              "inputs.py": "0f018dbb255f6690788b3bde062f5d3352493e4ea2bc99437373e8e529f69c67",
+              "launcher.py": "775195db42dabdbfc5c3828f46e82a98cbf6cc4908f8c26050791c7ec1127caa",
+              "test_launcher.py": "15a2d460c4c2e75ea2c9b1f57b82f71ffae8bf462b269c7085b932df5b0de337",
               "native.py": "d9246cb1e8e783f7f56fe70b18300da90dba5e78c87d16df06f672cd840d1008",
-              "receipts.py": "c4281522ecd317785c714c94243dddea72abb755673af4c38d07c8918e3b328f",
-              "test_inputs.py": "dceab3620ffa7e13492febd299029716bbaa94930b2678dc0216bb585a3bbabd",
+              "receipts.py": "ca6853d674f3be82d7d07ce4d9144786795764cbccf65c470a210363c9d433e0",
+              "test_inputs.py": "f94b5bb808dbb32c665816e2d158db84be489f410e432b62013180ca40d1dca3",
               "test_native.py": "b2776f2faa9b1d60c32b4e95825fd75ae98ee371dd96ae2205525b8a95420227",
-              "test_receipts.py": "cd138f4790fe709c5b8b19d4590cd900a69c939a43feea26b6abf08011f94715",
+              "test_receipts.py": "73aaed94853a8f5942754a0668541644d94d3436f2f5b7920a0f047ebd52ed63",
+              "test_workload.py": "ce5232aa23ef9b57e0a549941bff64581e8f36585c599ce306488c4090721946",
+              "workload.py": "fba8db3723cd33bba12a6e63b78942dde4716e5b467b9eca4bee44d48d6efed8",
           }
           entries = {}
           for entry in git("ls-tree", "-rz", expected, "--", prefix).split(b"\0"):
@@ -98,20 +104,20 @@ jobs:
               print("revision", expected, "tree", git("rev-parse", "HEAD^{tree}").decode().strip())
               print("host", os.environ["RUNNER_OS"], "run", os.environ["GITHUB_RUN_ID"],
                     "attempt", os.environ["GITHUB_RUN_ATTEMPT"], sys.version)
-              modules = ("evidence", "inputs", "native", "receipts", "test_inputs",
-                         "test_native", "test_receipts")
+              modules = ("candidate_handoff", "test_candidate_handoff", "evidence", "inputs", "launcher", "native", "receipts", "test_inputs", "test_launcher",
+                         "test_native", "test_receipts", "test_workload", "workload")
               if any(module in sys.modules for module in modules):
                   raise SystemExit("qualification module already imported")
               sys.path.insert(0, str(private))
-              suite = unittest.defaultTestLoader.loadTestsFromNames(["test_inputs", "test_native", "test_receipts"])
+              suite = unittest.defaultTestLoader.loadTestsFromNames(["test_candidate_handoff", "test_inputs", "test_launcher", "test_native", "test_receipts", "test_workload"])
               for module in modules:
                   location = pathlib.Path(sys.modules[module].__file__)
                   if location != private / (module + ".py"):
                       raise SystemExit("foreign qualification module: " + module)
-              if suite.countTestCases() != 15:
+              if suite.countTestCases() != 33:
                   raise SystemExit("native provider test count drift")
               result = unittest.TextTestRunner(verbosity=2).run(suite)
-              if not result.wasSuccessful() or result.skipped or result.testsRun != 15:
+              if not result.wasSuccessful() or result.skipped or result.testsRun != 33:
                   raise SystemExit("native provider source tests failed or skipped")
               if {p.name for p in private.iterdir()} != set(pins):
                   raise SystemExit("private source directory changed")
