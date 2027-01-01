@@ -6,9 +6,9 @@ import types
 from unittest.mock import patch
 import unittest
 
-from launcher import (LaunchPolicy, SHARED, event_identity, private_inventory, sha,
+from launcher import (LaunchPolicy, VerifierPolicy, SHARED, acquire_candidate_proof, event_identity, private_inventory, sha,
                       stage, validate_policy, verify_adapter_inventory, verify_imports,
-                      verify_source_identity)
+                      verify_source_identity, verify_candidate_proof)
 
 ZERO = "0" * 64
 PROVIDER = tuple((SHARED + name + ".py", ZERO)
@@ -51,6 +51,46 @@ class Launcher(unittest.TestCase):
                              ("GITHUB_REPOSITORY", "foreign/kleio")):
             with self.subTest(field=field), self.assertRaises(ValueError):
                 event_identity({**env, field: wrong}, event, fixture())
+
+    def test_candidate_proof_missing_unqualified_verifier_holds(self):
+        with self.assertRaisesRegex(ValueError, "not qualified or pinned"):
+            acquire_candidate_proof(fixture(), {}, "c"*40, ZERO)
+
+    def test_candidate_proof_binds_event_workflow_and_hidden_source_receipts(self):
+        verifier = VerifierPolicy("1"*40, "2"*40,
+                                  (("scripts/atlas_guard_candidate.py", ZERO),
+                                   (".github/actions/strict_checkout.py", ZERO),
+                                   ("scripts/qualification_adapter.py", ZERO)),
+                                  "qualification_adapter", ".github/workflows/pool-cost.yml", ZERO)
+        base, head, tree, merge, workflow = ("a"*40, "b"*40, "c"*40, "d"*40, "e"*40)
+        identity = {"repository": "ryancinsight/kleio", "pr": 228, "event": "pull_request",
+                    "run_id": "1", "attempt": "2", "head": head, "pr_base": base,
+                    "event_sha": merge, "workflow_sha": workflow}
+        ref = "ryancinsight/kleio/.github/workflows/pool-cost.yml@refs/pull/228/merge"
+        env = {"GITHUB_WORKFLOW_REF": ref}
+        proof = {"repository": "ryancinsight/kleio", "pr": 228, "event": "pull_request",
+                 "run_id": "1", "attempt": "2", "event_sha256": ZERO, "head": head,
+                 "base": base, "current_base": base, "merge": merge, "parents": [base, head],
+                 "merge_tree": tree, "head_tree": tree, "workflow_sha": workflow,
+                 "workflow_ref": ref, "workflow_sha256": ZERO, "verifier_commit": "1"*40,
+                 "verifier_tree": "2"*40, "verifier_source_sha256": dict(verifier.pins),
+                 "strict_head_checkout": True, "strict_merge_checkout": True}
+        self.assertEqual(verify_candidate_proof(proof, identity, tree, verifier, env, ZERO), proof)
+        mutations = {"repository": "another/kleio", "pr": 229, "event": "pull_request_target",
+                     "run_id": "2", "attempt": "1", "event_sha256": "1"*64, "head": "0"*40,
+                     "base": "0"*40, "current_base": head, "merge": head, "parents": [head, base],
+                     "merge_tree": "0"*40, "head_tree": "0"*40, "workflow_sha": merge,
+                     "workflow_ref": "other/workflow", "workflow_sha256": "1"*64,
+                     "verifier_commit": "0"*40, "verifier_tree": "0"*40,
+                     "verifier_source_sha256": {}, "strict_head_checkout": False,
+                     "strict_merge_checkout": 1}
+        for field, wrong in mutations.items():
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                verify_candidate_proof({**proof, field: wrong}, identity, tree, verifier, env, ZERO)
+        for field in proof:
+            with self.subTest(missing=field), self.assertRaises(ValueError):
+                verify_candidate_proof({key: value for key, value in proof.items() if key != field},
+                                       identity, tree, verifier, env, ZERO)
 
     def test_provider_base_ancestry_and_tree(self):
         p = fixture()

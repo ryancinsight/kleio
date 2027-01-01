@@ -60,11 +60,11 @@ jobs:
               raise SystemExit("checked out revision mismatch")
           prefix = "tests/support/native_qualification/"
           pins = {
-              "README.md": "8fdedf58c203d668e8f7b12f22bf69f0f9e4be33e66f35d00c811e641b97409a",
+              "README.md": "0a0485bc81f21b62a3f65771eae7606a905d42b187ac71f98b078f08be714a23",
               "evidence.py": "2134208f66fd02008df96ef0ccc9cf08b62d25254679d254729450f507fef2a5",
               "inputs.py": "0f018dbb255f6690788b3bde062f5d3352493e4ea2bc99437373e8e529f69c67",
-              "launcher.py": "0c0d35130221ae2813b188cf834f0bca2f776086a1d41de5fac9cabcfdfafdb0",
-              "test_launcher.py": "e1e0ea170fb3f12d3d20dd691f76b91c2deaa16d28da491f94bef015ba3343ad",
+              "launcher.py": "9c51d4eacbb904da473cf52392fbda2eeec12e52aa702a97aa40db796c95707a",
+              "test_launcher.py": "b6a966cffb63e341064705d27220d5ef45e0896900cd6981913aaba5300cf9ff",
               "native.py": "d9246cb1e8e783f7f56fe70b18300da90dba5e78c87d16df06f672cd840d1008",
               "receipts.py": "ca6853d674f3be82d7d07ce4d9144786795764cbccf65c470a210363c9d433e0",
               "test_inputs.py": "f94b5bb808dbb32c665816e2d158db84be489f410e432b62013180ca40d1dca3",
@@ -112,10 +112,10 @@ jobs:
                   location = pathlib.Path(sys.modules[module].__file__)
                   if location != private / (module + ".py"):
                       raise SystemExit("foreign qualification module: " + module)
-              if suite.countTestCases() != 27:
+              if suite.countTestCases() != 29:
                   raise SystemExit("native provider test count drift")
               result = unittest.TextTestRunner(verbosity=2).run(suite)
-              if not result.wasSuccessful() or result.skipped or result.testsRun != 27:
+              if not result.wasSuccessful() or result.skipped or result.testsRun != 29:
                   raise SystemExit("native provider source tests failed or skipped")
               if {p.name for p in private.iterdir()} != set(pins):
                   raise SystemExit("private source directory changed")

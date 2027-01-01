@@ -79,3 +79,18 @@ descriptors, pre/postflight contracts and historical overlay recipe.
 `prepare_overlay` admits only pinned Rust test files, checks the resulting
 Git diff and bytes, and optionally requires a fixed overlay tree/commit.
 This is a private trusted-source boundary, not a sandbox for hostile code.
+
+The provider base condition is tree equivalence plus event-base ancestry;
+it does not require the reviewed provider commit itself to be an ancestor
+(an equivalent squash merge can land the same tree). Candidate admission
+also requires a separately qualified Atlas verifier pinned to an exact
+commit, tree and private source inventory. The verifier must use Atlas's
+ordered-parent candidate acquisition and strict checkout providers, verify
+the live base at admission, exact merge/head trees, and actual workflow
+commit/path/bytes. It returns the exact proof fields checked by
+`verify_candidate_proof`. A missing verifier is a hard HOLD; declarations
+and synthetic proof fixtures are not actual hosted or merge qualification.
+Current base freshness must still be enforced when a merge is attempted.
+The JSON overlay adapter must pin its deterministic tree and commit; a
+pool baseline uses a run-local commit but still checks its exact additions
+and bytes. Neither adapter may change historical production files.
