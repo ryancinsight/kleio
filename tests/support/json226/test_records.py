@@ -31,8 +31,9 @@ class Records(unittest.TestCase):
         samples = observations()
         results = summarize(samples)
         self.assertTrue(results["passed"])
-        self.assertEqual(results["rows"], 400)
+        self.assertEqual(results["timing_rows"], 400)
         self.assertEqual(len(results["scenarios"]), 14)
+        self.assertEqual(results["allocation_probes"], 112)
 
     def test_malformed_libtest_or_metric_rejected(self):
         for changed in (
@@ -57,7 +58,8 @@ class Records(unittest.TestCase):
                 parse_samples(test, stdout(test), changed)
 
     def test_missing_duplicate_and_role_relabel_rejected(self):
-        for altered in (observations()[:-1], observations() + observations()[:1]):
+        for altered in (observations()[:-1], observations() + observations()[:1],
+                        observations()[::-1]):
             with self.assertRaises(ValueError):
                 summarize(altered)
         altered = observations()
@@ -65,13 +67,31 @@ class Records(unittest.TestCase):
         with self.assertRaises(ValueError):
             summarize(altered)
 
-    def test_single_allocation_spike_rejected(self):
+    def test_contradictory_allocation_probe_rejected(self):
+        lines = join_lines().splitlines()
+        lines[1] = lines[1].replace("calls=10", "calls=11")
+        with self.assertRaises(ValueError):
+            parse_samples(JOIN, stdout(JOIN), "\n".join(lines))
+        for metric in ("cmp_calls=10", "cmp_bytes=100", "hash_calls=20", "hash_bytes=200"):
+            lines = traversal_lines().splitlines()
+            lines[1] = lines[1].replace(metric, metric + "0")
+            with self.assertRaises(ValueError):
+                parse_samples(TRAVERSAL, stdout(TRAVERSAL), "\n".join(lines))
+        rows = observations()
+        rows[1]["calls"] += 1
+        with self.assertRaises(ValueError):
+            summarize(rows)
+
+    def test_single_process_probe_increase_rejected(self):
         rows = observations()
         one = next(x for x in rows if x["role"] == "candidate")
-        one["calls"] += 1
+        same_probe = [x for x in rows if all(x[k] == one[k] for k in ("test", "scenario", "sequence"))]
+        for row in same_probe:
+            row["calls"] += 1
         self.assertFalse(summarize(rows)["passed"])
-        one["calls"] -= 1
-        one["bytes"] += 1
+        for row in same_probe:
+            row["calls"] -= 1
+            row["bytes"] += 1
         self.assertFalse(summarize(rows)["passed"])
 
     def test_raw_and_paired_gates_are_independently_required(self):

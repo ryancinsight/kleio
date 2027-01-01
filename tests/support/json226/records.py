@@ -81,7 +81,21 @@ def parse_samples(test, stdout, stderr):
             ):
                 rows.append(dict(test=test, scenario=f"{profile}/{operation}", sample=sample,
                                  ns_x10000=duration(whole, fraction), calls=int(calls), bytes=int(size)))
+    allocation_probes(rows, by_sequence=False)
     return rows
+
+
+def allocation_probes(rows, *, by_sequence):
+    # Each native process warms once and measures allocation once per scenario
+    # and operation, outside timed loops. Every timing row repeats that result.
+    probes = {}
+    for row in rows:
+        key = (row['test'], row['scenario'])
+        if by_sequence:
+            key += (row['sequence'],)
+        metric = (row['calls'], row['bytes'])
+        require(probes.setdefault(key, metric) == metric, 'contradictory repeated allocation probe')
+    return probes
 
 
 def expected_scenarios():
@@ -91,10 +105,18 @@ def expected_scenarios():
 
 def summarize(rows):
     """Reject any omitted, relabeled, duplicated or allocation-regressing comparable pair."""
-    expected = {(test, scenario, seq, sample)
-                for test, scenarios in expected_scenarios().items()
-                for scenario, count in scenarios.items()
-                for seq in range(len(ORDER)) for sample in range(count)}
+    expected_order = [
+        (test, scenario, seq, sample)
+        for seq in range(len(ORDER))
+        for test, samples in (
+            (JOIN, ((f"{kind}/{n}", sample) for kind in ("integer", "text", "json")
+                    for n in (128, 512) for sample in range(3))),
+            (TRAVERSAL, ((f"{profile}/{op}", sample) for profile in PROFILES
+                         for sample in range(4) for op in ("compare", "hash"))),
+        )
+        for scenario, sample in samples
+    ]
+    expected = set(expected_order)
     actual = {}
     fields = {"test", "scenario", "sequence", "role", "sample", "ns_x10000", "calls", "bytes"}
     for row in rows:
@@ -110,6 +132,8 @@ def summarize(rows):
                 and row["ns_x10000"] > 0 and row["calls"] < 2**64 and row["bytes"] < 2**64, "invalid metrics")
         actual[key] = row
     require(set(actual) == expected, "missing observations")
+    require(list(actual) == expected_order, "sequence-major execution record not in capture order")
+    probes = allocation_probes(rows, by_sequence=True)
     summary = []
     for test, scenarios in expected_scenarios().items():
         for scenario, count in sorted(scenarios.items()):
@@ -126,8 +150,12 @@ def summarize(rows):
             paired = [median(c, "ns_x10000") / median(b, "ns_x10000") for b, c in PAIRS]
             allocation_pairs = [
                 {"baseline_sequence": b, "candidate_sequence": c,
-                 "calls_increase": any(x > y for x, y in zip(values(c, "calls"), values(b, "calls"), strict=True)),
-                 "bytes_increase": any(x > y for x, y in zip(values(c, "bytes"), values(b, "bytes"), strict=True))}
+                 "baseline_calls": probes[test, scenario, b][0],
+                 "candidate_calls": probes[test, scenario, c][0],
+                 "baseline_bytes": probes[test, scenario, b][1],
+                 "candidate_bytes": probes[test, scenario, c][1],
+                 "calls_increase": probes[test, scenario, c][0] > probes[test, scenario, b][0],
+                 "bytes_increase": probes[test, scenario, c][1] > probes[test, scenario, b][1]}
                 for b, c in PAIRS
             ]
             pair_median = statistics.median(paired)
@@ -139,4 +167,6 @@ def summarize(rows):
                                 median_ns={role: str(Decimal(value.numerator) / Decimal(value.denominator * 10_000))
                                            for role, value in pooled.items()},
                                 passed=passed))
-    return {"rows": len(rows), "scenarios": summary, "passed": all(x["passed"] for x in summary)}
+    return {"timing_rows": len(rows), "allocation_probes": len(probes),
+            "allocation_contract": "one warmed probe per scenario and native process, repeated in timing rows",
+            "scenarios": summary, "passed": all(x["passed"] for x in summary)}
