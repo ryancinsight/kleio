@@ -142,6 +142,14 @@ fn seed_ready(pool: &ConnectionPool<RejectFactory>, connection: MockConnection) 
     state.available.push_back(connection);
 }
 
+// Distinguish the injected callback panic from an unrelated assertion failure.
+fn assert_panic_payload<T>(result: &std::thread::Result<T>, expected: &str) {
+    assert_eq!(
+        result.as_ref().err().and_then(|payload| payload.downcast_ref::<&str>()).copied(),
+        Some(expected)
+    );
+}
+
 mod checkout;
 mod factory;
 mod maintenance;

@@ -182,7 +182,7 @@ fn checkout_rejects_grant_when_callback_poisons_metadata() {
 fn cooperative_factory_observes_expired_checkout_budget() {
     let factory = TestFactory(|request: CreationRequest<'_>| {
         assert!(!request.shutdown_requested());
-        assert!(request.remaining().is_some());
+        assert!(request.remaining().unwrap() <= Duration::from_millis(250));
         let started = Instant::now();
         while !request.is_cancelled() && started.elapsed() < Duration::from_secs(3) {
             thread::park_timeout(Duration::from_millis(1));

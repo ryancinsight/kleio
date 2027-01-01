@@ -54,9 +54,14 @@ fn constructor_releases_partial_minimum_after_error_invalid_or_panic() {
             )
         }));
         if phase == 2 {
-            assert!(result.is_err());
+            assert_panic_payload(&result, "synthetic initialization panic");
         } else {
-            assert!(matches!(result, Ok(Err(_))));
+            let expected = if phase == 0 {
+                "synthetic initialization error"
+            } else {
+                "Factory returned an invalid connection"
+            };
+            assert!(matches!(result, Ok(Err(OxidbError::Other(message))) if message == expected));
         }
         assert_eq!(disposed.load(Ordering::Relaxed), if phase == 1 { 2 } else { 1 });
     }
@@ -122,14 +127,21 @@ fn replenishment_retries_failure_invalid_and_panic_without_losing_capacity() {
     )
     .unwrap();
     pool.inner.lock().unwrap().config.min_connections = 1;
-    for panics in [false, true, false] {
+    for (phase, expected) in [
+        "synthetic maintenance creation failure",
+        "synthetic maintenance creation panic",
+        "Factory returned an invalid connection",
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             replenish_minimum(&pool.inner, &pool.connection_available, &pool.control)
         }));
-        if panics {
-            assert!(result.is_err());
+        if phase == 1 {
+            assert_panic_payload(&result, expected);
         } else {
-            assert!(matches!(result, Ok(Err(_))));
+            assert!(matches!(result, Ok(Err(OxidbError::Other(message))) if message == expected));
         }
         let stats = pool.stats().unwrap();
         assert_eq!((stats.available, stats.in_use, stats.total), (0, 0, 0));

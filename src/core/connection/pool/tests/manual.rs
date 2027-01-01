@@ -70,10 +70,17 @@ fn failed_invalid_and_panicking_manual_admissions_leave_no_ready_entry() {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             pool.add_connection(connection)
         }));
+        let expected = [
+            "synthetic reset failure",
+            "Manually added connection is invalid",
+            "reset panic",
+            "validation panic",
+            "mark panic",
+        ][phase];
         if phase < 2 {
-            assert!(matches!(result, Ok(Err(_))));
+            assert!(matches!(result, Ok(Err(OxidbError::Other(message))) if message == expected));
         } else {
-            assert!(result.is_err());
+            assert_panic_payload(&result, expected);
         }
         assert!(observed.load(Ordering::Relaxed));
         let stats = pool.stats().unwrap();

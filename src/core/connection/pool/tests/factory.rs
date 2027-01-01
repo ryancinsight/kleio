@@ -23,9 +23,12 @@ fn pool_rejects_invalid_capacity_at_public_constructor() {
     .unwrap();
     pool.add_connection(MockConnection::new()).unwrap();
     let first = pool.get_connection().unwrap();
-    assert!(matches!(pool.get_connection(), Err(OxidbError::Other(_))));
+    let id = first.as_ref().unwrap().connection_id();
+    assert!(matches!(pool.get_connection(), Err(OxidbError::Other(message))
+        if message == "Timeout waiting for connection"));
     drop(first);
-    assert!(pool.get_connection().is_ok());
+    let recovered = pool.get_connection().unwrap();
+    assert_eq!(recovered.as_ref().unwrap().connection_id(), id);
 }
 
 #[test]
@@ -72,13 +75,21 @@ fn failed_invalid_and_panicking_factories_do_not_lose_reserved_capacity() {
         });
     let config = PoolConfig { min_connections: 0, max_connections: 1, ..PoolConfig::default() };
     let pool = ConnectionPool::new(config, factory).unwrap();
-    for (index, panics) in [false, true, false, true].into_iter().enumerate() {
+    for (index, expected) in [
+        "synthetic creation failure",
+        "synthetic creation panic",
+        "Factory returned an invalid connection",
+        "synthetic mark panic",
+    ]
+    .into_iter()
+    .enumerate()
+    {
         let result =
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| pool.get_connection()));
-        if panics {
-            assert!(result.is_err(), "attempt {index} must unwind");
+        if index % 2 == 1 {
+            assert_panic_payload(&result, expected);
         } else {
-            assert!(matches!(result, Ok(Err(_))), "attempt {index} must fail");
+            assert!(matches!(result, Ok(Err(OxidbError::Other(message))) if message == expected));
         }
         let stats = pool.stats().expect("factory failure must not poison pool");
         assert_eq!((stats.available, stats.in_use, stats.total), (0, 0, 0));
