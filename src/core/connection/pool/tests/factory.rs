@@ -138,7 +138,7 @@ fn capacity_one_reserves_creation_through_late_success_error_and_panic() {
             let reserved = pool.stats().expect("factory must not hold the pool lock");
             assert_eq!((reserved.available, reserved.in_use, reserved.total), (0, 1, 1));
             pool.inner.lock().unwrap().config.min_connections = 1;
-            replenish_minimum(&pool.inner, &pool.connection_available, &pool.control).unwrap();
+            replenish_minimum(&pool.inner, &pool.control).unwrap();
             let rejected = matches!(pool.add_connection(MockConnection::new()),
                 Err(OxidbError::Other(message)) if message == "Pool is at maximum capacity");
             // B starts after A and expires while A still owns its slot.

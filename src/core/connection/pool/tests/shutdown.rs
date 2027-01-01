@@ -46,7 +46,7 @@ fn close_notifies_waiting_observers_and_public_checkout_rejects() {
             let state = pool.inner.lock().unwrap();
             assert_eq!(state.in_use, 1);
             waiting_tx.send(()).unwrap();
-            let (state, timeout) = pool.connection_available.wait_timeout_while(
+            let (state, timeout) = pool.inner.connection_available.wait_timeout_while(
                 state, Duration::from_secs(5), |state| !state.closed
             ).unwrap();
             assert!(!timeout.timed_out());
@@ -135,7 +135,6 @@ fn closing_during_maintenance_creation_does_not_join_blocked_callback() {
     drop(first);
     entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     let metadata = pool.inner.clone();
-    let available = pool.connection_available.clone();
     let (done_tx, done_rx) = std::sync::mpsc::channel();
     let ending = thread::spawn(move || {
         drop(pool);
@@ -149,7 +148,8 @@ fn closing_during_maintenance_creation_does_not_join_blocked_callback() {
     assert!(prompt, "Drop must not join a blocked factory");
     disposed_rx.recv_timeout(Duration::from_secs(5)).unwrap();
     let state = metadata.lock().unwrap();
-    let (state, timeout) = available
+    let (state, timeout) = metadata
+        .connection_available
         .wait_timeout_while(state, Duration::from_secs(5), |state| state.in_use != 0)
         .unwrap();
     assert!(!timeout.timed_out());
@@ -246,10 +246,42 @@ fn maintenance_factory_observes_cooperative_closure_and_releases_reservation() {
     assert!(cancelled_rx.recv_timeout(Duration::from_secs(5)).unwrap());
     let state = pool.inner.lock().unwrap();
     let (state, timeout) = pool
+        .inner
         .connection_available
         .wait_timeout_while(state, Duration::from_secs(5), |state| state.in_use != 0)
         .unwrap();
     assert!(!timeout.timed_out());
     assert!(state.closed);
     assert_eq!((state.available.len(), state.in_use, state.total_connections()), (0, 0, 0));
+}
+
+#[test]
+fn checked_out_lease_has_one_weak_shared_owner_and_disposes_after_pool_drop() {
+    let pool = test_pool_without_cleanup();
+    let resets = Arc::new(AtomicUsize::new(0));
+    let drops = Arc::new(AtomicUsize::new(0));
+    let mut connection = MockConnection::new();
+    let observed = resets.clone();
+    connection.on_reset = Some(Box::new(move || {
+        observed.fetch_add(1, Ordering::Relaxed);
+    }));
+    let observed = drops.clone();
+    connection.on_drop = Some(Box::new(move || {
+        observed.fetch_add(1, Ordering::Relaxed);
+    }));
+    seed_ready(&pool, connection);
+    assert_eq!(Arc::strong_count(&pool.inner), 1);
+    assert_eq!(Arc::weak_count(&pool.inner), 0);
+    let lease = pool.get_connection().unwrap();
+    assert_eq!(Arc::strong_count(&pool.inner), 1);
+    assert_eq!(Arc::weak_count(&pool.inner), 1);
+    let witness = Arc::downgrade(&pool.inner);
+    assert!(Weak::ptr_eq(&lease.pool_inner, &witness));
+    drop(pool);
+    assert!(witness.upgrade().is_none());
+    assert!(lease.as_ref().unwrap().is_valid());
+    assert_eq!(drops.load(Ordering::Relaxed), 0);
+    drop(lease);
+    assert_eq!(resets.load(Ordering::Relaxed), 0);
+    assert_eq!(drops.load(Ordering::Relaxed), 1);
 }

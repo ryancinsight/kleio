@@ -37,20 +37,14 @@ pub trait PoolableConnection: Send + Sync {
 pub struct PooledConnection<T: PoolableConnection> {
     /// The actual connection
     connection: Option<T>,
-    /// Reference to the pool inner state for returning the connection
-    pool_inner: Weak<Mutex<PoolInner<T>>>,
-    /// Reference to the condition variable for notifications
-    connection_available: Weak<Condvar>,
+    /// One weak owner for the metadata and its matching condition variable.
+    pool_inner: Weak<PoolShared<T>>,
 }
 
 impl<T: PoolableConnection> PooledConnection<T> {
     /// Create a new pooled connection
-    const fn new(
-        connection: T,
-        pool_inner: Weak<Mutex<PoolInner<T>>>,
-        connection_available: Weak<Condvar>,
-    ) -> Self {
-        Self { connection: Some(connection), pool_inner, connection_available }
+    const fn new(connection: T, pool_inner: Weak<PoolShared<T>>) -> Self {
+        Self { connection: Some(connection), pool_inner }
     }
 
     /// Get a reference to the underlying connection
@@ -70,8 +64,7 @@ impl<T: PoolableConnection> Drop for PooledConnection<T> {
         let Some(pool_inner) = self.pool_inner.upgrade() else { return };
 
         // Keep the slot reserved while user code resets the connection outside the lock.
-        let available = self.connection_available.upgrade();
-        let returned = SlotReservation::new(&pool_inner, available.as_deref());
+        let returned = SlotReservation::new(&pool_inner);
         // On failure or unwind, dispose of the connection before releasing its slot.
         let mut connection = connection;
         if matches!(reset_and_validate(&mut connection), Ok(true)) {
@@ -101,14 +94,13 @@ fn reset_and_validate<T: PoolableConnection>(connection: &mut T) -> Result<bool,
 
 // Reserve a slot until a candidate is disposed, returned ready, or transferred to checkout.
 struct SlotReservation<'a, T: PoolableConnection> {
-    inner: &'a Mutex<PoolInner<T>>,
-    available: Option<&'a Condvar>,
+    inner: &'a PoolShared<T>,
     transferred: bool,
 }
 
 impl<'a, T: PoolableConnection> SlotReservation<'a, T> {
-    const fn new(inner: &'a Mutex<PoolInner<T>>, available: Option<&'a Condvar>) -> Self {
-        Self { inner, available, transferred: false }
+    const fn new(inner: &'a PoolShared<T>) -> Self {
+        Self { inner, transferred: false }
     }
     fn transfer(mut self) {
         self.transferred = true;
@@ -128,9 +120,7 @@ impl<'a, T: PoolableConnection> SlotReservation<'a, T> {
         inner.in_use -= 1;
         self.transferred = true;
         drop(inner);
-        if let Some(available) = self.available {
-            available.notify_one();
-        }
+        self.inner.connection_available.notify_one();
         Ok(())
     }
 }
@@ -145,10 +135,8 @@ impl<T: PoolableConnection> Drop for SlotReservation<'_, T> {
             debug_assert!(inner.in_use > 0);
             inner.in_use -= 1;
         }
-        if let Some(available) = self.available {
-            // Free capacity changes the predicate for every waiter.
-            available.notify_all();
-        }
+        // Free capacity changes the predicate for every waiter.
+        self.inner.connection_available.notify_all();
     }
 }
 
@@ -192,11 +180,30 @@ impl<T: PoolableConnection> PoolInner<T> {
     }
 }
 
+// The condition variable and its metadata share exactly one allocation and
+// lifetime. Leases can return through a single weak upgrade, and a detached
+// maintenance callback keeps the matching condition variable alive as needed.
+struct PoolShared<T: PoolableConnection> {
+    metadata: Mutex<PoolInner<T>>,
+    connection_available: Condvar,
+}
+
+impl<T: PoolableConnection> PoolShared<T> {
+    const fn new(inner: PoolInner<T>) -> Self {
+        Self { metadata: Mutex::new(inner), connection_available: Condvar::new() }
+    }
+}
+
+impl<T: PoolableConnection> std::ops::Deref for PoolShared<T> {
+    type Target = Mutex<PoolInner<T>>;
+
+    fn deref(&self) -> &Self::Target {
+        &self.metadata
+    }
+}
+
 // Inspect one ready candidate at a time so unrelated checkouts can proceed.
-fn cleanup_idle_connections<T: PoolableConnection>(
-    inner: &Mutex<PoolInner<T>>,
-    available: &Condvar,
-) {
+fn cleanup_idle_connections<T: PoolableConnection>(inner: &PoolShared<T>) {
     let Ok(state) = inner.lock() else { return };
     let count = state.available.len();
     let max_idle = state.config.max_idle_time;
@@ -208,7 +215,7 @@ fn cleanup_idle_connections<T: PoolableConnection>(
         drop(state);
         // Isolate caller panics so maintenance can continue with subsequent candidates.
         let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let slot = SlotReservation::new(inner, Some(available));
+            let slot = SlotReservation::new(inner);
             let connection = candidate;
             if (connection.last_used().elapsed() < max_idle || at_floor) && connection.is_valid() {
                 let _ = slot.publish(connection);
@@ -225,8 +232,7 @@ struct FactoryControl<F> {
 }
 
 fn replenish_minimum<F: ConnectionFactory>(
-    inner: &Mutex<PoolInner<F::Connection>>,
-    available: &Condvar,
+    inner: &PoolShared<F::Connection>,
     control: &FactoryControl<F>,
 ) -> Result<(), OxidbError> {
     let state = inner.lock().with_static_context("Failed to acquire pool lock")?;
@@ -242,7 +248,7 @@ fn replenish_minimum<F: ConnectionFactory>(
             break;
         }
         drop(state);
-        let slot = SlotReservation::new(inner, Some(available));
+        let slot = SlotReservation::new(inner);
         if control.shutdown.load(Ordering::Acquire) {
             break;
         }
@@ -264,11 +270,9 @@ fn replenish_minimum<F: ConnectionFactory>(
 /// Follows SOLID's Single Responsibility Principle
 pub struct ConnectionPool<F: ConnectionFactory> {
     /// Internal pool state
-    inner: Arc<Mutex<PoolInner<F::Connection>>>,
+    inner: Arc<PoolShared<F::Connection>>,
     /// Statically dispatched factory and maintenance shutdown signal.
     control: Arc<FactoryControl<F>>,
-    /// Condition variable for waiting on available connections
-    connection_available: Arc<Condvar>,
     /// Handle to the cleanup thread
     cleanup_handle: Option<thread::JoinHandle<()>>,
 }
@@ -290,7 +294,7 @@ impl<F: ConnectionFactory> ConnectionPool<F> {
         // A poisoned mutex already fails closed. Still stop maintenance and
         // wake blocked callers, without trying to recover poisoned metadata.
         self.control.shutdown.store(true, Ordering::Release);
-        self.connection_available.notify_all();
+        self.inner.connection_available.notify_all();
         if let Some(handle) = &self.cleanup_handle {
             handle.thread().unpark();
         }

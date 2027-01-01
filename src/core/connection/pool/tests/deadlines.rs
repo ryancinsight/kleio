@@ -36,7 +36,7 @@ fn resumed_wait_rechecks_budget_before_reserving_a_notified_connection() {
         // notification and clock boundary under the same metadata guard.
         guard.available.push_back(held.connection.take().unwrap());
         guard.in_use -= 1;
-        pool.connection_available.notify_one();
+        pool.inner.connection_available.notify_one();
         expired.store(true, Ordering::Release);
         drop(guard);
         drop(held);
@@ -143,7 +143,7 @@ fn expiration_hands_a_ready_notification_to_the_other_live_waiter() {
         guard.available.push_back(held.connection.take().unwrap());
         guard.in_use -= 1;
         published.store(true, Ordering::Release);
-        pool.connection_available.notify_one();
+        pool.inner.connection_available.notify_one();
         drop(guard);
         drop(held);
         let mut timed_out = 0;

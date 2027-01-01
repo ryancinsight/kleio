@@ -92,15 +92,15 @@ fn cleanup_respects_live_minimum_and_replenishes_after_invalid_connection() {
             connection.last_used -= Duration::from_secs(5);
         }
     }
-    cleanup_idle_connections(&pool.inner, &pool.connection_available);
+    cleanup_idle_connections(&pool.inner);
     assert_eq!(pool.stats().unwrap().total, 2);
     {
         let state = pool.inner.lock().unwrap();
         state.available.front().unwrap().invalidate();
     }
-    cleanup_idle_connections(&pool.inner, &pool.connection_available);
+    cleanup_idle_connections(&pool.inner);
     assert_eq!(pool.stats().unwrap().total, 1);
-    replenish_minimum(&pool.inner, &pool.connection_available, &pool.control).unwrap();
+    replenish_minimum(&pool.inner, &pool.control).unwrap();
     let stats = pool.stats().unwrap();
     assert_eq!((stats.available, stats.in_use, stats.total), (2, 0, 2));
     assert_eq!(calls.load(Ordering::Relaxed), 3);
@@ -136,7 +136,7 @@ fn replenishment_retries_failure_invalid_and_panic_without_losing_capacity() {
     .enumerate()
     {
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            replenish_minimum(&pool.inner, &pool.connection_available, &pool.control)
+            replenish_minimum(&pool.inner, &pool.control)
         }));
         if phase == 1 {
             assert_panic_payload(&result, expected);
@@ -146,7 +146,7 @@ fn replenishment_retries_failure_invalid_and_panic_without_losing_capacity() {
         let stats = pool.stats().unwrap();
         assert_eq!((stats.available, stats.in_use, stats.total), (0, 0, 0));
     }
-    replenish_minimum(&pool.inner, &pool.connection_available, &pool.control).unwrap();
+    replenish_minimum(&pool.inner, &pool.control).unwrap();
     assert_eq!(pool.stats().unwrap().available, 1);
 }
 

@@ -185,7 +185,7 @@ fn cleanup_callback_panics_release_slots_and_preserve_healthy_connection() {
     for connection in [validate_panics, timestamp_panics, invalid, healthy] {
         seed_ready(&pool, connection);
     }
-    cleanup_idle_connections(&pool.inner, &pool.connection_available);
+    cleanup_idle_connections(&pool.inner);
     let state = pool.inner.lock().unwrap();
     assert_eq!((state.available.len(), state.in_use, state.total_connections()), (1, 0, 1));
     assert_eq!(checked.load(Ordering::Relaxed), 5);
@@ -193,7 +193,7 @@ fn cleanup_callback_panics_release_slots_and_preserve_healthy_connection() {
     assert_eq!(ready.last_used, time);
     assert_eq!(ready.reset_count.load(Ordering::Relaxed), 0);
     drop(state);
-    cleanup_idle_connections(&pool.inner, &pool.connection_available);
+    cleanup_idle_connections(&pool.inner);
     assert_eq!(checked.load(Ordering::Relaxed), 7);
     let stats = pool.stats().unwrap();
     assert_eq!((stats.available, stats.in_use, stats.total), (1, 0, 1));
@@ -218,7 +218,7 @@ fn cleanup_expired_disposal_is_outside_metadata_and_removes_only_expired() {
     let id = healthy.id;
     seed_ready(&pool, expired);
     seed_ready(&pool, healthy);
-    cleanup_idle_connections(&pool.inner, &pool.connection_available);
+    cleanup_idle_connections(&pool.inner);
     assert!(dropped.load(Ordering::Relaxed));
     let state = pool.inner.lock().unwrap();
     assert_eq!((state.available.len(), state.in_use, state.total_connections()), (1, 0, 1));

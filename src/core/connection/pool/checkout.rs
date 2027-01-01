@@ -3,12 +3,13 @@
 use super::{
     cleanup_idle_connections, closed_pool, replenish_minimum, reset_and_validate,
     validate_and_mark, ConnectionFactory, ConnectionPool, CreationCancellation, CreationRequest,
-    FactoryControl, PoolConfig, PoolInner, PoolStats, PooledConnection, SlotReservation,
+    FactoryControl, PoolConfig, PoolInner, PoolShared, PoolStats, PooledConnection,
+    SlotReservation,
 };
 use crate::core::common::{OxidbError, ResultExt};
 use std::sync::{
     atomic::{AtomicBool, Ordering},
-    Arc, Condvar, Mutex, MutexGuard,
+    Arc, MutexGuard,
 };
 use std::thread;
 use std::time::{Duration, Instant};
@@ -44,10 +45,8 @@ where
             }
             state.available.push_back(connection);
         }
-        let inner = Arc::new(Mutex::new(state));
-        let connection_available = Arc::new(Condvar::new());
+        let inner = Arc::new(PoolShared::new(state));
         let cleanup_inner = Arc::downgrade(&inner);
-        let cleanup_available = Arc::downgrade(&connection_available);
         let control_weak = Arc::downgrade(&control);
 
         // Park until work is due. An unpark permit cannot be lost if shutdown races with parking.
@@ -70,23 +69,22 @@ where
                     }
 
                     let Some(pool) = cleanup_inner.upgrade() else { break };
-                    let Some(available) = cleanup_available.upgrade() else { break };
                     let Some(control) = control_weak.upgrade() else { break };
                     if control.shutdown.load(Ordering::Acquire) {
                         break;
                     }
-                    cleanup_idle_connections(&pool, &available);
+                    cleanup_idle_connections(&pool);
                     // Factory errors or panics leave the reservation accounted for
                     // and retry at the next interval rather than spinning.
                     let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        replenish_minimum(&pool, &available, &control)
+                        replenish_minimum(&pool, &control)
                     }));
                     last_cleanup = Instant::now();
                 }
             })
             .with_static_context("Failed to start pool maintenance")?;
 
-        Ok(Self { inner, control, connection_available, cleanup_handle: Some(cleanup_handle) })
+        Ok(Self { inner, control, cleanup_handle: Some(cleanup_handle) })
     }
 
     /// Get a connection from the pool
@@ -127,7 +125,7 @@ where
             };
             if let Some(candidate) = inner.reserve_ready() {
                 drop(inner);
-                let slot = SlotReservation::new(&self.inner, Some(&self.connection_available));
+                let slot = SlotReservation::new(&self.inner);
                 if let Some(connection) =
                     self.grant_reserved::<false>(slot, candidate, start_time, timeout)?
                 {
@@ -147,7 +145,7 @@ where
                 // Reserve before invoking the factory: neither another checkout
                 // nor manual addition can oversubscribe while it runs.
                 drop(inner);
-                let slot = SlotReservation::new(&self.inner, Some(&self.connection_available));
+                let slot = SlotReservation::new(&self.inner);
                 let request = CreationRequest {
                     shutdown: &self.control.shutdown,
                     budget: Some((start_time, timeout)),
@@ -169,6 +167,7 @@ where
 
             // Reuse the returned guard when checking availability after a notification.
             let (guard, timeout_result) = self
+                .inner
                 .connection_available
                 .wait_timeout(inner, remaining)
                 .with_static_context("Failed to wait for connection")?;
@@ -198,7 +197,7 @@ where
     // Keep the test-only witness coupled to the single handoff call site.
     #[inline]
     fn notify_timeout_waiter(&self) {
-        self.connection_available.notify_one();
+        self.inner.connection_available.notify_one();
         #[cfg(test)]
         TIMEOUT_HANDOFFS.with(|count| count.set(count.get() + 1));
     }
@@ -230,11 +229,7 @@ where
             slot.publish(connection)?;
             return Err(OxidbError::Other("Timeout waiting for connection".to_string()));
         }
-        let checked_out = PooledConnection::new(
-            connection,
-            Arc::downgrade(&self.inner),
-            Arc::downgrade(&self.connection_available),
-        );
+        let checked_out = PooledConnection::new(connection, Arc::downgrade(&self.inner));
         slot.transfer();
         Ok(Some(checked_out))
     }
@@ -263,7 +258,7 @@ where
             return Err(OxidbError::Other("Pool is at maximum capacity".to_string()));
         }
         drop(inner);
-        let slot = SlotReservation::new(&self.inner, Some(&self.connection_available));
+        let slot = SlotReservation::new(&self.inner);
         let mut connection = connection;
         if !reset_and_validate(&mut connection)? {
             return Err(OxidbError::Other("Manually added connection is invalid".into()));

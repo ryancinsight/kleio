@@ -119,7 +119,7 @@ fn test_pool_without_cleanup() -> ConnectionPool<RejectFactory> {
 
 fn test_pool_capacity(max_connections: usize) -> ConnectionPool<RejectFactory> {
     ConnectionPool {
-        inner: Arc::new(Mutex::new(PoolInner::new(PoolConfig {
+        inner: Arc::new(PoolShared::new(PoolInner::new(PoolConfig {
             min_connections: 0,
             max_connections,
             ..PoolConfig::default()
@@ -128,7 +128,6 @@ fn test_pool_capacity(max_connections: usize) -> ConnectionPool<RejectFactory> {
             factory: RejectFactory,
             shutdown: AtomicBool::new(false),
         }),
-        connection_available: Arc::new(Condvar::new()),
         cleanup_handle: None,
     }
 }
