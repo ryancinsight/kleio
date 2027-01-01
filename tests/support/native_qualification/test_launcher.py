@@ -6,13 +6,13 @@ import types
 from unittest.mock import patch
 import unittest
 
-from launcher import (LaunchPolicy, VerifierPolicy, SHARED, acquire_candidate_proof, event_identity, private_inventory, sha,
+from launcher import (LaunchPolicy, VerifierPolicy, ENV_KEYS, SHARED, acquire_candidate_proof, event_identity, private_inventory, sha,
                       stage, validate_policy, verify_adapter_inventory, verify_imports,
-                      verify_source_identity, verify_candidate_proof)
+                      verify_source_identity, verify_candidate_proof, verify_merge_identity, verify_trusted_environment)
 
 ZERO = "0" * 64
 PROVIDER = tuple((SHARED + name + ".py", ZERO)
-                 for name in ("evidence", "inputs", "native", "receipts", "workload"))
+                 for name in ("candidate_handoff", "evidence", "inputs", "native", "receipts", "workload"))
 
 
 def fixture():
@@ -26,7 +26,7 @@ def fixture():
 class Launcher(unittest.TestCase):
     def test_policy_controls(self):
         p = fixture()
-        self.assertEqual(len(validate_policy(p, ZERO, ZERO)), 9)
+        self.assertEqual(len(validate_policy(p, ZERO, ZERO)), 10)
         for changed in (
             p._replace(pins=p.pins + (p.pins[-1],)),
             p._replace(pins=p.pins + (("tests/support/pool222/workload.py", ZERO),)),
@@ -76,6 +76,10 @@ class Launcher(unittest.TestCase):
                  "verifier_tree": "2"*40, "verifier_source_sha256": dict(verifier.pins),
                  "strict_head_checkout": True, "strict_merge_checkout": True}
         self.assertEqual(verify_candidate_proof(proof, identity, tree, verifier, env, ZERO), proof)
+        for suffix in ("refs/pull/229/merge", "refs/heads/main", "refs/pull/228/head"):
+            with self.assertRaises(ValueError):
+                verify_candidate_proof(proof, identity, tree, verifier,
+                                       {"GITHUB_WORKFLOW_REF": ref.split("@")[0]+"@"+suffix}, ZERO)
         mutations = {"repository": "another/kleio", "pr": 229, "event": "pull_request_target",
                      "run_id": "2", "attempt": "1", "event_sha256": "1"*64, "head": "0"*40,
                      "base": "0"*40, "current_base": head, "merge": head, "parents": [head, base],
@@ -91,6 +95,35 @@ class Launcher(unittest.TestCase):
             with self.subTest(missing=field), self.assertRaises(ValueError):
                 verify_candidate_proof({key: value for key, value in proof.items() if key != field},
                                        identity, tree, verifier, env, ZERO)
+
+    def test_trusted_environment_exactly_rechecked(self):
+        captured = {key: "original-" + key for key in ENV_KEYS}
+        verify_trusted_environment(dict(captured), captured)
+        for key in captured:
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                verify_trusted_environment({**captured, key: "mutated"}, captured)
+            with self.assertRaises(ValueError):
+                verify_trusted_environment({k: v for k, v in captured.items() if k != key}, captured)
+
+    def test_merge_workflow_identity_at_each_boundary(self):
+        raw = b"exact workflow source"
+        verifier = VerifierPolicy("1"*40, "2"*40, (), "adapter",
+                                  ".github/workflows/pool-cost.yml", sha(raw))
+        tree, merge, workflow = "a"*40, "b"*40, "c"*40
+        identity = {"event_sha": merge, "workflow_sha": workflow}
+        revisions = {"HEAD": merge, "HEAD^{tree}": tree, workflow+"^{commit}": workflow}
+        with patch("launcher.revision", side_effect=lambda _, spec: revisions[spec]), \
+                patch("launcher.committed", return_value=raw) as blob:
+            verify_merge_identity(None, identity, tree, verifier)
+            for key in revisions:
+                original = revisions[key]
+                revisions[key] = "0"*40
+                with self.assertRaises(ValueError):
+                    verify_merge_identity(None, identity, tree, verifier)
+                revisions[key] = original
+            blob.return_value = b"mutated workflow source"
+            with self.assertRaises(ValueError):
+                verify_merge_identity(None, identity, tree, verifier)
 
     def test_provider_base_ancestry_and_tree(self):
         p = fixture()

@@ -94,3 +94,12 @@ Current base freshness must still be enforced when a merge is attempted.
 The JSON overlay adapter must pin its deterministic tree and commit; a
 pool baseline uses a run-local commit but still checks its exact additions
 and bytes. Neither adapter may change historical production files.
+
+Admission and completion reacquire the Atlas proof in separate fresh
+isolated Python interpreters so no native runtime-provider module can
+shadow the verifier. They require the exact PR-number workflow merge ref
+and Git workflow commit/blob. Protected boundaries recheck the trusted
+event/workflow/run environment, event bytes and merge/head/workflow
+identity. The completion proof must equal the admission proof, including
+the current-base witness. This does not replace strict freshness at the
+eventual GitHub merge or authorize an unqualified verifier.

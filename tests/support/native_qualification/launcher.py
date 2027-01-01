@@ -14,6 +14,10 @@ import unittest
 
 SHARED = "tests/support/native_qualification/"
 LAUNCHER = SHARED + "launcher.py"
+HANDOFF = SHARED + "candidate_handoff.py"
+ENV_KEYS = ("GITHUB_EVENT_NAME", "GITHUB_EVENT_PATH", "GITHUB_REPOSITORY", "GITHUB_SHA",
+            "GITHUB_WORKFLOW_SHA", "GITHUB_WORKFLOW_REF", "GITHUB_RUN_ID", "GITHUB_RUN_ATTEMPT",
+            "EXPECTED_HEAD", "EXPECTED_BASE", "EXPECTED_TARGET", "RUNNER_OS")
 
 
 class VerifierPolicy(NamedTuple):
@@ -41,15 +45,12 @@ class LaunchPolicy(NamedTuple):
     prefix: str
     verifier: VerifierPolicy | None = None
 
-
 def require(condition, detail):
     if not condition:
         raise ValueError(detail)
 
-
 def sha(data):
     return hashlib.sha256(data).hexdigest()
-
 
 def git(root, *args):
     return subprocess.check_output(
@@ -58,10 +59,8 @@ def git(root, *args):
         env={**os.environ, "GIT_NO_LAZY_FETCH": "1"},
     )
 
-
 def revision(root, spec):
     return git(root, "rev-parse", spec).decode().strip()
-
 
 def committed(root, head, path):
     entries = git(root, "ls-tree", "-rz", head, "--", path).split(b"\0")
@@ -71,7 +70,6 @@ def committed(root, head, path):
     require(mode == "100644" and kind == "blob" and actual == path
             and re.fullmatch(r"[0-9a-f]{40}", oid), "nonordinary launcher source")
     return git(root, "cat-file", "blob", oid)
-
 
 def event_identity(env, event, policy):
     require(env["GITHUB_EVENT_NAME"] == "pull_request", "wrong qualification event")
@@ -92,7 +90,6 @@ def event_identity(env, event, policy):
             "event_sha": env["GITHUB_SHA"], "workflow_sha": env["GITHUB_WORKFLOW_SHA"],
             "host": env["EXPECTED_TARGET"], "runner_os": env["RUNNER_OS"]}
 
-
 def verify_source_identity(candidate, identity, policy):
     head, base = identity["head"], identity["pr_base"]
     require(revision(candidate, "HEAD") == head, "candidate revision mismatch")
@@ -104,7 +101,6 @@ def verify_source_identity(candidate, identity, policy):
     require(git(candidate, "merge-base", policy.historical, base).decode().strip()
             == policy.historical, "provider base diverged from historical control")
     return revision(candidate, "HEAD^{tree}")
-
 
 def private_inventory(private, expected):
     directory = private.lstat()
@@ -127,7 +123,6 @@ def private_inventory(private, expected):
         snapshot[name] = (after.st_dev, after.st_ino, after.st_mode, after.st_nlink,
                           after.st_size, after.st_mtime_ns, after.st_ctime_ns)
     return snapshot
-
 
 def validate_policy(policy, launcher_sha, policy_sha):
     require(type(policy) is LaunchPolicy, "invalid launcher policy")
@@ -159,10 +154,9 @@ def validate_policy(policy, launcher_sha, policy_sha):
             and policy.adapter_module in names and policy.adapter_module not in policy.tests,
             "invalid private workload control roster")
     require(all(SHARED + name + ".py" in pins
-                for name in ("evidence", "inputs", "native", "receipts", "workload")),
+                for name in ("candidate_handoff", "evidence", "inputs", "native", "receipts", "workload")),
             "missing mandatory shared provider source")
     return pins
-
 
 def verify_adapter_inventory(candidate, head, policy, pins):
     entries = git(candidate, "ls-tree", "-rz", head, "--", policy.adapter_prefix).split(b"\0")
@@ -175,7 +169,6 @@ def verify_adapter_inventory(candidate, head, policy, pins):
             actual.add(name)
     require(actual == {name for name in pins if name.startswith(policy.adapter_prefix)},
             "adapter source inventory differs from exact policy")
-
 
 def stage(private, candidate, head, pins):
     expected = {}
@@ -190,7 +183,6 @@ def stage(private, candidate, head, pins):
     private_inventory(private, expected)
     return expected
 
-
 def verify_imports(private, names, loaded):
     for name in names:
         if name not in sys.modules:
@@ -203,14 +195,14 @@ def verify_imports(private, names, loaded):
                 "private module object changed: " + name)
         loaded[name] = module
 
-
 def verify_candidate_proof(proof, identity, tree, verifier, env, event_sha256):
     """Compare an Atlas verifier's proof to this run; do not parse Git parents twice."""
     require(type(proof) is dict and type(verifier) is VerifierPolicy,
             "missing trusted candidate proof")
     workflow_ref = env["GITHUB_WORKFLOW_REF"]
-    require(workflow_ref.startswith(identity["repository"] + "/" + verifier.workflow_path + "@"),
-            "workflow identity differs from declared qualifier")
+    require(workflow_ref == (identity["repository"] + "/" + verifier.workflow_path
+                             + "@refs/pull/" + str(identity["pr"]) + "/merge"),
+            "workflow identity differs from exact PR merge qualifier")
     expected = {
         "repository": identity["repository"], "pr": identity["pr"], "event": identity["event"],
         "run_id": identity["run_id"], "attempt": identity["attempt"],
@@ -229,6 +221,17 @@ def verify_candidate_proof(proof, identity, tree, verifier, env, event_sha256):
             and proof == expected, "trusted candidate proof does not bind exact event and source")
     return expected
 
+def verify_trusted_environment(env, captured):
+    require({key: env.get(key) for key in ENV_KEYS} == captured,
+            "qualification trusted environment changed")
+
+def verify_merge_identity(merge, identity, tree, verifier):
+    require(revision(merge, "HEAD") == identity["event_sha"]
+            and revision(merge, "HEAD^{tree}") == tree
+            and revision(merge, identity["workflow_sha"] + "^{commit}") == identity["workflow_sha"],
+            "event merge checkout, tree or workflow commit differs")
+    require(sha(committed(merge, identity["workflow_sha"], verifier.workflow_path))
+            == verifier.workflow_sha256, "workflow committed source differs from exact pin")
 
 def acquire_candidate_proof(policy, identity, tree, event_sha256):
     """Use a landed, privately pinned Atlas adapter; unbound policy is HOLD."""
@@ -257,11 +260,7 @@ def acquire_candidate_proof(policy, identity, tree, event_sha256):
     candidate = (Path.cwd() / "candidate").resolve(strict=True)
     merge = (Path.cwd() / "event-candidate").resolve(strict=True)
     require(len({candidate, merge, root}) == 3, "candidate/verifier checkout alias")
-    require(revision(merge, "HEAD") == identity["event_sha"]
-            and revision(merge, "HEAD^{tree}") == tree,
-            "event merge checkout or tree differs")
-    require(sha(committed(merge, identity["workflow_sha"], verifier.workflow_path))
-            == verifier.workflow_sha256, "workflow committed source differs from exact pin")
+    verify_merge_identity(merge, identity, tree, verifier)
     binding = {"verifier_commit": verifier.commit, "verifier_tree": verifier.tree,
                "verifier_source_sha256": pins}
     with tempfile.TemporaryDirectory(prefix="atlas-candidate-verifier-", dir=os.environ["RUNNER_TEMP"]) as temp:
@@ -280,13 +279,13 @@ def acquire_candidate_proof(policy, identity, tree, event_sha256):
             require(all(name in loaded for name in names)
                     and private_inventory(private, inventory) == snapshot,
                     "Atlas verifier source or import inventory drift")
+            verify_merge_identity(merge, identity, tree, verifier)
             return verify_candidate_proof(proof, identity, tree, verifier, os.environ, event_sha256)
         finally:
             sys.path.remove(str(private))
             for name, module in loaded.items():
                 if sys.modules.get(name) is module:
                     del sys.modules[name]
-
 
 def launch(policy, launcher_sha, policy_sha):
     require(sys.flags.isolated and sys.flags.no_site and sys.dont_write_bytecode,
@@ -301,12 +300,29 @@ def launch(policy, launcher_sha, policy_sha):
     candidate = (Path.cwd() / "candidate").resolve(strict=True)
     head = identity["head"]
     tree = verify_source_identity(candidate, identity, policy)
-    candidate_proof = acquire_candidate_proof(policy, identity, tree, sha(event_bytes))
+    require(type(policy.verifier) is VerifierPolicy, "Atlas candidate verifier is not qualified or pinned")
+    captured_env = {key: env[key] for key in ENV_KEYS}
     verify_adapter_inventory(candidate, head, policy, pins)
     for relative, digest in pins.items():
         if relative.startswith(SHARED):
             require(sha(committed(candidate, policy.provider_commit, relative)) == digest,
                     "candidate shared source differs from reviewed provider")
+    handoff = committed(candidate, head, HANDOFF)
+    require(sha(handoff) == pins[HANDOFF], "candidate handoff source differs")
+    namespace = {"__name__": "pinned_candidate_handoff"}
+    exec(compile(handoff, "pinned-candidate-handoff", "exec"), namespace)
+    raw = committed(candidate, head, LAUNCHER)
+    merge = (Path.cwd() / "event-candidate").resolve(strict=True)
+
+    proof_identity = dict(identity)
+
+    def proof_at_boundary():
+        verify_merge_identity(merge, identity, tree, policy.verifier)
+        proof = namespace["collect"](raw, launcher_sha, policy.verifier, proof_identity, tree, sha(event_bytes))
+        verify_merge_identity(merge, identity, tree, policy.verifier)
+        return verify_candidate_proof(proof, identity, tree, policy.verifier, env, sha(event_bytes))
+
+    candidate_proof = proof_at_boundary()
     identity.update(tree=tree, provider=policy.provider_commit,
                     provider_tree=policy.provider_tree, historical=policy.historical,
                     launcher_sha256=launcher_sha, policy_sha256=policy_sha, source_sha256=pins,
@@ -326,9 +342,11 @@ def launch(policy, launcher_sha, policy_sha):
             require(revision(candidate, "HEAD") == head
                     and revision(candidate, "HEAD^{tree}") == tree,
                     "candidate launch identity drift")
+            verify_trusted_environment(env, captured_env)
             with Path(env["GITHUB_EVENT_PATH"]).open("rb") as stream:
                 current = stream.read(len(event_bytes) + 1)
             require(current == event_bytes, "qualification event bytes changed")
+            verify_merge_identity(merge, identity, tree, policy.verifier)
             return True
 
         sys.path.insert(0, str(private))
@@ -351,6 +369,8 @@ def launch(policy, launcher_sha, policy_sha):
             adapter = importlib.import_module(policy.adapter_module)
             verify_launch()
             adapter.main(identity, verify_launch)
+            verify_launch()
+            require(proof_at_boundary() == candidate_proof, "live current-base admission changed")
             verify_launch()
         finally:
             sys.path.remove(str(private))
