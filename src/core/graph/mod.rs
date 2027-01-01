@@ -134,8 +134,13 @@ mod tests {
 
     #[test]
     fn test_graph_factory_memory() {
-        let graph = GraphFactory::create_memory_graph();
-        assert!(graph.is_ok());
+        let graph = GraphFactory::create_memory_graph().unwrap();
+        assert_eq!(graph.get_node(0).unwrap(), None);
+        assert_eq!(graph.get_edge(0).unwrap(), None);
+        assert!(graph
+            .find_nodes_by_property("name", &Value::Text("Alice".into()))
+            .unwrap()
+            .is_empty());
     }
 
     #[test]
@@ -196,15 +201,19 @@ mod tests {
         assert_eq!(alice_nodes[0], node1_id);
 
         // Find shortest path
-        let path = graph.find_shortest_path(node1_id, node3_id).unwrap();
-        assert!(path.is_some());
-        let path = path.unwrap();
-        assert_eq!(path, vec![node1_id, node2_id, node3_id]);
+        assert_eq!(
+            graph.find_shortest_path(node1_id, node3_id).unwrap(),
+            Some(vec![node1_id, node2_id, node3_id])
+        );
 
         // Test traversal
         let traversal_result =
             graph.traverse(node1_id, TraversalStrategy::BreadthFirst, Some(2)).unwrap();
-        assert!(traversal_result.len() >= 2); // Should include at least Alice and Bob
+        assert_eq!(traversal_result, vec![node1_id, node2_id, node3_id]);
+        assert_eq!(
+            graph.traverse(node1_id, TraversalStrategy::BreadthFirst, Some(1)).unwrap(),
+            vec![node1_id, node2_id]
+        );
 
         // Test GraphTransaction - transaction capabilities
         graph.begin_transaction().unwrap();
@@ -212,38 +221,44 @@ mod tests {
         // Add node in transaction
         let node4_data = GraphData::new("person".to_string())
             .with_property("name".to_string(), Value::Text("Diana".to_string()));
-        let node4_id = graph.add_node(node4_data).unwrap();
+        let node4_id = graph.add_node(node4_data.clone()).unwrap();
 
         // Commit transaction
         graph.commit_transaction().unwrap();
 
-        // Verify node was committed
-        assert!(graph.get_node(node4_id).unwrap().is_some());
+        // Verify exact committed value before staging contradictory changes.
+        assert_eq!(graph.get_node(node4_id).unwrap().unwrap().data, node4_data);
+        let committed_node = graph.get_node(node2_id).unwrap().unwrap();
 
-        // Test rollback
+        // Stage a new node/edge and deletion of a bridge in the committed chain.
         graph.begin_transaction().unwrap();
         let temp_node_data = GraphData::new("temp".to_string());
-        let _temp_node_id = graph.add_node(temp_node_data).unwrap();
+        let temp_node_id = graph.add_node(temp_node_data.clone()).unwrap();
+        let temp_edge_id =
+            graph.add_edge(node1_id, temp_node_id, Relationship::new("TEMP".into()), None).unwrap();
+        assert_eq!(graph.get_node(temp_node_id).unwrap().unwrap().data, temp_node_data);
+        assert_eq!(graph.get_edge(temp_edge_id).unwrap().unwrap().to_node, temp_node_id);
+        assert!(graph.remove_node(node2_id).unwrap());
+        assert_eq!(graph.get_node(node2_id).unwrap(), None);
+        assert_eq!(graph.find_shortest_path(node1_id, node3_id).unwrap(), None);
 
-        // Rollback transaction
+        // Rollback removes staged additions and restores deleted adjacency.
         graph.rollback_transaction().unwrap();
-
-        // Temp node should not exist after rollback
-        // Note: This behavior depends on the specific transaction implementation
-        // For in-memory store, the temp node might still exist in main storage
-        // but transaction changes should be discarded
+        assert_eq!(graph.get_node(temp_node_id).unwrap(), None);
+        assert_eq!(graph.get_edge(temp_edge_id).unwrap(), None);
+        assert_eq!(graph.get_node(node2_id).unwrap(), Some(committed_node));
+        assert_eq!(
+            graph.find_shortest_path(node1_id, node3_id).unwrap(),
+            Some(vec![node1_id, node2_id, node3_id])
+        );
+        assert_eq!(graph.get_node(node4_id).unwrap().unwrap().data, node4_data);
     }
 
     #[test]
     fn test_persistent_graph_store_comprehensive_capabilities() {
-        use std::env;
-
-        // Create a temporary file path
-        let temp_dir = env::temp_dir();
-        let storage_path = temp_dir.join("test_persistent_comprehensive.db");
-
-        // Clean up any existing file
-        let _ = std::fs::remove_file(&storage_path);
+        // Each process owns a separate path; no shared temporary filename.
+        let temp_dir = tempfile::tempdir().unwrap();
+        let storage_path = temp_dir.path().join("graph.db");
 
         // Test that create_persistent_graph returns full GraphStore capabilities
         let mut graph = GraphFactory::create_persistent_graph(&storage_path).unwrap();
@@ -272,28 +287,48 @@ mod tests {
         assert_eq!(alice_nodes.len(), 1);
         assert_eq!(alice_nodes[0], node1_id);
 
-        let path = graph.find_shortest_path(node1_id, node3_id).unwrap();
-        assert!(path.is_some());
-        let path = path.unwrap();
-        assert_eq!(path, vec![node1_id, node2_id, node3_id]);
+        assert_eq!(
+            graph.find_shortest_path(node1_id, node3_id).unwrap(),
+            Some(vec![node1_id, node2_id, node3_id])
+        );
 
         let traversal_result =
             graph.traverse(node1_id, TraversalStrategy::BreadthFirst, Some(2)).unwrap();
-        assert!(traversal_result.len() >= 2);
+        assert_eq!(traversal_result, vec![node1_id, node2_id, node3_id]);
 
         // Test GraphTransaction - transaction capabilities (now accessible!)
         graph.begin_transaction().unwrap();
 
         let node4_data = GraphData::new("person".to_string())
             .with_property("name".to_string(), Value::Text("Diana".to_string()));
-        let node4_id = graph.add_node(node4_data).unwrap();
+        let node4_id = graph.add_node(node4_data.clone()).unwrap();
 
         graph.commit_transaction().unwrap();
 
-        // Verify node was committed and persisted
-        assert!(graph.get_node(node4_id).unwrap().is_some());
+        // Read the committed snapshot through a separate store before the
+        // writer is dropped (its Drop implementation can also flush).
+        let reopened = GraphFactory::create_persistent_graph(&storage_path).unwrap();
+        assert_eq!(reopened.get_node(node4_id).unwrap().unwrap().data, node4_data);
+        assert_eq!(
+            reopened.find_shortest_path(node1_id, node3_id).unwrap(),
+            Some(vec![node1_id, node2_id, node3_id])
+        );
+        drop(reopened);
 
-        // Clean up
-        let _ = std::fs::remove_file(&storage_path);
+        // A rollback must not persist its transient node or destroy the bridge.
+        graph.begin_transaction().unwrap();
+        let rolled_back_id = graph.add_node(GraphData::new("temp".into())).unwrap();
+        assert!(graph.remove_node(node2_id).unwrap());
+        assert_eq!(graph.find_shortest_path(node1_id, node3_id).unwrap(), None);
+        graph.rollback_transaction().unwrap();
+        drop(graph);
+
+        let reopened = GraphFactory::create_persistent_graph(&storage_path).unwrap();
+        assert_eq!(reopened.get_node(rolled_back_id).unwrap(), None);
+        assert_eq!(reopened.get_node(node4_id).unwrap().unwrap().data, node4_data);
+        assert_eq!(
+            reopened.find_shortest_path(node1_id, node3_id).unwrap(),
+            Some(vec![node1_id, node2_id, node3_id])
+        );
     }
 }
