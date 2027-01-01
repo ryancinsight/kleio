@@ -60,14 +60,14 @@ jobs:
               raise SystemExit("checked out revision mismatch")
           prefix = "tests/support/native_qualification/"
           pins = {
-              "README.md": "f307f3c519dad076d5b55102b5daa93e796612d5ca18ecb4dab9a8bd711c94a1",
+              "README.md": "00b38e7b30771ca56acca2d2101a0652aa0bc1ae4f17167c596c16fef2fcf444",
               "evidence.py": "2134208f66fd02008df96ef0ccc9cf08b62d25254679d254729450f507fef2a5",
               "inputs.py": "e30524a1e7c816ad122295a42bb1ffb3a55c99a2cada4638d1c53081670c9700",
               "native.py": "d9246cb1e8e783f7f56fe70b18300da90dba5e78c87d16df06f672cd840d1008",
               "receipts.py": "c4281522ecd317785c714c94243dddea72abb755673af4c38d07c8918e3b328f",
               "test_inputs.py": "dceab3620ffa7e13492febd299029716bbaa94930b2678dc0216bb585a3bbabd",
-              "test_native.py": "d2116cf9c102cbc1414daed813c59a462745b4ae92314447648a59adc8cd57f8",
-              "test_receipts.py": "40658f01eef2040fba2e2af256bcfc05f53068310542bf7014d10fc681227def",
+              "test_native.py": "b2776f2faa9b1d60c32b4e95825fd75ae98ee371dd96ae2205525b8a95420227",
+              "test_receipts.py": "cd138f4790fe709c5b8b19d4590cd900a69c939a43feea26b6abf08011f94715",
           }
           entries = {}
           for entry in git("ls-tree", "-rz", expected, "--", prefix).split(b"\0"):

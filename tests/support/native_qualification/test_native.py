@@ -79,12 +79,22 @@ class Native(unittest.TestCase):
 
     def test_second_descriptor_cannot_accept_first_artifact(self):
         other = replace(POOL, target="json_join_cost_226", harness="tests/json_join_cost_226.rs",
-                        case="paired_join_cost", filtered=1)
+                        case="paired_join_cost", filtered=0)
         self.assertEqual(self.verify(log(good(other)), other)[1], good(other))
         with self.assertRaises(ValueError):
             self.verify(log(good()), other)
         with self.assertRaises(ValueError):
             self.verify(log(good(other)), POOL)
+        traversal = replace(POOL, target="json_structural_allocation",
+                            harness="tests/json_structural_allocation.rs",
+                            case="paired_json_traversal", filtered=1)
+        for test in (other, traversal):
+            out = (f"\nrunning 1 test\ntest {test.case} ... ok\n\n"
+                   "test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; "
+                   f"{test.filtered} filtered out; finished in 0.01s\n\n")
+            test.check_libtest(out)
+            with self.assertRaises(ValueError):
+                test.check_libtest(out.replace(f"{test.filtered} filtered", f"{test.filtered + 1} filtered"))
 
     def test_libtest_exact_filter(self):
         line = ("\nrunning 1 test\ntest " + POOL.case + " ... ok\n\n"

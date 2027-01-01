@@ -10,7 +10,7 @@ from receipts import ReceiptRoster, SourceBinding
 from test_native import POOL
 
 OTHER = replace(POOL, target="json_join_cost_226", harness="tests/json_join_cost_226.rs",
-                case="paired_join_cost", filtered=1)
+                case="paired_join_cost", filtered=0)
 ROLES = ("baseline", "candidate")
 TESTS = (POOL, OTHER)
 ORDER = tuple((role, test.target) for role in ROLES for test in TESTS)

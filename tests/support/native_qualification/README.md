@@ -40,8 +40,8 @@ Future incremental wiring order:
    command, selected libtest envelope, all original raw/paired runtime and
    allocation rules and mandatory warm postflight. Requalify all native hosts.
 3. Independently wire #229 with two descriptors and two exact target receipts
-   per role: JSON join cost (paired_join_cost, one other test) and JSON structural
-   allocation (paired_json_traversal, two other tests). Preserve existing
+   per role: JSON join cost (paired_join_cost, zero filtered tests) and JSON structural
+   allocation (paired_json_traversal, one filtered test). Preserve existing
    vendor and allocation controls. Use 16 process captures, 400 timing rows,
    112 distinct probes, exact scenario/role/sequence and rational gates.
 4. Only then use the shared provider in phase-only diagnostic launch. Never
