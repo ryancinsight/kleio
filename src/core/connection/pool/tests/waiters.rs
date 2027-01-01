@@ -1,8 +1,12 @@
 use super::*;
 
+// This library-test binary forbids unsafe code. Use the same Mnemosyne
+// allocator provider as the integration-test harness without importing its
+// integration-only raw realloc self-test.
 #[cfg(target_vendor = "apple")]
-#[path = "../../../../../tests/support/thread_alloc.rs"]
-mod thread_alloc;
+#[global_allocator]
+static ALLOCATOR: mnemosyne::counting::AttemptAllocator<std::alloc::System> =
+    mnemosyne::counting::AttemptAllocator::new(std::alloc::System);
 
 #[cfg(target_vendor = "apple")]
 #[test]
@@ -16,7 +20,7 @@ fn first_actual_condition_wait_uses_constructor_owned_storage() {
     thread::scope(|scope| {
         let waiter = scope.spawn(|| {
             let started = Instant::now();
-            thread_alloc::measure(|| {
+            mnemosyne::counting::measure_attempts(|| {
                 pool.checkout_with_elapsed(started, || {
                     // The observation runs under metadata, before entering
                     // the first wait. A release flag avoids allocating a channel.
@@ -41,7 +45,12 @@ fn first_actual_condition_wait_uses_constructor_owned_storage() {
         let (result, measured) = waiter.join().unwrap();
         let lease = result.unwrap();
         assert_eq!(lease.as_ref().unwrap().connection_id(), id);
-        assert_eq!(measured, (0, 0), "first condition wait allocated after construction");
+        let measured = measured.expect("allocation request total overflowed usize");
+        assert_eq!(
+            (measured.operations(), measured.requested_bytes),
+            (0, 0),
+            "first condition wait allocated after construction"
+        );
         drop(lease);
     });
     let state = pool.inner.lock().unwrap();
