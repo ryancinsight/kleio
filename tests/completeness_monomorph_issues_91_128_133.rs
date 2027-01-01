@@ -129,6 +129,51 @@ fn issue_133_below_i64_min_is_rejected_not_wrapped() {
     assert!(tx.execute("INSERT INTO t VALUES (1, -9223372036854775809)").is_err());
 }
 
+#[test]
+fn issue_133_i64_min_postfix_casts_leading_zeros_and_signed_floats() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut v4 = Connection::open_sql_transactional(dir.path().join("v4_expr")).unwrap();
+
+    // Postfix cast (`::`) binds tighter than unary `-` in SQL:
+    // `-9223372036854775808::DECIMAL` must NOT fail with a parse error.
+    let cast_dec = data_rows(v4.query("SELECT -9223372036854775808::DECIMAL").unwrap());
+    assert_eq!(
+        cast_dec,
+        vec![vec![Value::Decimal(
+            kleio::core::common::types::Decimal::parse_literal("-9223372036854775808").unwrap()
+        )]]
+    );
+    let cast_float = data_rows(v4.query("SELECT -9223372036854775808::FLOAT").unwrap());
+    assert_eq!(cast_float, vec![vec![Value::Float(-9_223_372_036_854_775_808.0)]]);
+    let paren_cast_text = data_rows(v4.query("SELECT (-9223372036854775808)::TEXT").unwrap());
+    assert_eq!(paren_cast_text, vec![vec![Value::Text("-9223372036854775808".into())]]);
+    let leading_zero = data_rows(v4.query("SELECT -09223372036854775808").unwrap());
+    assert_eq!(leading_zero, vec![vec![Value::Integer(i64::MIN)]]);
+
+    // Unary `+`, `+.5`, `-.5`, and `-0.0` in legacy and v4 SQL.
+    let mut legacy = Connection::open_in_memory().unwrap();
+    legacy.execute("CREATE TABLE nums (id INTEGER PRIMARY KEY, f FLOAT)").unwrap();
+    legacy.execute("INSERT INTO nums VALUES (+1, +.5)").unwrap();
+    legacy.execute("INSERT INTO nums VALUES (-2, -.5)").unwrap();
+    legacy.execute("INSERT INTO nums VALUES (3, -0.0)").unwrap();
+    assert_eq!(
+        data_rows(legacy.query("SELECT f FROM nums WHERE id = +1").unwrap()),
+        vec![vec![Value::Float(0.5)]]
+    );
+    assert_eq!(
+        data_rows(legacy.query("SELECT id FROM nums WHERE f = -.5").unwrap()),
+        vec![vec![Value::Integer(-2)]]
+    );
+    assert_eq!(
+        data_rows(v4.query("SELECT -.5, +.5, .5e2").unwrap()),
+        vec![vec![
+            Value::Decimal(kleio::core::common::types::Decimal::parse_literal("-0.5").unwrap()),
+            Value::Decimal(kleio::core::common::types::Decimal::parse_literal("0.5").unwrap()),
+            Value::Float(50.0),
+        ]]
+    );
+}
+
 // ============================================================================
 // Issue #128: FLOAT NaN/Infinity storage round-trip & integer/float comparisons
 // ============================================================================
@@ -389,6 +434,21 @@ fn issue_91_malformed_direct_predicates_rejected_before_tx_and_wal() {
                 },
             )))),
         ),
+        SqlConditionTree::InList {
+            column: "val".into(),
+            values: vec![ConditionValue::Literal(DataType::Map(kleio::core::types::JsonSafeMap(
+                std::collections::HashMap::new(),
+            )))],
+            negated: false,
+        },
+        SqlConditionTree::Between {
+            column: "val".into(),
+            low: ConditionValue::Literal(DataType::Integer(1)),
+            high: ConditionValue::Literal(DataType::Map(kleio::core::types::JsonSafeMap(
+                std::collections::HashMap::new(),
+            ))),
+            negated: false,
+        },
     ];
 
     let physical_wal_path = db_path.with_extension("db.wal");
@@ -544,6 +604,37 @@ fn monomorphized_vector_tx_manager_and_rag_stack() {
         // Real average weight = (0.9 + 0.5)/2 = 0.7; length penalty = 1/sqrt(2)
         let expected_score = 0.7 / 2.0_f64.sqrt();
         assert!((paths[0].score - expected_score).abs() < 1e-6);
+
+        // Fully monomorphized GraphRAGEngineImpl<SemanticEmbedder, InMemoryGraphStore>
+        // over a pre-populated store (and reused across clear()) must adopt real store NodeIds.
+        let mut pre_store = InMemoryGraphStore::new();
+        use kleio::core::graph::{GraphData, GraphOperations};
+        let pre_existing_id = pre_store.add_node(GraphData::new("seed".into())).unwrap();
+        let mut mono_graph: GraphRAGEngineImpl<SemanticEmbedder, InMemoryGraphStore> =
+            GraphRAGEngineImpl::with_store_and_embedder(
+                Arc::new(Mutex::new(pre_store)),
+                embedder.clone(),
+                GraphRAGConfig::default(),
+            );
+        let m1 =
+            mono_graph.add_document(&Document::new("m1".into(), "first".into())).await.unwrap();
+        let m2 =
+            mono_graph.add_document(&Document::new("m2".into(), "second".into())).await.unwrap();
+        assert!(m1 > pre_existing_id);
+        assert!(m2 > m1);
+        mono_graph.add_relationship(m1, m2, "NEXT", 0.8).await.unwrap();
+        let m_paths = mono_graph.get_reasoning_paths(m1, m2, 2).await.unwrap();
+        assert_eq!(m_paths.len(), 1);
+        assert!(m_paths[0].description.contains("first --[NEXT]--> second"));
+
+        mono_graph.clear().await.unwrap();
+        let m3 =
+            mono_graph.add_document(&Document::new("m3".into(), "third".into())).await.unwrap();
+        let m4 =
+            mono_graph.add_document(&Document::new("m4".into(), "fourth".into())).await.unwrap();
+        assert!(m3 > m2);
+        mono_graph.add_relationship(m3, m4, "AFTER_CLEAR", 0.6).await.unwrap();
+        assert_eq!(mono_graph.get_reasoning_paths(m3, m4, 2).await.unwrap().len(), 1);
 
         let top_graph = graph_engine
             .query(&GraphRAGContext {

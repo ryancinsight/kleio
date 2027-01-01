@@ -48,6 +48,8 @@ pub trait GraphStorage: Send + Sync {
 /// Graph store trait combining storage and operations
 pub trait GraphStore: GraphOperations + GraphQuery + GraphTransaction + Send + Sync {}
 
+impl<T: GraphStore + ?Sized> GraphStore for Box<T> {}
+
 /// In-memory graph storage implementation (KISS principle - keep it simple)
 #[derive(Debug)]
 pub struct InMemoryGraphStore {

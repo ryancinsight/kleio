@@ -83,7 +83,7 @@ pub struct OrderedFloat(pub f64);
 
 impl Serialize for OrderedFloat {
     fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        if self.0.is_finite() {
+        if !serializer.is_human_readable() || self.0.is_finite() {
             serializer.serialize_f64(self.0)
         } else if self.0.is_nan() {
             serializer.serialize_str("NaN")
@@ -97,6 +97,10 @@ impl Serialize for OrderedFloat {
 
 impl<'de> Deserialize<'de> for OrderedFloat {
     fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        if !deserializer.is_human_readable() {
+            return f64::deserialize(deserializer).map(OrderedFloat);
+        }
+
         struct OrderedFloatVisitor;
 
         impl serde::de::Visitor<'_> for OrderedFloatVisitor {
@@ -104,6 +108,10 @@ impl<'de> Deserialize<'de> for OrderedFloat {
 
             fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
                 formatter.write_str("a finite f64 or \"NaN\"/\"Infinity\"/\"-Infinity\"")
+            }
+
+            fn visit_f32<E: serde::de::Error>(self, v: f32) -> Result<Self::Value, E> {
+                Ok(OrderedFloat(f64::from(v)))
             }
 
             fn visit_f64<E: serde::de::Error>(self, v: f64) -> Result<Self::Value, E> {
@@ -1206,5 +1214,206 @@ mod ordered_float_tests {
         let mut values = [3.0, f64::NAN, 1.0, f64::NAN, 2.0].map(OrderedFloat);
         values.sort();
         assert_eq!(values, [1.0, 2.0, 3.0, f64::NAN, f64::NAN].map(OrderedFloat));
+    }
+
+    #[test]
+    fn ordered_float_serde_supports_human_readable_and_binary_formats() {
+        use serde::de::{self, Deserialize, Deserializer, Visitor};
+        use serde::ser::{self, Serialize, Serializer};
+
+        // Human-readable JSON round-trip (finite as numbers, non-finite as canonical strings).
+        for value in [0.0, -0.0, 1.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let encoded = serde_json::to_string(&OrderedFloat(value)).unwrap();
+            let decoded: OrderedFloat = serde_json::from_str(&encoded).unwrap();
+            assert_eq!(decoded, OrderedFloat(value));
+            if value.is_finite() {
+                assert!(!encoded.starts_with('"'), "finite float must stay JSON number: {encoded}");
+            }
+        }
+        assert_eq!(serde_json::from_str::<OrderedFloat>("42").unwrap(), OrderedFloat(42.0));
+        assert_eq!(serde_json::from_str::<OrderedFloat>("-7").unwrap(), OrderedFloat(-7.0));
+
+        // Minimal non-human-readable binary serializer/deserializer that rejects
+        // `serialize_str` and `deserialize_any`, matching bincode/postcard constraints.
+        struct RawF64Ser;
+        #[derive(Debug)]
+        struct RawErr(String);
+        impl std::fmt::Display for RawErr {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+        impl std::error::Error for RawErr {}
+        impl ser::Error for RawErr {
+            fn custom<T: std::fmt::Display>(msg: T) -> Self {
+                Self(msg.to_string())
+            }
+        }
+        impl de::Error for RawErr {
+            fn custom<T: std::fmt::Display>(msg: T) -> Self {
+                Self(msg.to_string())
+            }
+        }
+
+        impl Serializer for RawF64Ser {
+            type Ok = [u8; 8];
+            type Error = RawErr;
+            type SerializeSeq = ser::Impossible<[u8; 8], RawErr>;
+            type SerializeTuple = ser::Impossible<[u8; 8], RawErr>;
+            type SerializeTupleStruct = ser::Impossible<[u8; 8], RawErr>;
+            type SerializeTupleVariant = ser::Impossible<[u8; 8], RawErr>;
+            type SerializeMap = ser::Impossible<[u8; 8], RawErr>;
+            type SerializeStruct = ser::Impossible<[u8; 8], RawErr>;
+            type SerializeStructVariant = ser::Impossible<[u8; 8], RawErr>;
+
+            fn is_human_readable(&self) -> bool {
+                false
+            }
+            fn serialize_f64(self, v: f64) -> Result<Self::Ok, Self::Error> {
+                Ok(v.to_le_bytes())
+            }
+            fn serialize_bool(self, _: bool) -> Result<Self::Ok, Self::Error> {
+                Err(RawErr("unexpected".into()))
+            }
+            fn serialize_i8(self, _: i8) -> Result<Self::Ok, Self::Error> {
+                Err(RawErr("unexpected".into()))
+            }
+            fn serialize_i16(self, _: i16) -> Result<Self::Ok, Self::Error> {
+                Err(RawErr("unexpected".into()))
+            }
+            fn serialize_i32(self, _: i32) -> Result<Self::Ok, Self::Error> {
+                Err(RawErr("unexpected".into()))
+            }
+            fn serialize_i64(self, _: i64) -> Result<Self::Ok, Self::Error> {
+                Err(RawErr("unexpected".into()))
+            }
+            fn serialize_u8(self, _: u8) -> Result<Self::Ok, Self::Error> {
+                Err(RawErr("unexpected".into()))
+            }
+            fn serialize_u16(self, _: u16) -> Result<Self::Ok, Self::Error> {
+                Err(RawErr("unexpected".into()))
+            }
+            fn serialize_u32(self, _: u32) -> Result<Self::Ok, Self::Error> {
+                Err(RawErr("unexpected".into()))
+            }
+            fn serialize_u64(self, _: u64) -> Result<Self::Ok, Self::Error> {
+                Err(RawErr("unexpected".into()))
+            }
+            fn serialize_f32(self, _: f32) -> Result<Self::Ok, Self::Error> {
+                Err(RawErr("unexpected".into()))
+            }
+            fn serialize_char(self, _: char) -> Result<Self::Ok, Self::Error> {
+                Err(RawErr("unexpected".into()))
+            }
+            fn serialize_str(self, _: &str) -> Result<Self::Ok, Self::Error> {
+                Err(RawErr("binary serializer forbids str".into()))
+            }
+            fn serialize_bytes(self, _: &[u8]) -> Result<Self::Ok, Self::Error> {
+                Err(RawErr("unexpected".into()))
+            }
+            fn serialize_none(self) -> Result<Self::Ok, Self::Error> {
+                Err(RawErr("unexpected".into()))
+            }
+            fn serialize_some<T: ?Sized + Serialize>(self, _: &T) -> Result<Self::Ok, Self::Error> {
+                Err(RawErr("unexpected".into()))
+            }
+            fn serialize_unit(self) -> Result<Self::Ok, Self::Error> {
+                Err(RawErr("unexpected".into()))
+            }
+            fn serialize_unit_struct(self, _: &'static str) -> Result<Self::Ok, Self::Error> {
+                Err(RawErr("unexpected".into()))
+            }
+            fn serialize_unit_variant(
+                self,
+                _: &'static str,
+                _: u32,
+                _: &'static str,
+            ) -> Result<Self::Ok, Self::Error> {
+                Err(RawErr("unexpected".into()))
+            }
+            fn serialize_newtype_struct<T: ?Sized + Serialize>(
+                self,
+                _: &'static str,
+                _: &T,
+            ) -> Result<Self::Ok, Self::Error> {
+                Err(RawErr("unexpected".into()))
+            }
+            fn serialize_newtype_variant<T: ?Sized + Serialize>(
+                self,
+                _: &'static str,
+                _: u32,
+                _: &'static str,
+                _: &T,
+            ) -> Result<Self::Ok, Self::Error> {
+                Err(RawErr("unexpected".into()))
+            }
+            fn serialize_seq(self, _: Option<usize>) -> Result<Self::SerializeSeq, Self::Error> {
+                Err(RawErr("unexpected".into()))
+            }
+            fn serialize_tuple(self, _: usize) -> Result<Self::SerializeTuple, Self::Error> {
+                Err(RawErr("unexpected".into()))
+            }
+            fn serialize_tuple_struct(
+                self,
+                _: &'static str,
+                _: usize,
+            ) -> Result<Self::SerializeTupleStruct, Self::Error> {
+                Err(RawErr("unexpected".into()))
+            }
+            fn serialize_tuple_variant(
+                self,
+                _: &'static str,
+                _: u32,
+                _: &'static str,
+                _: usize,
+            ) -> Result<Self::SerializeTupleVariant, Self::Error> {
+                Err(RawErr("unexpected".into()))
+            }
+            fn serialize_map(self, _: Option<usize>) -> Result<Self::SerializeMap, Self::Error> {
+                Err(RawErr("unexpected".into()))
+            }
+            fn serialize_struct(
+                self,
+                _: &'static str,
+                _: usize,
+            ) -> Result<Self::SerializeStruct, Self::Error> {
+                Err(RawErr("unexpected".into()))
+            }
+            fn serialize_struct_variant(
+                self,
+                _: &'static str,
+                _: u32,
+                _: &'static str,
+                _: usize,
+            ) -> Result<Self::SerializeStructVariant, Self::Error> {
+                Err(RawErr("unexpected".into()))
+            }
+        }
+
+        struct RawF64De([u8; 8]);
+        impl<'de> Deserializer<'de> for RawF64De {
+            type Error = RawErr;
+            fn is_human_readable(&self) -> bool {
+                false
+            }
+            fn deserialize_f64<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, Self::Error> {
+                visitor.visit_f64(f64::from_le_bytes(self.0))
+            }
+            fn deserialize_any<V: Visitor<'de>>(self, _: V) -> Result<V::Value, Self::Error> {
+                Err(RawErr("deserialize_any is not supported by binary format".into()))
+            }
+            serde::forward_to_deserialize_any! {
+                bool i8 i16 i32 i64 i128 u8 u16 u32 u64 u128 f32 char str string
+                bytes byte_buf option unit unit_struct newtype_struct seq tuple
+                tuple_struct map struct enum identifier ignored_any
+            }
+        }
+
+        for value in [0.0, -0.0, 1.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+            let bytes = OrderedFloat(value).serialize(RawF64Ser).unwrap();
+            let decoded = OrderedFloat::deserialize(RawF64De(bytes)).unwrap();
+            assert_eq!(decoded, OrderedFloat(value));
+            assert_eq!(decoded.0.is_nan(), value.is_nan());
+        }
     }
 }

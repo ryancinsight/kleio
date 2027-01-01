@@ -134,38 +134,62 @@ pub enum Command {
 }
 
 impl SqlConditionTree {
+    fn validate_value(value: &ConditionValue) -> Result<(), crate::core::common::OxidbError> {
+        if matches!(value, ConditionValue::Literal(DataType::Map(_))) {
+            return Err(crate::core::common::OxidbError::NotImplemented {
+                feature: "Cannot convert Map DataType to AstLiteralValue for SQL conditions"
+                    .to_string(),
+            });
+        }
+        Ok(())
+    }
+
     /// Validate predicate operator and NULL-test operand shapes up front so
     /// malformed direct commands fail before starting transactions or scanning
     /// empty tables.
     pub(crate) fn validate_shape(&self) -> Result<(), crate::core::common::OxidbError> {
         match self {
-            Self::Comparison(cond) => match cond.operator.as_str() {
-                "IS NULL" | "IS NOT NULL" => {
-                    if !matches!(cond.value, ConditionValue::Literal(DataType::Null)) {
-                        return Err(crate::core::common::OxidbError::InvalidInput {
-                            message: format!(
-                                "{} predicate requires a literal NULL operand",
-                                cond.operator
-                            ),
-                        });
+            Self::Comparison(cond) => {
+                Self::validate_value(&cond.value)?;
+                match cond.operator.as_str() {
+                    "IS NULL" | "IS NOT NULL" => {
+                        if !matches!(cond.value, ConditionValue::Literal(DataType::Null)) {
+                            return Err(crate::core::common::OxidbError::InvalidInput {
+                                message: format!(
+                                    "{} predicate requires a literal NULL operand",
+                                    cond.operator
+                                ),
+                            });
+                        }
+                        Ok(())
                     }
-                    Ok(())
+                    "=" | "!=" | "<>" | "<" | ">" | "<=" | ">=" | "<=>" => Ok(()),
+                    other => Err(crate::core::common::OxidbError::NotImplemented {
+                        feature: format!("Operator '{other}' not implemented in CompareOp."),
+                    }),
                 }
-                "=" | "!=" | "<>" | "<" | ">" | "<=" | ">=" | "<=>" => Ok(()),
-                other => Err(crate::core::common::OxidbError::NotImplemented {
-                    feature: format!("Operator '{other}' not implemented in CompareOp."),
-                }),
-            },
+            }
             Self::And(left, right) | Self::Or(left, right) => {
                 left.validate_shape()?;
                 right.validate_shape()
             }
             Self::Not(inner) => inner.validate_shape(),
-            Self::InList { .. }
-            | Self::Between { .. }
-            | Self::Like { .. }
-            | Self::IsDistinctFrom { .. }
-            | Self::BooleanLiteral(_) => Ok(()),
+            Self::InList { values, .. } => {
+                for value in values {
+                    Self::validate_value(value)?;
+                }
+                Ok(())
+            }
+            Self::Between { low, high, .. } => {
+                Self::validate_value(low)?;
+                Self::validate_value(high)
+            }
+            Self::Like { pattern, .. } => Self::validate_value(pattern),
+            Self::IsDistinctFrom { left, right, .. } => {
+                Self::validate_value(left)?;
+                Self::validate_value(right)
+            }
+            Self::BooleanLiteral(_) => Ok(()),
         }
     }
 }

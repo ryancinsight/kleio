@@ -222,9 +222,17 @@ impl<E: EmbeddingModel + Send + Sync, R: Retriever + ?Sized, G: GraphRAGEngine +
             );
         }
 
-        // Index graph document content by NodeId once so related-entity resolution is O(1).
+        // Index graph document content and first matching reasoning path by NodeId once
+        // so both path and related-entity lookups are O(1).
         let node_contents: HashMap<_, &str> =
             graph_result.documents.iter().map(|n| (n.id, n.content.as_str())).collect();
+        let mut first_path_by_node: HashMap<_, &crate::core::rag::graphrag::ReasoningPath> =
+            HashMap::new();
+        for path in &graph_result.reasoning_paths {
+            for &nid in &path.nodes {
+                first_path_by_node.entry(nid).or_insert(path);
+            }
+        }
 
         // Process graph results - convert KnowledgeNode to Document
         for (idx, node) in graph_result.documents.iter().enumerate() {
@@ -234,8 +242,7 @@ impl<E: EmbeddingModel + Send + Sync, R: Retriever + ?Sized, G: GraphRAGEngine +
                 .embedding
                 .as_ref()
                 .map(|e| Self::calculate_slice_similarity(query_embedding, e.as_slice()));
-            let matching_path =
-                graph_result.reasoning_paths.iter().find(|p| p.nodes.contains(&node.id));
+            let matching_path = first_path_by_node.get(&node.id).copied();
             let graph_path =
                 matching_path.map(|p| p.nodes.iter().map(ToString::to_string).collect());
             let related_entities = matching_path

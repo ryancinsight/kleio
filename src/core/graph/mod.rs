@@ -109,6 +109,95 @@ pub trait GraphTransaction {
     fn rollback_transaction(&mut self) -> Result<(), OxidbError>;
 }
 
+impl<T: GraphOperations + ?Sized> GraphOperations for Box<T> {
+    fn add_node(&mut self, data: GraphData) -> Result<NodeId, OxidbError> {
+        (**self).add_node(data)
+    }
+
+    fn add_edge(
+        &mut self,
+        from: NodeId,
+        to: NodeId,
+        relationship: Relationship,
+        data: Option<GraphData>,
+    ) -> Result<EdgeId, OxidbError> {
+        (**self).add_edge(from, to, relationship, data)
+    }
+
+    fn get_node(&self, node_id: NodeId) -> Result<Option<Node>, OxidbError> {
+        (**self).get_node(node_id)
+    }
+
+    fn get_edge(&self, edge_id: EdgeId) -> Result<Option<Edge>, OxidbError> {
+        (**self).get_edge(edge_id)
+    }
+
+    fn remove_node(&mut self, node_id: NodeId) -> Result<bool, OxidbError> {
+        (**self).remove_node(node_id)
+    }
+
+    fn remove_edge(&mut self, edge_id: EdgeId) -> Result<bool, OxidbError> {
+        (**self).remove_edge(edge_id)
+    }
+
+    fn get_neighbors(
+        &self,
+        node_id: NodeId,
+        direction: TraversalDirection,
+    ) -> Result<Vec<NodeId>, OxidbError> {
+        (**self).get_neighbors(node_id, direction)
+    }
+}
+
+impl<T: GraphQuery + ?Sized> GraphQuery for Box<T> {
+    fn find_nodes_by_property(
+        &self,
+        property: &str,
+        value: &Value,
+    ) -> Result<Vec<NodeId>, OxidbError> {
+        (**self).find_nodes_by_property(property, value)
+    }
+
+    fn find_shortest_path(
+        &self,
+        from: NodeId,
+        to: NodeId,
+    ) -> Result<Option<Vec<NodeId>>, OxidbError> {
+        (**self).find_shortest_path(from, to)
+    }
+
+    fn traverse(
+        &self,
+        start: NodeId,
+        strategy: TraversalStrategy,
+        max_depth: Option<usize>,
+    ) -> Result<Vec<NodeId>, OxidbError> {
+        (**self).traverse(start, strategy, max_depth)
+    }
+
+    fn count_nodes_with_relationship(
+        &self,
+        relationship: &Relationship,
+        direction: TraversalDirection,
+    ) -> Result<usize, OxidbError> {
+        (**self).count_nodes_with_relationship(relationship, direction)
+    }
+}
+
+impl<T: GraphTransaction + ?Sized> GraphTransaction for Box<T> {
+    fn begin_transaction(&mut self) -> Result<(), OxidbError> {
+        (**self).begin_transaction()
+    }
+
+    fn commit_transaction(&mut self) -> Result<(), OxidbError> {
+        (**self).commit_transaction()
+    }
+
+    fn rollback_transaction(&mut self) -> Result<(), OxidbError> {
+        (**self).rollback_transaction()
+    }
+}
+
 /// Factory for creating graph instances following the Factory pattern
 pub struct GraphFactory;
 

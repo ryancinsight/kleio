@@ -9,7 +9,6 @@ use crate::core::common::OxidbError;
 use crate::core::graph::{EdgeId, GraphStore, NodeId};
 use async_trait::async_trait;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 fn cmp_score_desc(a: f64, b: f64) -> std::cmp::Ordering {
@@ -59,22 +58,22 @@ pub trait GraphRAGEngine: Send + Sync {
 
 /// Implementation of the GraphRAG engine.
 ///
-/// Defaults to `dyn EmbeddingModel + Send + Sync` for backwards compatibility
-/// while allowing concrete embedders to monomorphize via
-/// [`GraphRAGEngineImpl::with_embedder`].
+/// Defaults `E` to `dyn EmbeddingModel + Send + Sync` and `G` to `Box<dyn GraphStore>`
+/// for backwards compatibility while allowing concrete embedders and graph stores to
+/// monomorphize via [`GraphRAGEngineImpl::with_embedder`] and
+/// [`GraphRAGEngineImpl::with_store_and_embedder`].
 pub struct GraphRAGEngineImpl<
     E: crate::core::rag::embedder::EmbeddingModel + Send + Sync + ?Sized = dyn crate::core::rag::embedder::EmbeddingModel
         + Send
         + Sync,
+    G: GraphStore = Box<dyn GraphStore>,
 > {
-    graph_store: Arc<Mutex<Box<dyn GraphStore>>>,
+    graph_store: Arc<Mutex<G>>,
     embedder: Arc<E>,
     #[allow(dead_code)]
     config: GraphRAGConfig,
     entities: HashMap<NodeId, KnowledgeNode>,
     relationships: HashMap<(NodeId, NodeId), KnowledgeEdge>,
-    /// Atomic counter for generating unique node IDs
-    next_node_id: Arc<AtomicU64>,
 }
 
 impl GraphRAGEngineImpl {
@@ -84,14 +83,29 @@ impl GraphRAGEngineImpl {
         embedder: Arc<dyn crate::core::rag::embedder::EmbeddingModel + Send + Sync>,
         config: GraphRAGConfig,
     ) -> Self {
-        Self::with_embedder(graph_store, embedder, config)
+        Self::with_store_and_embedder(graph_store, embedder, config)
     }
 }
 
-impl<E: crate::core::rag::embedder::EmbeddingModel + Send + Sync + ?Sized> GraphRAGEngineImpl<E> {
+impl<E: crate::core::rag::embedder::EmbeddingModel + Send + Sync + ?Sized>
+    GraphRAGEngineImpl<E, Box<dyn GraphStore>>
+{
     /// Create a new GraphRAG engine monomorphized over a concrete or dynamic embedder.
     pub fn with_embedder(
         graph_store: Arc<Mutex<Box<dyn GraphStore>>>,
+        embedder: Arc<E>,
+        config: GraphRAGConfig,
+    ) -> Self {
+        Self::with_store_and_embedder(graph_store, embedder, config)
+    }
+}
+
+impl<E: crate::core::rag::embedder::EmbeddingModel + Send + Sync + ?Sized, G: GraphStore>
+    GraphRAGEngineImpl<E, G>
+{
+    /// Create a new GraphRAG engine monomorphized over both a concrete graph store and embedder.
+    pub fn with_store_and_embedder(
+        graph_store: Arc<Mutex<G>>,
         embedder: Arc<E>,
         config: GraphRAGConfig,
     ) -> Self {
@@ -101,19 +115,13 @@ impl<E: crate::core::rag::embedder::EmbeddingModel + Send + Sync + ?Sized> Graph
             config,
             entities: HashMap::new(),
             relationships: HashMap::new(),
-            next_node_id: Arc::new(AtomicU64::new(1)), // Start from 1 to avoid 0 as a special value
         }
-    }
-
-    /// Generate a unique node ID using atomic counter
-    fn generate_node_id(&self) -> NodeId {
-        self.next_node_id.fetch_add(1, Ordering::SeqCst)
     }
 }
 
 #[async_trait]
-impl<E: crate::core::rag::embedder::EmbeddingModel + Send + Sync + ?Sized> GraphRAGEngine
-    for GraphRAGEngineImpl<E>
+impl<E: crate::core::rag::embedder::EmbeddingModel + Send + Sync + ?Sized, G: GraphStore>
+    GraphRAGEngine for GraphRAGEngineImpl<E, G>
 {
     async fn query(&self, context: &GraphRAGContext) -> Result<GraphRAGResult, OxidbError> {
         if context.max_results == 0 {
@@ -183,8 +191,17 @@ impl<E: crate::core::rag::embedder::EmbeddingModel + Send + Sync + ?Sized> Graph
         // Generate embedding for the document
         let embedding = self.embedder.embed(&document.content).await?;
 
-        // Generate a unique node ID using atomic counter
-        let node_id = self.generate_node_id();
+        // Add to graph store first and adopt its assigned NodeId so local entity
+        // IDs never diverge from the backing store (even if pre-populated or cleared).
+        let metadata = document.metadata.clone().unwrap_or_default();
+        let graph_data = crate::core::graph::GraphData::new("document".to_string())
+            .with_properties(metadata.clone());
+        let node_id = {
+            let mut graph_store = self.graph_store.lock().map_err(|_| {
+                OxidbError::Internal("Failed to acquire graph_store lock".to_string())
+            })?;
+            graph_store.add_node(graph_data)?
+        };
 
         // Create knowledge node from document
         let knowledge_node = KnowledgeNode {
@@ -192,20 +209,11 @@ impl<E: crate::core::rag::embedder::EmbeddingModel + Send + Sync + ?Sized> Graph
             node_type: "document".to_string(),
             content: document.content.clone(),
             embedding: Some(embedding),
-            metadata: document.metadata.clone().unwrap_or_default(),
+            metadata,
         };
 
         // Store in local cache
         self.entities.insert(node_id, knowledge_node);
-
-        // Add to graph store
-        let graph_data = crate::core::graph::GraphData::new("document".to_string())
-            .with_properties(document.metadata.clone().unwrap_or_default());
-        let mut graph_store = self
-            .graph_store
-            .lock()
-            .map_err(|_| OxidbError::Internal("Failed to acquire graph_store lock".to_string()))?;
-        graph_store.add_node(graph_data)?;
 
         Ok(node_id)
     }
@@ -278,6 +286,17 @@ impl<E: crate::core::rag::embedder::EmbeddingModel + Send + Sync + ?Sized> Graph
             }]);
         }
 
+        // Build an undirected adjacency index once in O(|E|) so BFS runs in O(|V| + |E|)
+        // instead of scanning every relationship for every expanded node.
+        let mut adjacency: HashMap<NodeId, Vec<(NodeId, EdgeId)>> =
+            HashMap::with_capacity(self.entities.len().min(self.relationships.len() * 2));
+        for (&(source, target), relationship) in &self.relationships {
+            adjacency.entry(source).or_default().push((target, relationship.id));
+            if source != target {
+                adjacency.entry(target).or_default().push((source, relationship.id));
+            }
+        }
+
         let mut queue = VecDeque::new();
         let mut visited = HashMap::new();
         let mut paths = Vec::new();
@@ -291,16 +310,12 @@ impl<E: crate::core::rag::embedder::EmbeddingModel + Send + Sync + ?Sized> Graph
                 continue;
             }
 
-            // Check relationships from current node
-            for ((source, target), relationship) in &self.relationships {
-                let next_node = if *source == current_node {
-                    *target
-                } else if *target == current_node {
-                    *source
-                } else {
-                    continue;
-                };
+            let Some(neighbors) = adjacency.get(&current_node) else {
+                continue;
+            };
 
+            // Check relationships from current node
+            for &(next_node, edge_id) in neighbors {
                 // Skip if we've already visited this node at a shorter or equal depth
                 if let Some(&previous_depth) = visited.get(&next_node) {
                     if previous_depth <= depth + 1 {
@@ -317,7 +332,7 @@ impl<E: crate::core::rag::embedder::EmbeddingModel + Send + Sync + ?Sized> Graph
                     new_path_nodes.push(current_node);
                 }
                 new_path_nodes.push(next_node);
-                new_path_edges.push(relationship.id); // Store EdgeId instead of KnowledgeEdge
+                new_path_edges.push(edge_id); // Store EdgeId instead of KnowledgeEdge
 
                 // Check if we reached the target
                 if next_node == end {
@@ -352,7 +367,9 @@ impl<E: crate::core::rag::embedder::EmbeddingModel + Send + Sync + ?Sized> Graph
     }
 }
 
-impl<E: crate::core::rag::embedder::EmbeddingModel + Send + Sync + ?Sized> GraphRAGEngineImpl<E> {
+impl<E: crate::core::rag::embedder::EmbeddingModel + Send + Sync + ?Sized, G: GraphStore>
+    GraphRAGEngineImpl<E, G>
+{
     fn lookup_edge_for_hop(
         &self,
         nodes: &[NodeId],

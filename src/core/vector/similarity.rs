@@ -149,11 +149,11 @@ pub fn cosine_similarity(v1: &[f32], v2: &[f32]) -> Result<f32, OxidbError> {
     let (dot_prod, norm_sq_v1, norm_sq_v2) = vectorize(CosineMomentsKernel { v1, v2 });
 
     // Fast path for normal finite magnitudes; fall back to f64 scaling if
-    // intermediate f32 squares overflow to infinity or underflow to zero.
+    // intermediate f32 squares overflow to infinity or underflow into subnormals/zero.
     if norm_sq_v1.is_finite()
         && norm_sq_v2.is_finite()
-        && norm_sq_v1 > 0.0
-        && norm_sq_v2 > 0.0
+        && norm_sq_v1 >= f32::MIN_POSITIVE
+        && norm_sq_v2 >= f32::MIN_POSITIVE
         && dot_prod.is_finite()
     {
         return Ok(dot_prod / (norm_sq_v1.sqrt() * norm_sq_v2.sqrt()));
@@ -192,13 +192,20 @@ pub fn euclidean_distance(v1: &[f32], v2: &[f32]) -> Result<f32, OxidbError> {
         return Err(OxidbError::VectorDimensionMismatch { dim1: v1.len(), dim2: v2.len() });
     }
 
-    let sum_sq_diff = vectorize(SquaredL2Kernel { v1, v2 });
-    if sum_sq_diff.is_finite() {
-        return Ok(sum_sq_diff.sqrt());
+    if v1.is_empty() {
+        return Ok(0.0);
     }
 
-    // Fall back to f64 accumulation when intermediate f32 squares overflow while
-    // inputs are finite (e.g., large coordinates around 1e20).
+    let sum_sq_diff = vectorize(SquaredL2Kernel { v1, v2 });
+    if sum_sq_diff >= f32::MIN_POSITIVE && sum_sq_diff.is_finite() {
+        return Ok(sum_sq_diff.sqrt());
+    }
+    if sum_sq_diff == 0.0 && v1 == v2 {
+        return Ok(0.0);
+    }
+
+    // Fall back to f64 accumulation when intermediate f32 squares overflow or
+    // underflow into subnormals/zero (e.g., coordinates around 1e20 or 1e-25).
     let sum_sq_f64: f64 = v1
         .iter()
         .zip(v2.iter())
@@ -386,5 +393,35 @@ mod tests {
         assert_relative_eq!(cosine_similarity(&big, &big).unwrap(), 1.0, epsilon = 1e-6);
         let tiny = [1.0e-25_f32; 17];
         assert_relative_eq!(cosine_similarity(&tiny, &tiny).unwrap(), 1.0, epsilon = 1e-6);
+        // Subnormal f32 squares (~1e-44) must trigger f64 fallback to preserve accuracy.
+        let sub_a = [1.0e-22_f32, 1.5e-22_f32];
+        let sub_b = [1.5e-22_f32, 1.0e-22_f32];
+        let expected_cos = (3.0_f64 / 3.25_f64) as f32;
+        assert_relative_eq!(
+            cosine_similarity(&sub_a, &sub_b).unwrap(),
+            expected_cos,
+            epsilon = 1e-6
+        );
+    }
+
+    #[test]
+    fn test_euclidean_distance_underflow_and_subnormal_fallback() {
+        // Identical non-empty vectors still return exact 0.0.
+        assert_eq!(euclidean_distance(&[1.5, -2.25, 3.0], &[1.5, -2.25, 3.0]).unwrap(), 0.0);
+        // Intermediate f32 squares underflow to 0.0 (~1e-50); f64 fallback recovers exact L2.
+        let tiny_a = [1.0e-25_f32; 16];
+        let zero = [0.0_f32; 16];
+        assert_relative_eq!(
+            euclidean_distance(&tiny_a, &zero).unwrap(),
+            4.0e-25_f32,
+            epsilon = 1e-30
+        );
+        // Subnormal f32 squares (~1e-44) must not lose precision.
+        let sub_a = [1.0e-22_f32; 16];
+        assert_relative_eq!(
+            euclidean_distance(&sub_a, &zero).unwrap(),
+            4.0e-22_f32,
+            epsilon = 1e-27
+        );
     }
 }

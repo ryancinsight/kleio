@@ -250,8 +250,13 @@ impl Cursor<'_> {
     fn parse_unary(&mut self, depth: usize) -> Result<ScalarExpr, OxidbError> {
         check_depth(depth)?;
         if self.eat_tok(&Tok::Minus) {
-            if matches!(self.peek().map(|l| &l.tok), Some(Tok::Num(raw)) if raw == "9223372036854775808")
-            {
+            if matches!(
+                self.peek().map(|l| &l.tok),
+                Some(Tok::Num(raw)) if raw.trim_start_matches('0') == "9223372036854775808"
+            ) && !matches!(
+                self.tokens.get(self.pos + 1).map(|l| &l.tok),
+                Some(Tok::DoubleColon | Tok::Arrow | Tok::ArrowText)
+            ) {
                 self.pos += 1;
                 return Ok(ScalarExpr::Int(i64::MIN));
             }

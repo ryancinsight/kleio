@@ -12,6 +12,25 @@ use std::io::{Read, Write};
 
 /// Error message constants
 const VECTOR_SIZE_EXCEEDED_MSG: &str = "Vector length exceeds maximum size";
+/// Upper bound on deserialized byte vectors / strings (256 MiB).
+const MAX_BYTE_VEC_LEN: u64 = 256 * 1024 * 1024;
+/// Upper bound on deserialized `Vec<f32>` elements (64M floats = 256 MiB).
+const MAX_F32_ELEMENTS: u64 = 64 * 1024 * 1024;
+/// Upper bound on deserialized structured collection lengths.
+const MAX_COLLECTION_ELEMENTS: u64 = 16 * 1024 * 1024;
+/// Cap initial allocation so a corrupted/truncated length prefix cannot OOM before EOF.
+const PREALLOC_BYTE_CAP: usize = 64 * 1024;
+const PREALLOC_ELEMENT_CAP: usize = 4096;
+
+fn bounded_len(len: u64, max: u64) -> Result<usize, OxidbError> {
+    if len > max {
+        return Err(OxidbError::Deserialization(format!(
+            "Collection length {len} exceeds maximum allowed {max}"
+        )));
+    }
+    usize::try_from(len)
+        .map_err(|_| OxidbError::Deserialization(VECTOR_SIZE_EXCEEDED_MSG.to_string()))
+}
 
 /// Serialize a value to a writer in bincode-compatible format
 ///
@@ -130,11 +149,16 @@ impl Serialize for Vec<u8> {
 
 impl Deserialize for Vec<u8> {
     fn deserialize<R: Read>(reader: &mut R) -> Result<Self, OxidbError> {
-        // Read length
-        let len = u64::deserialize(reader)? as usize;
-        // Read data
-        let mut data = vec![0u8; len];
-        reader.read_exact_oxidb(&mut data)?;
+        let len_u64 = u64::deserialize(reader)?;
+        let expected_len = bounded_len(len_u64, MAX_BYTE_VEC_LEN)?;
+        let mut data = Vec::with_capacity(expected_len.min(PREALLOC_BYTE_CAP));
+        reader.by_ref().take(len_u64).read_to_end(&mut data).map_err(OxidbError::Io)?;
+        if data.len() != expected_len {
+            return Err(OxidbError::Io(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "Unexpected EOF while deserializing byte vector",
+            )));
+        }
         Ok(data)
     }
 }
@@ -199,12 +223,8 @@ impl Serialize for Vec<ActiveTransactionInfo> {
 
 impl Deserialize for Vec<ActiveTransactionInfo> {
     fn deserialize<R: Read>(reader: &mut R) -> Result<Self, OxidbError> {
-        let len = u64::deserialize(reader)?;
-        if len > usize::MAX as u64 {
-            return Err(OxidbError::Deserialization(VECTOR_SIZE_EXCEEDED_MSG.to_string()));
-        }
-        let len = len as usize;
-        let mut vec = Vec::with_capacity(len);
+        let len = bounded_len(u64::deserialize(reader)?, MAX_COLLECTION_ELEMENTS)?;
+        let mut vec = Vec::with_capacity(len.min(PREALLOC_ELEMENT_CAP));
         for _ in 0..len {
             vec.push(ActiveTransactionInfo::deserialize(reader)?);
         }
@@ -225,12 +245,8 @@ impl Serialize for Vec<DirtyPageInfo> {
 
 impl Deserialize for Vec<DirtyPageInfo> {
     fn deserialize<R: Read>(reader: &mut R) -> Result<Self, OxidbError> {
-        let len = u64::deserialize(reader)?;
-        if len > usize::MAX as u64 {
-            return Err(OxidbError::Deserialization(VECTOR_SIZE_EXCEEDED_MSG.to_string()));
-        }
-        let len = len as usize;
-        let mut vec = Vec::with_capacity(len);
+        let len = bounded_len(u64::deserialize(reader)?, MAX_COLLECTION_ELEMENTS)?;
+        let mut vec = Vec::with_capacity(len.min(PREALLOC_ELEMENT_CAP));
         for _ in 0..len {
             vec.push(DirtyPageInfo::deserialize(reader)?);
         }
@@ -251,19 +267,8 @@ impl Serialize for Vec<f32> {
 
 impl Deserialize for Vec<f32> {
     fn deserialize<R: Read>(reader: &mut R) -> Result<Self, OxidbError> {
-        let len = u64::deserialize(reader)?;
-        if len > usize::MAX as u64 {
-            return Err(OxidbError::Deserialization(VECTOR_SIZE_EXCEEDED_MSG.to_string()));
-        }
-        // Additional safety check: prevent excessive allocations (1GB limit for f32 vec)
-        const MAX_ELEMENTS: u64 = 256 * 1024 * 1024; // 256M elements = 1GB for f32
-        if len > MAX_ELEMENTS {
-            return Err(OxidbError::Deserialization(format!(
-                "Vector length {len} exceeds maximum allowed elements {MAX_ELEMENTS}"
-            )));
-        }
-        let len = len as usize;
-        let mut vec = Vec::with_capacity(len);
+        let len = bounded_len(u64::deserialize(reader)?, MAX_F32_ELEMENTS)?;
+        let mut vec = Vec::with_capacity(len.min(PREALLOC_ELEMENT_CAP));
         for _ in 0..len {
             vec.push(f32::deserialize(reader)?);
         }
@@ -303,12 +308,8 @@ impl Serialize for Vec<Value> {
 
 impl Deserialize for Vec<Value> {
     fn deserialize<R: Read>(reader: &mut R) -> Result<Self, OxidbError> {
-        let len = u64::deserialize(reader)?;
-        if len > usize::MAX as u64 {
-            return Err(OxidbError::Deserialization(VECTOR_SIZE_EXCEEDED_MSG.to_string()));
-        }
-        let len = len as usize;
-        let mut vec = Vec::with_capacity(len);
+        let len = bounded_len(u64::deserialize(reader)?, MAX_COLLECTION_ELEMENTS)?;
+        let mut vec = Vec::with_capacity(len.min(PREALLOC_ELEMENT_CAP));
         for _ in 0..len {
             vec.push(Value::deserialize(reader)?);
         }
@@ -590,9 +591,9 @@ where
 {
     fn deserialize<R: Read>(reader: &mut R) -> Result<Self, OxidbError> {
         // Read the number of entries
-        let len = u64::deserialize(reader)? as usize;
+        let len = bounded_len(u64::deserialize(reader)?, MAX_COLLECTION_ELEMENTS)?;
 
-        let mut map = HashMap::with_capacity(len);
+        let mut map = HashMap::with_capacity(len.min(PREALLOC_ELEMENT_CAP));
 
         // Read each key-value pair
         for _ in 0..len {
@@ -652,5 +653,19 @@ mod tests {
         let serialized2 = serialize_to_vec(&value2).unwrap();
         let deserialized2: Option<u64> = deserialize(&mut &serialized2[..]).unwrap();
         assert_eq!(value2, deserialized2);
+    }
+
+    #[test]
+    fn test_malformed_lengths_rejected_without_oom() {
+        for bad_len in [u64::MAX, u64::MAX / 2, 10_000_000_u64] {
+            let bytes = bad_len.to_le_bytes();
+            assert!(deserialize::<_, Vec<u8>>(&mut &bytes[..]).is_err());
+            assert!(deserialize::<_, String>(&mut &bytes[..]).is_err());
+            assert!(deserialize::<_, Vec<f32>>(&mut &bytes[..]).is_err());
+            assert!(deserialize::<_, Vec<Value>>(&mut &bytes[..]).is_err());
+            assert!(deserialize::<_, Vec<ActiveTransactionInfo>>(&mut &bytes[..]).is_err());
+            assert!(deserialize::<_, Vec<DirtyPageInfo>>(&mut &bytes[..]).is_err());
+            assert!(deserialize::<_, HashMap<Vec<u8>, Vec<u8>>>(&mut &bytes[..]).is_err());
+        }
     }
 }

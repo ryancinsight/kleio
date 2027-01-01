@@ -317,4 +317,70 @@ mod tests {
         assert_eq!(precise_int.partial_cmp(&precise_float_larger), Some(Ordering::Less));
         assert_eq!(precise_float_larger.partial_cmp(&precise_int), Some(Ordering::Greater));
     }
+
+    #[test]
+    fn test_cmp_decimal_float_boundaries_and_subnormals() {
+        use crate::core::common::types::Decimal;
+
+        let dec = |s: &str| Decimal::parse_literal(s).unwrap();
+
+        // NaN, +/-Infinity, +/-0.0
+        assert_eq!(cmp_decimal_float(dec("0"), f64::NAN), None);
+        assert_eq!(cmp_decimal_float(dec("1.5"), f64::NAN), None);
+        assert_eq!(cmp_decimal_float(dec("0.00"), -0.0), Some(Ordering::Equal));
+        assert_eq!(cmp_decimal_float(dec("0.00"), 0.0), Some(Ordering::Equal));
+        assert_eq!(cmp_decimal_float(dec("0.01"), -0.0), Some(Ordering::Greater));
+        assert_eq!(cmp_decimal_float(dec("-0.01"), -0.0), Some(Ordering::Less));
+        assert_eq!(
+            cmp_decimal_float(dec("99999999999999999999999999999999999999"), f64::INFINITY),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            cmp_decimal_float(dec("-99999999999999999999999999999999999999"), f64::NEG_INFINITY),
+            Some(Ordering::Greater)
+        );
+
+        // Subnormals and extreme small decimals (10^-38)
+        let min_pos_dec = dec("0.00000000000000000000000000000000000001");
+        let min_neg_dec = dec("-0.00000000000000000000000000000000000001");
+        assert_eq!(cmp_decimal_float(min_pos_dec, f64::from_bits(1)), Some(Ordering::Greater));
+        assert_eq!(cmp_decimal_float(min_pos_dec, f64::MIN_POSITIVE), Some(Ordering::Greater));
+        assert_eq!(cmp_decimal_float(min_neg_dec, -f64::from_bits(1)), Some(Ordering::Less));
+        assert_eq!(cmp_decimal_float(min_neg_dec, -f64::MIN_POSITIVE), Some(Ordering::Less));
+        // 2^-127 (~5.88e-39) < 1e-38 < 2^-126 (~1.175e-38)
+        assert_eq!(cmp_decimal_float(min_pos_dec, 2.0_f64.powi(-127)), Some(Ordering::Greater));
+        assert_eq!(cmp_decimal_float(min_pos_dec, 2.0_f64.powi(-126)), Some(Ordering::Less));
+
+        // Extreme large decimals (10^38 - 1) vs 2^127 and f64::MAX
+        let max_dec = dec("99999999999999999999999999999999999999");
+        assert_eq!(cmp_decimal_float(max_dec, 2.0_f64.powi(127)), Some(Ordering::Less));
+        assert_eq!(cmp_decimal_float(max_dec, f64::MAX), Some(Ordering::Less));
+        assert_eq!(cmp_decimal_float(max_dec, 2.0_f64.powi(126)), Some(Ordering::Greater));
+
+        // Exact binary fraction at max scale=38: 2^-38 = 5^38 * 10^-38
+        // 5^38 = 363797880709171295166015625 (27 digits -> 11 leading fractional zeros)
+        let exact_2_neg_38 = dec("0.00000000000363797880709171295166015625");
+        let f_2_neg_38 = 2.0_f64.powi(-38);
+        assert_eq!(cmp_decimal_float(exact_2_neg_38, f_2_neg_38), Some(Ordering::Equal));
+        assert_eq!(
+            cmp_decimal_float(exact_2_neg_38, f64::from_bits(f_2_neg_38.to_bits() + 1)),
+            Some(Ordering::Less)
+        );
+        assert_eq!(
+            cmp_decimal_float(exact_2_neg_38, f64::from_bits(f_2_neg_38.to_bits() - 1)),
+            Some(Ordering::Greater)
+        );
+
+        // Above 2^53 precision boundary and negative mirror
+        assert_eq!(
+            cmp_decimal_float(dec("9007199254740993.0"), (1u64 << 53) as f64),
+            Some(Ordering::Greater)
+        );
+        assert_eq!(
+            cmp_decimal_float(dec("-9007199254740993.0"), -((1u64 << 53) as f64)),
+            Some(Ordering::Less)
+        );
+        assert_eq!(cmp_decimal_float(dec("0.500"), 0.5), Some(Ordering::Equal));
+        assert_eq!(cmp_decimal_float(dec("0.25"), 0.25), Some(Ordering::Equal));
+    }
 }
