@@ -151,6 +151,7 @@ fn assert_panic_payload<T>(result: &std::thread::Result<T>, expected: &str) {
 }
 
 mod checkout;
+mod deadlines;
 mod factory;
 mod maintenance;
 mod manual;

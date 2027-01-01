@@ -86,13 +86,28 @@ where
 
     /// Get a connection from the pool
     pub fn get_connection(&self) -> Result<PooledConnection<F::Connection>, OxidbError> {
-        let start_time = Instant::now();
+        let started = Instant::now();
+        self.checkout_with_elapsed(started, || started.elapsed())
+    }
+
+    // Monomorphized elapsed-time observation permits deterministic boundary tests.
+    pub(super) fn checkout_with_elapsed(
+        &self,
+        start_time: Instant,
+        mut elapsed: impl FnMut() -> Duration,
+    ) -> Result<PooledConnection<F::Connection>, OxidbError> {
         let mut inner = self.inner.lock().with_static_context("Failed to acquire pool lock")?;
         let timeout = inner.config.connection_timeout;
+        let mut resumed = false;
 
         loop {
             if inner.closed {
                 return Err(closed_pool());
+            }
+            // A first immediately ready checkout is legal even with zero budget.
+            // After waiting or retrying, budget may expire while acquiring this guard.
+            if resumed && elapsed() >= timeout {
+                return Err(OxidbError::Other("Timeout waiting for connection".into()));
             }
             if let Some(candidate) = inner.reserve_ready() {
                 drop(inner);
@@ -102,13 +117,14 @@ where
                 {
                     return Ok(connection);
                 }
-                if start_time.elapsed() >= timeout {
+                if elapsed() >= timeout {
                     return Err(OxidbError::Other("Timeout waiting for connection".to_string()));
                 }
                 inner = self.inner.lock().with_static_context("Failed to acquire pool lock")?;
+                resumed = true;
                 continue;
             }
-            let remaining = timeout.saturating_sub(start_time.elapsed());
+            let remaining = timeout.saturating_sub(elapsed());
             if remaining.is_zero() {
                 return Err(OxidbError::Other("Timeout waiting for connection".to_string()));
             }
@@ -145,6 +161,7 @@ where
                 return Err(OxidbError::Other("Timeout waiting for connection".to_string()));
             }
             inner = guard;
+            resumed = true;
         }
     }
 

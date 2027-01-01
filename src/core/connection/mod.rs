@@ -167,7 +167,9 @@ pub struct PoolConfig {
     pub max_connections: usize,
     /// Maximum time spent waiting/retrying for a ready connection; zero permits
     /// immediate ready checkout without waiting or creating a connection.
-    /// Factory callbacks receive a cooperative budget; a late result is not granted.
+    /// Synchronous validation of an already reserved ready connection is not
+    /// forcibly interrupted. Factory callbacks receive a cooperative budget;
+    /// a late creation result is not granted to the expired caller.
     pub connection_timeout: Duration,
     /// Idle expiry, except valid connections retained at the minimum floor.
     pub max_idle_time: Duration,
