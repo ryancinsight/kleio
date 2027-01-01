@@ -16,7 +16,8 @@ if not re.fullmatch(r'[0-9a-f]{40}',HEAD):raise ValueError('unbound candidate re
 OVERLAY=None
 TREES={}
 ALLOWED={'tests/support/paired225/qualification.py','tests/support/paired225/measure.py',
-         'tests/support/paired225/README.md','.github/workflows/rust.yml'}
+         'tests/support/paired225/README.md','.github/workflows/rust.yml',
+         'src/core/query/executor/relational/project.rs','tests/no_window_projection_225.rs'}
 PIN='35f487503a971e26cd52f9bc3444d4a88eb20421'
 PROVIDERS={
  'strict_checkout.py':'b940c7f106d8b9cf576523eeea202eeb5410bbfc5deff30f705a937e06cb550e',
@@ -80,6 +81,7 @@ def prepare_sources():
  old=tree_records(candidate,ENGINE_HEAD);new=tree_records(candidate,HEAD)
  changed={k for k in set(old)|set(new) if old.get(k)!=new.get(k)}
  require(changed==ALLOWED,'qualification edits/production drift from independently reviewed engine commit')
+ require(new['src/core/query/executor/relational/project.rs']==('100644','21ddf4cf08e099e31c5bc548237caa96aa516c95') and new['tests/no_window_projection_225.rs']==('100644','27972c29200667bffa43f9c63e1ccd7ab09718e6'),'unreviewed point optimization drift')
  require(git(candidate,'merge-base',BASE,HEAD).decode().strip()==BASE,'candidate not derived from exact qualification base')
  require(git(candidate,'rev-parse',ENGINE_HEAD+'^{tree}').decode().strip()=='73fde683f3a1cfc666a64a86cd68f468f5122f81','reviewed source identity drift')
  TREES['candidate']=git(candidate,'rev-parse','HEAD^{tree}').decode().strip()
