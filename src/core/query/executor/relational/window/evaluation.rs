@@ -21,6 +21,20 @@ fn same_stable_partition(a: &[ScalarExpr], b: &[ScalarExpr]) -> bool {
     }
 }
 
+fn same_stable_order(a: &[OrderItem], b: &[OrderItem]) -> bool {
+    match (a, b) {
+        ([left], [right]) => {
+            left.descending == right.descending
+                && left.nulls == right.nulls
+                && same_stable_partition(
+                    std::slice::from_ref(&left.expr),
+                    std::slice::from_ref(&right.expr),
+                )
+        }
+        _ => false,
+    }
+}
+
 fn copy_partition(batch: &RowBatch<usize>) -> Result<RowBatch<usize>, OxidbError> {
     let mut copy = RowBatch::try_with_capacity(batch.len(), batch.cells().len())
         .map_err(|err| OxidbError::Execution(format!("window partition allocation: {err:?}")))?;
@@ -40,6 +54,7 @@ pub(in crate::core::query::executor::relational) fn eval_windows(
     let mut matrix = RectangularRows::try_filled(rows.len(), calls.len(), DataType::Null)
         .map_err(|err| OxidbError::Execution(format!("window result allocation: {err:?}")))?;
     let mut cache = None;
+    let mut sorted_cache = None;
     for (call_idx, call) in calls.iter().enumerate() {
         let frame = match &call.over.frame {
             Some(spec) => spec.resolve(params)?,
@@ -51,6 +66,10 @@ pub(in crate::core::query::executor::relational) fn eval_windows(
         let share_next = calls.get(call_idx + 1).is_some_and(|next| {
             same_stable_partition(&call.over.partition_by, &next.over.partition_by)
         });
+        let share_order = share_next
+            && calls
+                .get(call_idx + 1)
+                .is_some_and(|next| same_stable_order(&call.over.order_by, &next.over.order_by));
         // Cache only while an adjacent call will actually reuse the membership.
         // Retain input order; sort a private copy when another call needs it.
         let partitions = if share_next {
@@ -76,9 +95,17 @@ pub(in crate::core::query::executor::relational) fn eval_windows(
             }
             continue;
         }
-        let mut ordered = match partitions {
-            Cow::Borrowed(batch) => copy_partition(batch)?,
-            Cow::Owned(batch) => batch,
+        // Retain only the sorted indices, not all materialized order keys.
+        // Calls still evaluate in original call order (including errors).
+        let (mut ordered, already_sorted) = match sorted_cache.take() {
+            Some(batch) => (batch, true),
+            None => (
+                match partitions {
+                    Cow::Borrowed(batch) => copy_partition(batch)?,
+                    Cow::Owned(batch) => batch,
+                },
+                false,
+            ),
         };
         for part in &mut ordered {
             let mut keys: Vec<OrderKey<'_>> = Vec::with_capacity(part.len());
@@ -96,13 +123,18 @@ pub(in crate::core::query::executor::relational) fn eval_windows(
                 }
                 keys.push((ri, Cow::Owned(kv)));
             }
-            sort_partition(&mut keys, &call.over.order_by)?;
-            for (index, (ri, _)) in part.iter_mut().zip(&keys) {
-                *index = *ri;
+            if !already_sorted {
+                sort_partition(&mut keys, &call.over.order_by)?;
+                for (index, (ri, _)) in part.iter_mut().zip(&keys) {
+                    *index = *ri;
+                }
             }
             let pctx =
                 PartitionCtx { rows, layout, params, part, order_keys: Some(&keys), frame: &frame };
             compute_partition(&mut matrix, call_idx, &pctx, &call.func)?;
+        }
+        if share_order {
+            sorted_cache = Some(ordered);
         }
     }
     Ok(matrix)
@@ -168,6 +200,7 @@ mod tests {
         .map(|(id, g, h)| EvalRow::new(vec![DataType::Integer(id), g, DataType::Integer(h)]));
         let calls = [
             call("g", Some(false)),
+            call("g", Some(false)),
             call("g", None),
             call("g", Some(true)),
             call("h", None),
@@ -175,7 +208,8 @@ mod tests {
         ];
         let all = eval_windows(&rows, &layout, &[], &calls).unwrap();
         // Independent stable input and sorted order, including null partitions.
-        let expected = [[2, 1, 1, 1, 1], [2, 1, 1, 1, 1], [1, 2, 2, 2, 2], [1, 2, 2, 2, 2]];
+        let expected =
+            [[2, 2, 1, 1, 1, 1], [2, 2, 1, 1, 1, 1], [1, 1, 2, 2, 2, 2], [1, 1, 2, 2, 2, 2]];
         for (i, values) in expected.iter().enumerate() {
             assert_eq!(&all[i], &values.map(DataType::Integer));
         }
@@ -183,5 +217,13 @@ mod tests {
         assert!(!same_stable_partition(&[ScalarExpr::Int(1)], &[ScalarExpr::Int(1)]));
         assert!(!same_stable_partition(&[column("g")], &[column("G")]));
         assert!(!same_stable_partition(&[column("g")], &[column("h")]));
+        let order = |descending, nulls| OrderItem { expr: column("id"), descending, nulls };
+        use super::super::super::ast::NullsOrder;
+        assert!(same_stable_order(&[order(false, None)], &[order(false, None)]));
+        assert!(!same_stable_order(&[order(false, None)], &[order(true, None)]));
+        assert!(!same_stable_order(
+            &[order(false, Some(NullsOrder::First))],
+            &[order(false, Some(NullsOrder::Last))]
+        ));
     }
 }
