@@ -94,6 +94,9 @@ def compile_environment(base: Mapping[str, str], source=None, *, windows=None):
     allow_lib = libraries | {tools / 'atlmfc' / 'lib' / 'x64', vc / 'Auxiliary' / 'VS' / 'lib' / 'x64'}
     allow_libpath = libpaths | {tools / 'atlmfc' / 'lib' / 'x64', vc / 'Auxiliary' / 'VS' / 'lib' / 'x64',
                                 sdk / 'UnionMetadata' / sdk_v, sdk / 'References' / sdk_v}
+    # VsDevCmd's x64 environment also supplies this architecture-neutral
+    # managed store reference directory in LIBPATH (not native LIB/INCLUDE).
+    allow_libpath.add(tools / 'lib' / 'x86' / 'store' / 'references')
     if env.get('NETFXSDKDir'):
         netfx = ordinary_path(env['NETFXSDKDir'])
         if netfx != kits / 'NETFXSDK' / version(netfx.name):
