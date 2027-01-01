@@ -2,15 +2,16 @@
 //! `ROW_NUMBER`, `RANK`, `DENSE_RANK`, `LAG`, `LEAD`, `FIRST_VALUE`, `LAST_VALUE`,
 //! and aggregate windows (`COUNT`, `SUM`, `AVG`, `MIN`, `MAX`, `STRING_AGG`).
 
+mod evaluation;
 mod frames;
 mod moving;
 mod partition;
 
-use partition::partition_indices;
+pub(super) use evaluation::eval_windows;
 
 use super::agg::AggCall;
-use super::ast::{EvalRow, OrderItem, ScalarExpr, WindowFunc, WindowSpec};
-use super::eval::{eval_expr, resolve_column_index, values_order, ColInfo, EvalCtx};
+use super::ast::{EvalRow, ScalarExpr, WindowFunc, WindowSpec};
+use super::eval::{ColInfo, EvalCtx, eval_expr, resolve_column_index, values_order};
 use super::frame::Frame;
 use crate::core::common::OxidbError;
 use crate::core::query::row_batch::RectangularRows;
@@ -84,95 +85,6 @@ pub(super) fn collect_window_calls(expr: &ScalarExpr, out: &mut Vec<WindowCall>)
             }
         }
         _ => {}
-    }
-}
-
-/// Evaluate all `calls` across `rows`, returning `[row_idx][call_idx]`.
-pub(super) fn eval_windows(
-    rows: &[EvalRow],
-    layout: &[ColInfo],
-    params: &[DataType],
-    calls: &[WindowCall],
-) -> Result<RectangularRows<DataType>, OxidbError> {
-    let mut matrix = RectangularRows::try_filled(rows.len(), calls.len(), DataType::Null)
-        .map_err(|err| OxidbError::Execution(format!("window result allocation: {err:?}")))?;
-    for (call_idx, call) in calls.iter().enumerate() {
-        let frame = match &call.over.frame {
-            Some(spec) => spec.resolve(params)?,
-            None => Frame::default(),
-        };
-        if rows.is_empty() {
-            continue;
-        }
-        let mut partitions = partition_indices(rows, layout, params, &call.over.partition_by)?;
-        // Borrow the common single-column key from immutable input rows.
-        let slot = match call.over.order_by.as_slice() {
-            [item] => column_slot(&item.expr, layout)?,
-            _ => None,
-        };
-        for part in &mut partitions {
-            let order_keys = if call.over.order_by.is_empty() {
-                None
-            } else {
-                let mut keys: Vec<OrderKey<'_>> = Vec::with_capacity(part.len());
-                for &ri in part.iter() {
-                    let row = rows[ri].cells();
-                    if let Some(cell) = slot.and_then(|idx| row.get(idx)) {
-                        keys.push((ri, Cow::Borrowed(std::slice::from_ref(cell))));
-                        continue;
-                    }
-                    let ctx = EvalCtx::new(layout, row, params);
-                    let mut kv = Vec::with_capacity(call.over.order_by.len());
-                    for item in &call.over.order_by {
-                        let mut c = 0;
-                        kv.push(eval_expr(&item.expr, &ctx, &mut c)?);
-                    }
-                    keys.push((ri, Cow::Owned(kv)));
-                }
-                sort_partition(&mut keys, &call.over.order_by)?;
-                for (index, (ri, _)) in part.iter_mut().zip(&keys) {
-                    *index = *ri;
-                }
-                Some(keys)
-            };
-            let pctx = PartitionCtx {
-                rows,
-                layout,
-                params,
-                part,
-                order_keys: order_keys.as_deref(),
-                frame: &frame,
-            };
-            compute_partition(&mut matrix, call_idx, &pctx, &call.func)?;
-        }
-    }
-    Ok(matrix)
-}
-
-fn sort_partition(keys: &mut [OrderKey<'_>], order_by: &[OrderItem]) -> Result<(), OxidbError> {
-    let mut sort_err: Option<OxidbError> = None;
-    // The input index breaks all remaining ties. An unstable sort needs no scratch array.
-    keys.sort_unstable_by(|a, b| {
-        if sort_err.is_some() {
-            return std::cmp::Ordering::Equal;
-        }
-        for (i, item) in order_by.iter().enumerate() {
-            let ord = match cmp_order_val(&a.1[i], &b.1[i], item.descending, item.nulls) {
-                Ok(o) => o,
-                Err(e) => {
-                    sort_err = Some(e);
-                    return std::cmp::Ordering::Equal;
-                }
-            };
-            if !ord.is_eq() {
-                return ord;
-            }
-        }
-        a.0.cmp(&b.0)
-    });
-    match sort_err {
-        Some(e) => Err(e),
-        None => Ok(()),
     }
 }
 

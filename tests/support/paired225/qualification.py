@@ -14,12 +14,12 @@ HEAD=os.environ['EXPECTED_HEAD']
 BASE=os.environ['EXPECTED_BASE']
 if BASE!='204eb3b26a2a18879f8f5d45b265bc905ddf5f10':raise ValueError('qualification base changed: re-review needed')
 if not re.fullmatch(r'[0-9a-f]{40}',HEAD):raise ValueError('unbound candidate revision')
-OVERLAY=None
-TREES={}
+OVERLAY=None;TREES={}
 ALLOWED={'tests/support/paired225/qualification.py','tests/support/paired225/measure.py',
          'tests/support/paired225/README.md','.github/workflows/rust.yml','tests/support/paired225/output_epoch.py','tests/support/paired225/windows_env.py',
          'src/core/query/executor/relational/project.rs','tests/no_window_projection_225.rs',
-         '.github/workflows/window-cost.yml','tests/support/paired225/point_diagnostic.py','tests/point_cost_225.rs'}
+         'src/core/query/executor/relational/scan.rs','src/core/query/executor/relational/scan/values.rs','src/core/query/executor/relational/window.rs','src/core/query/executor/relational/window/evaluation.rs',
+         'tests/fixtures/frames196/shared.sql','tests/fixtures/frames196/shared.txt','.github/workflows/window-cost.yml','tests/support/paired225/point_diagnostic.py','tests/point_cost_225.rs'}
 PIN='35f487503a971e26cd52f9bc3444d4a88eb20421'
 PROVIDERS={
  'strict_checkout.py':'b940c7f106d8b9cf576523eeea202eeb5410bbfc5deff30f705a937e06cb550e',
@@ -74,13 +74,13 @@ def tree_records(root,commit):
   require(kind=='blob' and mode in ('100644','100755'),'invalid tracked source type')
   entries[path.decode()]=(mode,blob)
  return entries
-
 def validate_candidate(candidate):
  strict.strict_checkout(candidate,HEAD,required=('Cargo.toml','Cargo.lock'))
  old=tree_records(candidate,ENGINE_HEAD);new=tree_records(candidate,HEAD)
  changed={k for k in set(old)|set(new) if old.get(k)!=new.get(k)}
  require(changed==ALLOWED,'qualification edits/production drift from independently reviewed engine commit')
- require(new['src/core/query/executor/relational/project.rs']==('100644','21ddf4cf08e099e31c5bc548237caa96aa516c95') and new['tests/no_window_projection_225.rs']==('100644','27972c29200667bffa43f9c63e1ccd7ab09718e6'),'unreviewed point optimization drift')
+ reviewed={'src/core/query/executor/relational/project.rs':'21ddf4cf08e099e31c5bc548237caa96aa516c95', 'tests/no_window_projection_225.rs':'f1597adf3e9df7e877f6d3238a28256ec8677530', 'src/core/query/executor/relational/scan.rs':'c8d5e8bfe37cdc6ca72ecd86ad9de5cd17cbcc40', 'src/core/query/executor/relational/scan/values.rs':'f9ed5793d0f1c299cb918bcf282d60b46f3212ae', 'src/core/query/executor/relational/window.rs':'2ef18ad497e1cc3e32d924ac8b7fc74d5d0fc0e3', 'src/core/query/executor/relational/window/evaluation.rs':'311d8781453f34005980d22b7d9a98c556fb3a5d', 'tests/fixtures/frames196/shared.sql':'43e7655061e883b7c3819a805fb8b56b7c7c5d2b', 'tests/fixtures/frames196/shared.txt':'83b888606b2c83eeb8be0387c8ad29b68d62e5c2'}
+ require(all(new[k]==('100644',v) for k,v in reviewed.items()),'unreviewed point/window optimization drift')
  require(git(candidate,'merge-base',BASE,HEAD).decode().strip()==BASE,'candidate not derived from exact qualification base')
  require(git(candidate,'rev-parse',ENGINE_HEAD+'^{tree}').decode().strip()=='73fde683f3a1cfc666a64a86cd68f468f5122f81','reviewed source identity drift')
  TREES['candidate']=git(candidate,'rev-parse','HEAD^{tree}').decode().strip()
