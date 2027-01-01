@@ -1007,6 +1007,126 @@ fn issue_128_hash_join_float_decimal_pow2_126_boundary() {
     );
     assert_eq!(inner_ff.len(), float_rows.len());
     assert_eq!(inner_ff, cross_ff);
+
+    // LEFT / RIGHT / FULL OUTER JOIN on FLOAT = DECIMAL across +/-2^126 and [2^126, 10^38).
+    let left_fd = data_rows(
+        db.query("SELECT f.id, d.id FROM f LEFT JOIN d ON f.x = d.y ORDER BY f.id").unwrap(),
+    );
+    assert_eq!(
+        left_fd,
+        vec![
+            vec![Value::Integer(1), Value::Integer(10)],
+            vec![Value::Integer(2), Value::Integer(11)],
+            vec![Value::Integer(3), Value::Integer(14)],
+            vec![Value::Integer(4), Value::Integer(15)],
+            vec![Value::Integer(5), Value::Null],
+            vec![Value::Integer(6), Value::Null],
+            vec![Value::Integer(7), Value::Null],
+            vec![Value::Integer(8), Value::Null],
+            vec![Value::Integer(9), Value::Null],
+            vec![Value::Integer(10), Value::Null],
+        ],
+        "LEFT JOIN f.x = d.y must match +/-2^126 and preserve unmatched boundary floats"
+    );
+
+    let right_fd = data_rows(
+        db.query("SELECT f.id, d.id FROM f RIGHT JOIN d ON f.x = d.y ORDER BY d.id").unwrap(),
+    );
+    assert_eq!(
+        right_fd,
+        vec![
+            vec![Value::Integer(1), Value::Integer(10)],
+            vec![Value::Integer(2), Value::Integer(11)],
+            vec![Value::Null, Value::Integer(12)],
+            vec![Value::Null, Value::Integer(13)],
+            vec![Value::Integer(3), Value::Integer(14)],
+            vec![Value::Integer(4), Value::Integer(15)],
+            vec![Value::Null, Value::Integer(16)],
+            vec![Value::Null, Value::Integer(17)],
+        ],
+        "RIGHT JOIN f.x = d.y must match +/-2^126 and preserve unmatched Decimal neighbors"
+    );
+
+    let full_fd = data_rows(
+        db.query("SELECT f.id, d.id FROM f FULL OUTER JOIN d ON f.x = d.y ORDER BY f.id, d.id")
+            .unwrap(),
+    );
+    assert_eq!(full_fd.len(), 14, "FULL OUTER JOIN: 4 matched + 6 left-only + 4 right-only");
+
+    // USING and NATURAL JOIN (join_keys.rs) across FLOAT and DECIMAL(38, 0) at +/-2^126.
+    db.execute("CREATE TABLE fnat (fid INTEGER PRIMARY KEY, k FLOAT)").unwrap();
+    db.execute("CREATE TABLE dnat (did INTEGER PRIMARY KEY, k DECIMAL(38, 0))").unwrap();
+    for &(id, val) in float_rows {
+        db.execute_with_params(
+            "INSERT INTO fnat VALUES (?, ?)",
+            &[Value::Integer(id), Value::Float(val)],
+        )
+        .unwrap();
+    }
+    for &(id, lit) in dec_rows {
+        let dec = kleio::core::common::types::Decimal::parse_literal(lit).unwrap();
+        db.execute_with_params(
+            "INSERT INTO dnat VALUES (?, ?)",
+            &[Value::Integer(id), Value::Decimal(dec)],
+        )
+        .unwrap();
+    }
+    let using_inner = data_rows(
+        db.query("SELECT fnat.fid, dnat.did FROM fnat INNER JOIN dnat USING (k) ORDER BY fnat.fid")
+            .unwrap(),
+    );
+    assert_eq!(using_inner, expected, "INNER JOIN USING (k) must match +/-2^126");
+    let natural_inner = data_rows(
+        db.query("SELECT fnat.fid, dnat.did FROM fnat NATURAL JOIN dnat ORDER BY fnat.fid")
+            .unwrap(),
+    );
+    assert_eq!(natural_inner, expected, "NATURAL JOIN must match +/-2^126");
+    let using_full = data_rows(
+        db.query(
+            "SELECT fnat.fid, dnat.did FROM fnat FULL OUTER JOIN dnat USING (k) ORDER BY fnat.fid, dnat.did",
+        )
+        .unwrap(),
+    );
+    assert_eq!(using_full.len(), 14, "FULL OUTER JOIN USING (k) row count mismatch");
+
+    // Hash join vs CROSS JOIN + WHERE on VECTOR[4] values (including NaN, -0.0/+0.0, +/-Inf).
+    let vec_params = [
+        Value::Vector(vec![-0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY]),
+        Value::Vector(vec![1.0, 2.0, 3.0, 4.0]),
+        Value::Vector(vec![0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY]),
+        Value::Vector(vec![1.0, 2.0, 3.0, 5.0]),
+    ];
+    let vec_cte = "WITH v1(id, emb) AS (SELECT 1, ? UNION ALL SELECT 2, ?), \
+                   v2(id, emb) AS (SELECT 10, ? UNION ALL SELECT 20, ?) ";
+    let cross_vec = data_rows(
+        db.execute_with_params(
+            &format!("{vec_cte} SELECT v1.id, v2.id FROM v1 CROSS JOIN v2 WHERE v1.emb = v2.emb ORDER BY v1.id"),
+            &vec_params,
+        )
+        .unwrap(),
+    );
+    let inner_vec = data_rows(
+        db.execute_with_params(
+            &format!("{vec_cte} SELECT v1.id, v2.id FROM v1 INNER JOIN v2 ON v1.emb = v2.emb ORDER BY v1.id"),
+            &vec_params,
+        )
+        .unwrap(),
+    );
+    let using_vec = data_rows(
+        db.execute_with_params(
+            &format!(
+                "{vec_cte} SELECT v1.id, v2.id FROM v1 INNER JOIN v2 USING (emb) ORDER BY v1.id"
+            ),
+            &vec_params,
+        )
+        .unwrap(),
+    );
+    assert_eq!(cross_vec, vec![vec![Value::Integer(1), Value::Integer(10)]]);
+    assert_eq!(inner_vec, cross_vec, "INNER JOIN on VECTOR column must match CROSS JOIN + WHERE");
+    assert_eq!(
+        using_vec, cross_vec,
+        "INNER JOIN USING on VECTOR column must match CROSS JOIN + WHERE"
+    );
 }
 
 #[test]

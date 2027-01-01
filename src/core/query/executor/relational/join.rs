@@ -5,7 +5,7 @@ use super::engine::TableData;
 use super::eval::{eval_expr, eval_predicate, resolve_column_index, ColInfo, EvalCtx};
 use crate::core::common::types::Decimal;
 use crate::core::common::OxidbError;
-use crate::core::types::DataType;
+use crate::core::types::{DataType, HashableVectorData, JsonSafeMap};
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -23,6 +23,8 @@ pub(super) enum CanonicalJoinKey {
     Interval(i32, i32, i64),
     Uuid([u8; 16]),
     Json(String),
+    Vector(HashableVectorData),
+    Map(JsonSafeMap),
 }
 
 fn canonicalize_decimal(d: Decimal) -> CanonicalJoinKey {
@@ -111,7 +113,8 @@ pub(super) fn canonicalize_value(val: &DataType) -> Option<CanonicalJoinKey> {
         DataType::Interval(iv) => Some(CanonicalJoinKey::Interval(iv.months, iv.days, iv.micros)),
         DataType::Uuid(u) => Some(CanonicalJoinKey::Uuid(*u)),
         DataType::JsonBlob(j) => Some(CanonicalJoinKey::Json(j.0.to_string())),
-        _ => None,
+        DataType::Vector(v) => Some(CanonicalJoinKey::Vector(v.clone())),
+        DataType::Map(m) => Some(CanonicalJoinKey::Map(m.clone())),
     }
 }
 
