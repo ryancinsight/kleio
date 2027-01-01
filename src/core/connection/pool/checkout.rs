@@ -112,7 +112,11 @@ where
             } else {
                 let remaining = timeout.saturating_sub(elapsed());
                 if remaining.is_zero() {
-                    return Err(self.timeout_handoff(inner));
+                    return Err(if resumed {
+                        self.timeout_handoff(inner)
+                    } else {
+                        OxidbError::Other("Timeout waiting for connection".into())
+                    });
                 }
                 remaining
             };
@@ -132,7 +136,7 @@ where
                 continue;
             }
             if remaining.is_zero() {
-                return Err(self.timeout_handoff(inner));
+                return Err(OxidbError::Other("Timeout waiting for connection".into()));
             }
             if inner.reserve_capacity() {
                 // Reserve before invoking the factory: neither another checkout
@@ -180,9 +184,7 @@ where
         let free_capacity = inner.total_connections() < inner.config.max_connections;
         let ready = !inner.available.is_empty();
         drop(inner);
-        if free_capacity {
-            self.connection_available.notify_all();
-        } else if ready {
+        if free_capacity || ready {
             self.connection_available.notify_one();
         }
         OxidbError::Other("Timeout waiting for connection".into())
