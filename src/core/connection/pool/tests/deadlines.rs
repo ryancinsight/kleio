@@ -99,9 +99,10 @@ fn expiration_hands_a_ready_notification_to_the_other_live_waiter() {
     let timeout = Duration::from_secs(2);
     pool.inner.lock().unwrap().config.connection_timeout = timeout;
     pool.add_connection(MockConnection::new()).unwrap();
-    let held = pool.get_connection().unwrap();
+    let mut held = pool.get_connection().unwrap();
     let id = held.as_ref().unwrap().connection_id();
     let expired = AtomicBool::new(false);
+    let published = AtomicBool::new(false);
     let (waiting_tx, waiting_rx) = std::sync::mpsc::channel();
     thread::scope(|scope| {
         let mut waiters = Vec::new();
@@ -109,38 +110,58 @@ fn expiration_hands_a_ready_notification_to_the_other_live_waiter() {
             let waiting = waiting_tx.clone();
             let owner = &pool;
             let selected = &expired;
+            let ready = &published;
             waiters.push(scope.spawn(move || {
                 let mut first = true;
-                owner.checkout_with_elapsed(Instant::now(), || {
+                let result = owner.checkout_with_elapsed(Instant::now(), || {
                     if first {
                         first = false;
                         waiting.send(()).unwrap();
                         Duration::ZERO
-                    } else if !selected.swap(true, Ordering::AcqRel) {
+                    } else if ready.load(Ordering::Acquire)
+                        && !selected.swap(true, Ordering::AcqRel)
+                    {
                         // Whichever waiter is selected first has expired.
                         timeout
                     } else {
                         Duration::ZERO
                     }
-                })
+                });
+                let notifications =
+                    super::super::checkout::TIMEOUT_HANDOFFS.with(|count| count.get());
+                (result, notifications)
             }));
         }
         for _ in 0..2 {
             waiting_rx.recv_timeout(timeout).unwrap();
         }
-        // Both signaled under metadata, so they are in the condition wait.
-        drop(pool.inner.lock().unwrap());
+        // Both signaled under metadata. A permissible prepublication spurious
+        // wake must not consume the synthetic deadline. Publish ready state and
+        // mark its clock boundary together under the same guard.
+        let mut guard = pool.inner.lock().unwrap();
+        assert_eq!(guard.in_use, 1);
+        guard.available.push_back(held.connection.take().unwrap());
+        guard.in_use -= 1;
+        published.store(true, Ordering::Release);
+        pool.connection_available.notify_one();
+        drop(guard);
         drop(held);
         let mut timed_out = 0;
         let mut checked_out = 0;
         for waiter in waiters {
-            match waiter.join().unwrap() {
+            let (result, notifications) = waiter.join().unwrap();
+            match result {
                 Ok(lease) => {
                     assert_eq!(lease.as_ref().unwrap().connection_id(), id);
+                    assert_eq!(notifications, 0);
                     checked_out += 1;
                 }
                 Err(OxidbError::Other(message)) => {
                     assert_eq!(message, "Timeout waiting for connection");
+                    assert_eq!(
+                        notifications, 1,
+                        "expired observer must hand off the ready notification"
+                    );
                     timed_out += 1;
                 }
                 Err(error) => {

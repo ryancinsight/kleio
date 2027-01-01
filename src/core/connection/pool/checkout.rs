@@ -13,6 +13,11 @@ use std::sync::{
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(test)]
+std::thread_local! {
+    pub(super) static TIMEOUT_HANDOFFS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl<F: ConnectionFactory + 'static> ConnectionPool<F>
 where
     F::Connection: 'static,
@@ -186,6 +191,8 @@ where
         drop(inner);
         if free_capacity || ready {
             self.connection_available.notify_one();
+            #[cfg(test)]
+            TIMEOUT_HANDOFFS.with(|count| count.set(count.get() + 1));
         }
         OxidbError::Other("Timeout waiting for connection".into())
     }
