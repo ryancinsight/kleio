@@ -4,7 +4,8 @@ This one-time current-base qualification is scoped to PR #227 and is part of
 all three existing required Rust CI checks. The comparator binds the checked
 PR head, exact reviewed engine tree, original base, locked registry inputs,
 and exact Atlas provider pin. It rejects production drift from that reviewed
-engine, keeps the baseline engine and lock unchanged, and adds exactly six
+engine except the explicitly pinned no-window range refinement and its
+regression, keeps the baseline engine and lock unchanged, and adds exactly six
 candidate test files in a **separately committed measurement-only overlay**.
 
 Each native platform uses freshly separated external role targets and build
@@ -31,3 +32,12 @@ Linux also compiles the all-feature package for wasm32. If the one-time
 historical qualifier is removed following qualification, preserve the
 ordinary regression tests, WASM check, and strict current-base required
 checks; recheck exact final production/lock identity before merging.
+
+
+Following the original primary-point timing failure, the unchanged window
+comparator runs first. Its original +10% and allocation gates still determine
+its verdict. The additional same-runner diagnostic builds exact baseline,
+provider-only b652240 and candidate roles in independent targets. Identical
+2048-query batches assert every point result, with warmup and balanced role
+triplets. It reports each triplet and pooled medians; diagnostic evidence does
+not override a failed original comparison.

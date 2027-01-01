@@ -10,6 +10,8 @@ LOCKS={**q.LOCKS,'provider':'b43db9719ca90fc543f10e665eb3979cb3e1eda612095bd3e9b
 TEST='point_cost_225'
 CASE='point_batch_cost_225'
 FIXTURE=f'tests/{TEST}.rs'
+ORDER=('baseline','provider','candidate','candidate','provider','baseline',
+       'candidate','provider','baseline','baseline','provider','candidate')
 
 def prepare(root,role,source):
     commit=REVISIONS[role]
@@ -98,6 +100,33 @@ def call(r,env,case,ignored):
     if ignored:argv+=['--ignored']
     return q.native(argv,cwd=r['source'],env=env,timeout=180,stdout_limit=32768,stderr_limit=262144)
 
+def summarize(rows):
+    actual={(x['seq'],x['role'],x['n'],x['sample']) for x in rows}
+    expected={(seq,role,n,sample) for seq,role in enumerate(ORDER) for n in (1024,8192) for sample in range(8)}
+    q.require(len(rows)==len(actual) and actual==expected,'diagnostic observation coverage mismatch')
+    summary=[]
+    for n in (1024,8192):
+        values={role:{key:statistics.median(x[key] for x in rows if x['role']==role and x['n']==n)
+                      for key in ('ns','calls','bytes')} for role in REVISIONS}
+        triplets=[]
+        for first in range(0,len(ORDER),3):
+            per_role={}
+            for role in REVISIONS:
+                samples=[x for x in rows if x['role']==role and x['n']==n and first<=x['seq']<first+3]
+                q.require(len(samples)==8,'diagnostic triplet incomplete')
+                per_role[role]={key:statistics.median(x[key] for x in samples) for key in ('ns','calls','bytes')}
+            triplets.append({'order':ORDER[first:first+3],'medians':per_role,
+                             'candidate_over_baseline':per_role['candidate']['ns']/per_role['baseline']['ns'],
+                             'provider_over_baseline':per_role['provider']['ns']/per_role['baseline']['ns'],
+                             'candidate_over_provider':per_role['candidate']['ns']/per_role['provider']['ns']})
+        summary.append({'n':n,'iterations':2048,'medians':values,'triplets':triplets,
+                        'candidate_over_baseline':values['candidate']['ns']/values['baseline']['ns'],
+                        'provider_over_baseline':values['provider']['ns']/values['baseline']['ns'],
+                        'candidate_over_provider':values['candidate']['ns']/values['provider']['ns'],
+                        'paired_ratio_medians':{key:statistics.median(t[key] for t in triplets) for key in
+                                                ('candidate_over_baseline','provider_over_baseline','candidate_over_provider')}})
+    return summary
+
 def main():
     q.RUN_DEADLINE=time.monotonic()+1800
     root=q.ROOT/'point-diagnostic';root.mkdir()
@@ -117,37 +146,15 @@ def main():
         cp=call(r,env,'thread_alloc::nested_shrink_charges_the_full_target_once',False)
         q.log_result(root/f'{role}-allocator.stdout',cp)
         m.passed(cp,'thread_alloc::nested_shrink_charges_the_full_target_once')
-    order=('baseline','provider','candidate','candidate','provider','baseline',
-           'candidate','provider','baseline','baseline','provider','candidate')
     rows=[]
-    for seq,role in enumerate(order):
+    for seq,role in enumerate(ORDER):
         r,env=roles[role]
         cp=call(r,env,CASE,True)
         q.log_result(root/f'{seq}-{role}.stdout',cp)
         for (_,sample),f in m.parse(cp,CASE,'point_batch',{'n':[1024,8192]},8).items():
             rows.append({'role':role,'seq':seq,'sample':sample,**f})
     q.write_json(root/'rows.json',rows)
-    summary=[]
-    for n in (1024,8192):
-        values={role:{key:statistics.median(x[key] for x in rows if x['role']==role and x['n']==n)
-                      for key in ('ns','calls','bytes')} for role in roles}
-        triplets=[]
-        for first in range(0,len(order),3):
-            per_role={}
-            for role in roles:
-                samples=[x for x in rows if x['role']==role and x['n']==n and first<=x['seq']<first+3]
-                q.require(len(samples)==8,'diagnostic triplet incomplete')
-                per_role[role]={key:statistics.median(x[key] for x in samples) for key in ('ns','calls','bytes')}
-            triplets.append({'order':order[first:first+3],'medians':per_role,
-                             'candidate_over_baseline':per_role['candidate']['ns']/per_role['baseline']['ns'],
-                             'provider_over_baseline':per_role['provider']['ns']/per_role['baseline']['ns'],
-                             'candidate_over_provider':per_role['candidate']['ns']/per_role['provider']['ns']})
-        summary.append({'n':n,'iterations':2048,'medians':values,'triplets':triplets,
-                        'candidate_over_baseline':values['candidate']['ns']/values['baseline']['ns'],
-                        'provider_over_baseline':values['provider']['ns']/values['baseline']['ns'],
-                        'candidate_over_provider':values['candidate']['ns']/values['provider']['ns'],
-                        'paired_ratio_medians':{key:statistics.median(t[key] for t in triplets) for key in
-                                                ('candidate_over_baseline','provider_over_baseline','candidate_over_provider')}})
+    summary=summarize(rows)
     for r,env in roles.values():verify_role(root,r,env)
     q.write_json(root/'summary.json',summary)
     print(json.dumps(summary,indent=2),flush=True)
