@@ -234,9 +234,8 @@ mod tests {
         graph.begin_transaction().unwrap();
         let temp_node_data = GraphData::new("temp".to_string());
         let temp_node_id = graph.add_node(temp_node_data.clone()).unwrap();
-        let temp_edge_id = graph
-            .add_edge(node1_id, temp_node_id, Relationship::new("TEMP".into()), None)
-            .unwrap();
+        let temp_edge_id =
+            graph.add_edge(node1_id, temp_node_id, Relationship::new("TEMP".into()), None).unwrap();
         assert_eq!(graph.get_node(temp_node_id).unwrap().unwrap().data, temp_node_data);
         assert_eq!(graph.get_edge(temp_edge_id).unwrap().unwrap().to_node, temp_node_id);
         assert!(graph.remove_node(node2_id).unwrap());
