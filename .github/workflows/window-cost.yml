@@ -29,6 +29,7 @@ jobs:
         with:
           ref: ${{ github.event.pull_request.head.sha }}
           path: candidate
+          fetch-depth: 0
           persist-credentials: false
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -46,3 +47,43 @@ jobs:
           cargo test --locked --release --test window_209 --test sql_wave2_parity_196
       - name: Compare release runtime and allocation attempts
         run: python3 candidate/tests/support/compare_windows.py control candidate
+
+      # Same-runner diagnostic for the observed primary-point timing dispersion.
+      # Preserve the original comparison and its failure status.
+      - name: Checkout exact Atlas diagnostic provider
+        if: always() && github.event.pull_request.number == 227
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: ryancinsight/atlas
+          ref: 35f487503a971e26cd52f9bc3444d4a88eb20421
+          path: atlas-provider
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            .github/actions/crate-release-identity/strict_checkout.py
+            scripts/process_tree.py
+            scripts/darwin_process.py
+            scripts/windows_process.py
+          persist-credentials: false
+          submodules: false
+          lfs: false
+
+      - name: Diagnose primary-point source and provider contributions
+        if: always() && github.event.pull_request.number == 227
+        env:
+          EXPECTED_BASE: ${{ github.event.pull_request.base.sha }}
+          EXPECTED_HEAD: ${{ github.event.pull_request.head.sha }}
+        run: python3 -B candidate/tests/support/paired225/point_diagnostic.py
+
+      - name: Retain primary-point diagnostic
+        if: always() && github.event.pull_request.number == 227
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: kleio225-point-diagnostic
+          path: |
+            ${{ runner.temp }}/kleio225-qualified/point-diagnostic/**/receipt.json
+            ${{ runner.temp }}/kleio225-qualified/point-diagnostic/**/metadata.json
+            ${{ runner.temp }}/kleio225-qualified/point-diagnostic/**/build.jsonl*
+            ${{ runner.temp }}/kleio225-qualified/point-diagnostic/*.stdout*
+            ${{ runner.temp }}/kleio225-qualified/point-diagnostic/*.json
+          if-no-files-found: error
+          retention-days: 14

@@ -17,7 +17,8 @@ OVERLAY=None
 TREES={}
 ALLOWED={'tests/support/paired225/qualification.py','tests/support/paired225/measure.py',
          'tests/support/paired225/README.md','.github/workflows/rust.yml',
-         'src/core/query/executor/relational/project.rs','tests/no_window_projection_225.rs'}
+         'src/core/query/executor/relational/project.rs','tests/no_window_projection_225.rs',
+         '.github/workflows/window-cost.yml','tests/support/paired225/point_diagnostic.py','tests/point_cost_225.rs'}
 PIN='35f487503a971e26cd52f9bc3444d4a88eb20421'
 PROVIDERS={
  'strict_checkout.py':'b940c7f106d8b9cf576523eeea202eeb5410bbfc5deff30f705a937e06cb550e',
@@ -73,11 +74,8 @@ def tree_records(root,commit):
   entries[path.decode()]=(mode,blob)
  return entries
 
-def prepare_sources():
- global OVERLAY
- candidate=SOURCES['candidate'];baseline=SOURCES['baseline']
+def validate_candidate(candidate):
  strict.strict_checkout(candidate,HEAD,required=('Cargo.toml','Cargo.lock'))
- strict.strict_checkout(baseline,BASE,required=('Cargo.toml','Cargo.lock'))
  old=tree_records(candidate,ENGINE_HEAD);new=tree_records(candidate,HEAD)
  changed={k for k in set(old)|set(new) if old.get(k)!=new.get(k)}
  require(changed==ALLOWED,'qualification edits/production drift from independently reviewed engine commit')
@@ -85,6 +83,11 @@ def prepare_sources():
  require(git(candidate,'merge-base',BASE,HEAD).decode().strip()==BASE,'candidate not derived from exact qualification base')
  require(git(candidate,'rev-parse',ENGINE_HEAD+'^{tree}').decode().strip()=='73fde683f3a1cfc666a64a86cd68f468f5122f81','reviewed source identity drift')
  TREES['candidate']=git(candidate,'rev-parse','HEAD^{tree}').decode().strip()
+def prepare_sources():
+ global OVERLAY
+ candidate=SOURCES['candidate'];baseline=SOURCES['baseline']
+ validate_candidate(candidate)
+ strict.strict_checkout(baseline,BASE,required=('Cargo.toml','Cargo.lock'))
  for name in HARNESS:
   path=f'tests/{name}.rs';target=baseline/path
   require(not target.exists(),'baseline overlay unexpectedly existed')
@@ -288,7 +291,7 @@ def distinct_artifacts(records):
   if 'artifact_path' in record:
    paths.append(record['artifact_path']);inodes.append(tuple(record['file_identity'][:2]))
  require(len(paths)==len(set(paths)) and len(inodes)==len(set(inodes)),'duplicate executable path or filesystem identity')
-def artifact_contract(lines,source,env,package_id):
+def artifact_contract(lines,source,env,package_id,*,harness=HARNESS):
  records={}
  finished=False
  for line in lines.splitlines():
@@ -300,7 +303,7 @@ def artifact_contract(lines,source,env,package_id):
    finished=True
   if obj['reason']!='compiler-artifact' or not obj.get('executable'):continue
   target=obj['target']; name=target['name']
-  if name not in HARNESS or target['kind']!=['test']:continue
+  if name not in harness or target['kind']!=['test']:continue
   require(name not in records and obj['fresh'] is False,'duplicate/reused benchmark artifact')
   require(obj['package_id']==package_id and Path(obj['manifest_path']).resolve()==source/'Cargo.toml','artifact package mismatch')
   require(Path(target['src_path']).resolve()==source/f'tests/{name}.rs','artifact source mismatch')
@@ -310,7 +313,7 @@ def artifact_contract(lines,source,env,package_id):
   profile=obj['profile']
   require(profile['test'] is True and profile['opt_level']=='3' and obj['features']==[],'nonrelease or unexpected feature artifact')
   records[name]={'test':name,'artifact_source':str(p),'profile':profile,'features':obj['features'],'fresh':False,'source_identity':identity}
- require(finished and set(records)==set(HARNESS),'incomplete Cargo benchmark artifact output')
+ require(finished and set(records)==set(harness),'incomplete Cargo benchmark artifact output')
  distinct_artifacts(records)
  return records
 
