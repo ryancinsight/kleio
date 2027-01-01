@@ -73,36 +73,34 @@ impl TfIdfEmbedder {
         Self { vocabulary, idf_scores, dimension }
     }
 
-    /// Calculate term frequency for a document
-    fn calculate_tf(&self, document: &Document) -> HashMap<String, f32> {
+    /// Calculate term frequency for a text string in a single pass without
+    /// materializing an intermediate `Vec<String>`.
+    fn calculate_tf_text(&self, text: &str) -> HashMap<String, f32> {
         let mut tf_map = HashMap::new();
-        let words: Vec<String> = document
-            .content
-            .to_lowercase()
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|s| s.len() > 2)
-            .map(String::from)
-            .collect();
+        let lowered = text.to_lowercase();
+        let mut total_words = 0usize;
 
-        let total_words = words.len() as f32;
-
-        for word in words {
-            *tf_map.entry(word).or_insert(0.0) += 1.0;
+        for word in lowered.split(|c: char| !c.is_alphanumeric()).filter(|s| s.len() > 2) {
+            total_words += 1;
+            if let Some(count) = tf_map.get_mut(word) {
+                *count += 1.0;
+            } else {
+                tf_map.insert(word.to_owned(), 1.0);
+            }
         }
 
-        // Normalize by document length
-        for tf in tf_map.values_mut() {
-            *tf /= total_words;
+        if total_words > 0 {
+            let inv_total = 1.0 / (total_words as f32);
+            for tf in tf_map.values_mut() {
+                *tf *= inv_total;
+            }
         }
 
         tf_map
     }
-}
 
-#[async_trait]
-impl EmbeddingModel for TfIdfEmbedder {
-    async fn embed_document(&self, document: &Document) -> Result<Embedding, OxidbError> {
-        let tf_map = self.calculate_tf(document);
+    fn embed_text(&self, text: &str) -> Embedding {
+        let tf_map = self.calculate_tf_text(text);
         let mut embedding = vec![0.0; self.dimension];
 
         for (word, tf) in tf_map {
@@ -115,21 +113,21 @@ impl EmbeddingModel for TfIdfEmbedder {
             }
         }
 
-        // Normalize the embedding vector
-        let magnitude: f32 = embedding.iter().map(|x| x * x).sum::<f32>().sqrt();
-        if magnitude > 0.0 {
-            for val in &mut embedding {
-                *val /= magnitude;
-            }
-        }
+        // Normalize in place using the shared hermes-simd kernel; leave zero vectors as zero.
+        let _ = crate::core::vector::similarity::normalize_in_place(&mut embedding);
 
-        Ok(Embedding::from(embedding))
+        Embedding::from(embedding)
+    }
+}
+
+#[async_trait]
+impl EmbeddingModel for TfIdfEmbedder {
+    async fn embed_document(&self, document: &Document) -> Result<Embedding, OxidbError> {
+        Ok(self.embed_text(&document.content))
     }
 
     async fn embed(&self, text: &str) -> Result<Embedding, OxidbError> {
-        // Create a temporary document to embed the text
-        let doc = Document::new("temp".to_string(), text.to_string());
-        self.embed_document(&doc).await
+        Ok(self.embed_text(text))
     }
 
     fn embedding_dimension(&self) -> usize {
@@ -137,15 +135,64 @@ impl EmbeddingModel for TfIdfEmbedder {
     }
 }
 
-/// A generic semantic embedding model that works with any document type
-pub struct SemanticEmbedder {
+/// Default feature extractor pipeline for [`SemanticEmbedder`].
+///
+/// Uses static enum dispatch for the built-in default extractors (zero heap
+/// boxing or vtable indirection) while retaining support for custom dynamic
+/// extractor lists via [`SemanticEmbedder::with_extractors`].
+pub enum FeatureExtractorPipeline {
+    Default(NamedEntityExtractor, ContentFeatureExtractor),
+    Custom(Vec<Box<dyn FeatureExtractor>>),
+}
+
+impl FeatureExtractor for FeatureExtractorPipeline {
+    fn extract_features(&self, text: &str) -> Vec<f32> {
+        let mut out = Vec::with_capacity(self.feature_count());
+        self.extract_features_into(text, &mut out);
+        out
+    }
+
+    fn extract_features_into(&self, text: &str, out: &mut Vec<f32>) {
+        match self {
+            Self::Default(ner, content) => {
+                ner.extract_features_into(text, out);
+                content.extract_features_into(text, out);
+            }
+            Self::Custom(extractors) => {
+                for extractor in extractors {
+                    extractor.extract_features_into(text, out);
+                }
+            }
+        }
+    }
+
+    fn feature_count(&self) -> usize {
+        match self {
+            Self::Default(ner, content) => ner.feature_count() + content.feature_count(),
+            Self::Custom(extractors) => extractors.iter().map(|e| e.feature_count()).sum(),
+        }
+    }
+}
+
+/// A generic semantic embedding model that monomorphizes over its feature extractor.
+///
+/// Defaults `E` to [`FeatureExtractorPipeline`] so [`SemanticEmbedder::new`] runs
+/// without heap-boxing extractors while [`SemanticEmbedder::with_extractor`] allows
+/// callers to monomorphize over any concrete [`FeatureExtractor`].
+pub struct SemanticEmbedder<E: FeatureExtractor = FeatureExtractorPipeline> {
     dimension: usize,
-    feature_extractors: Vec<Box<dyn FeatureExtractor>>,
+    extractor: E,
 }
 
 /// Trait for extracting features from documents
 pub trait FeatureExtractor: Send + Sync {
     fn extract_features(&self, text: &str) -> Vec<f32>;
+
+    /// Appends extracted features directly into `out` to avoid intermediate allocations.
+    fn extract_features_into(&self, text: &str, out: &mut Vec<f32>) {
+        out.extend(self.extract_features(text));
+    }
+
     fn feature_count(&self) -> usize;
 }
 
@@ -212,20 +259,19 @@ impl Default for NamedEntityExtractor {
 
 impl FeatureExtractor for NamedEntityExtractor {
     fn extract_features(&self, text: &str) -> Vec<f32> {
-        let text_lower = text.to_lowercase();
-        let mut features = vec![0.0; self.feature_count()];
+        let mut features = Vec::with_capacity(self.feature_count());
+        self.extract_features_into(text, &mut features);
+        features
+    }
 
-        let mut feature_idx = 0;
+    fn extract_features_into(&self, text: &str, out: &mut Vec<f32>) {
+        let text_lower = text.to_lowercase();
+        out.reserve(self.feature_count());
         for patterns in self.entity_patterns.values() {
             for pattern in patterns {
-                if text_lower.contains(pattern) {
-                    features[feature_idx] = 1.0;
-                }
-                feature_idx += 1;
+                out.push(if text_lower.contains(pattern) { 1.0 } else { 0.0 });
             }
         }
-
-        features
     }
 
     fn feature_count(&self) -> usize {
@@ -238,39 +284,50 @@ pub struct ContentFeatureExtractor;
 
 impl FeatureExtractor for ContentFeatureExtractor {
     fn extract_features(&self, text: &str) -> Vec<f32> {
-        let mut features = Vec::new();
+        let mut features = Vec::with_capacity(self.feature_count());
+        self.extract_features_into(text, &mut features);
+        features
+    }
 
-        // Document length features
-        let word_count = text.split_whitespace().count() as f32;
+    fn extract_features_into(&self, text: &str, out: &mut Vec<f32>) {
+        let mut word_count_usize = 0usize;
+        let mut total_word_len = 0usize;
+        let mut unique_words: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for word in text.split_whitespace() {
+            word_count_usize += 1;
+            total_word_len += word.len();
+            unique_words.insert(word);
+        }
+
+        let word_count = word_count_usize as f32;
         let char_count = text.len() as f32;
-        let sentence_count = text.matches('.').count() as f32;
+        let mut sentence_count = 0usize;
+        let mut punctuation_count = 0usize;
+        for b in text.bytes() {
+            if b == b'.' {
+                sentence_count += 1;
+            }
+            if b.is_ascii_punctuation() {
+                punctuation_count += 1;
+            }
+        }
 
-        // Normalize features
-        features.push((word_count / 1000.0).min(1.0)); // Words per 1000
-        features.push((char_count / 5000.0).min(1.0)); // Chars per 5000
-        features.push((sentence_count / 50.0).min(1.0)); // Sentences per 50
+        out.reserve(6);
+        out.push((word_count / 1000.0).min(1.0));
+        out.push((char_count / 5000.0).min(1.0));
+        out.push(((sentence_count as f32) / 50.0).min(1.0));
 
-        // Lexical diversity
-        let unique_words: std::collections::HashSet<&str> = text.split_whitespace().collect();
         let lexical_diversity =
             if word_count > 0.0 { unique_words.len() as f32 / word_count } else { 0.0 };
-        features.push(lexical_diversity);
+        out.push(lexical_diversity);
 
-        // Punctuation density
-        let punctuation_count = text.chars().filter(|c| c.is_ascii_punctuation()).count() as f32;
         let punctuation_density =
-            if char_count > 0.0 { punctuation_count / char_count } else { 0.0 };
-        features.push(punctuation_density);
+            if char_count > 0.0 { punctuation_count as f32 / char_count } else { 0.0 };
+        out.push(punctuation_density);
 
-        // Average word length
-        let avg_word_length = if word_count > 0.0 {
-            text.split_whitespace().map(|w| w.len()).sum::<usize>() as f32 / word_count
-        } else {
-            0.0
-        };
-        features.push((avg_word_length / 10.0).min(1.0)); // Normalize by max length 10
-
-        features
+        let avg_word_length =
+            if word_count > 0.0 { total_word_len as f32 / word_count } else { 0.0 };
+        out.push((avg_word_length / 10.0).min(1.0));
     }
 
     fn feature_count(&self) -> usize {
@@ -279,63 +336,53 @@ impl FeatureExtractor for ContentFeatureExtractor {
 }
 
 impl SemanticEmbedder {
-    /// Create a new semantic embedder with default feature extractors
+    /// Create a new semantic embedder with default static-dispatch feature extractors.
     pub fn new(dimension: usize) -> Self {
-        let feature_extractors: Vec<Box<dyn FeatureExtractor>> =
-            vec![Box::new(NamedEntityExtractor::new()), Box::new(ContentFeatureExtractor)];
-
-        Self { dimension, feature_extractors }
-    }
-
-    /// Create a semantic embedder with custom feature extractors
-    pub fn with_extractors(dimension: usize, extractors: Vec<Box<dyn FeatureExtractor>>) -> Self {
-        Self { dimension, feature_extractors: extractors }
-    }
-
-    /// Extract all features from text
-    fn extract_all_features(&self, text: &str) -> Vec<f32> {
-        let mut all_features = Vec::new();
-
-        for extractor in &self.feature_extractors {
-            let mut features = extractor.extract_features(text);
-            all_features.append(&mut features);
+        Self {
+            dimension,
+            extractor: FeatureExtractorPipeline::Default(
+                NamedEntityExtractor::new(),
+                ContentFeatureExtractor,
+            ),
         }
+    }
 
-        // Pad or truncate to desired dimension
+    /// Create a semantic embedder with custom dynamic feature extractors.
+    pub fn with_extractors(dimension: usize, extractors: Vec<Box<dyn FeatureExtractor>>) -> Self {
+        Self { dimension, extractor: FeatureExtractorPipeline::Custom(extractors) }
+    }
+}
+
+impl<E: FeatureExtractor> SemanticEmbedder<E> {
+    /// Create a semantic embedder monomorphized over a concrete feature extractor.
+    pub fn with_extractor(dimension: usize, extractor: E) -> Self {
+        Self { dimension, extractor }
+    }
+
+    /// Extract all features from text into a single pre-sized buffer.
+    fn extract_all_features(&self, text: &str) -> Vec<f32> {
+        let mut all_features =
+            Vec::with_capacity(self.dimension.max(self.extractor.feature_count()));
+        self.extractor.extract_features_into(text, &mut all_features);
         all_features.resize(self.dimension, 0.0);
-
         all_features
+    }
+
+    fn embed_text(&self, text: &str) -> Embedding {
+        let mut features = self.extract_all_features(text);
+        let _ = crate::core::vector::similarity::normalize_in_place(&mut features);
+        Embedding::from(features)
     }
 }
 
 #[async_trait]
-impl EmbeddingModel for SemanticEmbedder {
+impl<E: FeatureExtractor> EmbeddingModel for SemanticEmbedder<E> {
     async fn embed_document(&self, document: &Document) -> Result<Embedding, OxidbError> {
-        let features = self.extract_all_features(&document.content);
-
-        // Normalize the feature vector
-        let magnitude: f32 = features.iter().map(|x| x * x).sum::<f32>().sqrt();
-        let normalized_features = if magnitude > 0.0 {
-            features.iter().map(|x| x / magnitude).collect()
-        } else {
-            features
-        };
-
-        Ok(Embedding::from(normalized_features))
+        Ok(self.embed_text(&document.content))
     }
 
     async fn embed(&self, text: &str) -> Result<Embedding, OxidbError> {
-        let features = self.extract_all_features(text);
-
-        // Normalize the feature vector
-        let magnitude: f32 = features.iter().map(|x| x * x).sum::<f32>().sqrt();
-        let normalized_features = if magnitude > 0.0 {
-            features.iter().map(|x| x / magnitude).collect()
-        } else {
-            features
-        };
-
-        Ok(Embedding::from(normalized_features))
+        Ok(self.embed_text(text))
     }
 
     fn embedding_dimension(&self) -> usize {
@@ -406,6 +453,25 @@ mod tests {
             // Should have some non-zero values
             let has_features = embedding.vector.iter().any(|&x| x > 0.0);
             assert!(has_features, "Should extract some features");
+
+            // Dynamic custom extractor list matches static default pipeline exactly.
+            let dyn_embedder = SemanticEmbedder::with_extractors(
+                30,
+                vec![Box::new(NamedEntityExtractor::new()), Box::new(ContentFeatureExtractor)],
+            );
+            let dyn_embedding = dyn_embedder.embed(&doc.content).await.unwrap();
+            assert_eq!(embedding.vector, dyn_embedding.vector);
+
+            // Concrete monomorphized extractor without boxing.
+            let content_only = SemanticEmbedder::with_extractor(6, ContentFeatureExtractor);
+            let content_emb = content_only.embed(&doc.content).await.unwrap();
+            assert_eq!(content_emb.vector.len(), 6);
+            let norm: f32 = content_emb.vector.iter().map(|x| x * x).sum::<f32>().sqrt();
+            assert!((norm - 1.0).abs() < 1e-5);
+
+            // Empty text produces zero vector without NaN.
+            let empty_emb = content_only.embed("").await.unwrap();
+            assert_eq!(empty_emb.vector, vec![0.0; 6]);
         });
     }
 

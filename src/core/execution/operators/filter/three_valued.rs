@@ -49,8 +49,76 @@ impl Tribool {
     }
 }
 
-/// Evaluate a predicate expression under exact SQL 3VL semantics.
+/// Evaluate a predicate expression iteratively under exact SQL 3VL semantics.
+/// Avoids call-stack overflow on deeply nested predicates and eliminates
+/// per-row heap allocations for simple leaf predicates and `AND`/`OR` dispatch.
 pub(crate) fn eval_three_valued(
+    tuple: &Tuple,
+    predicate: &Expression,
+    schema: Option<&Arc<Schema>>,
+) -> Result<Tribool, OxidbError> {
+    enum EvalFrame<'a> {
+        Not,
+        AndAfterLeft(&'a Expression),
+        AndCombine(Tribool),
+        OrAfterLeft(&'a Expression),
+        OrCombine(Tribool),
+    }
+
+    let mut stack: Vec<EvalFrame<'_>> = Vec::new();
+    let mut current = predicate;
+
+    'eval: loop {
+        let mut val = loop {
+            match current {
+                Expression::UnaryOp { op, expr } if op.eq_ignore_ascii_case("NOT") => {
+                    stack.push(EvalFrame::Not);
+                    current = expr;
+                }
+                Expression::BinaryOp { left, op, right } if op.eq_ignore_ascii_case("AND") => {
+                    stack.push(EvalFrame::AndAfterLeft(right));
+                    current = left;
+                }
+                Expression::BinaryOp { left, op, right } if op.eq_ignore_ascii_case("OR") => {
+                    stack.push(EvalFrame::OrAfterLeft(right));
+                    current = left;
+                }
+                Expression::BinaryOp { op, .. } => {
+                    return Err(OxidbError::NotImplemented {
+                        feature: format!("Logical operator '{op}' not implemented in BinaryOp."),
+                    });
+                }
+                leaf => break eval_three_valued_leaf(tuple, leaf, schema)?,
+            }
+        };
+
+        while let Some(frame) = stack.pop() {
+            match frame {
+                EvalFrame::Not => val = val.not(),
+                EvalFrame::AndAfterLeft(right) => {
+                    if val != Tribool::False {
+                        stack.push(EvalFrame::AndCombine(val));
+                        current = right;
+                        continue 'eval;
+                    }
+                }
+                EvalFrame::AndCombine(lhs) => val = lhs.and(val),
+                EvalFrame::OrAfterLeft(right) => {
+                    if val != Tribool::True {
+                        stack.push(EvalFrame::OrCombine(val));
+                        current = right;
+                        continue 'eval;
+                    }
+                }
+                EvalFrame::OrCombine(lhs) => val = lhs.or(val),
+            }
+        }
+
+        return Ok(val);
+    }
+}
+
+fn eval_three_valued_leaf(
     tuple: &Tuple,
     predicate: &Expression,
     schema: Option<&Arc<Schema>>,
@@ -69,30 +137,6 @@ pub(crate) fn eval_three_valued(
                 ))),
             }
         }
-        Expression::UnaryOp { op, expr } if op.eq_ignore_ascii_case("NOT") => {
-            Ok(eval_three_valued(tuple, expr, schema)?.not())
-        }
-        Expression::BinaryOp { left, op, right } => match op.to_ascii_uppercase().as_str() {
-            "AND" => {
-                let lhs = eval_three_valued(tuple, left, schema)?;
-                if lhs == Tribool::False {
-                    return Ok(Tribool::False);
-                }
-                let rhs = eval_three_valued(tuple, right, schema)?;
-                Ok(lhs.and(rhs))
-            }
-            "OR" => {
-                let lhs = eval_three_valued(tuple, left, schema)?;
-                if lhs == Tribool::True {
-                    return Ok(Tribool::True);
-                }
-                let rhs = eval_three_valued(tuple, right, schema)?;
-                Ok(lhs.or(rhs))
-            }
-            _ => Err(OxidbError::NotImplemented {
-                feature: format!("Logical operator '{op}' not implemented in BinaryOp."),
-            }),
-        },
         Expression::CompareOp { left, op, right } => eval_compare(tuple, left, op, right, schema),
         Expression::InList { expr, list, negated } => {
             let lhs = FilterOperator::eval_operand(tuple, expr, schema)?;

@@ -22,7 +22,7 @@ fn test_cosine_similarity() {
     let b = vec![4.0, 5.0, 6.0];
 
     let similarity = cosine_similarity(&a, &b).unwrap();
-    assert!(similarity > 0.9); // Should be high similarity
+    assert!(similarity > 0.9);
 }
 
 #[test]
@@ -45,17 +45,14 @@ fn test_vector_index() {
 fn test_similarity_search() {
     let mut index = VectorIndex::new(3);
 
-    // Add some test vectors
     index.add(vec![1.0, 0.0, 0.0], TestValue("x-axis".to_string())).unwrap();
     index.add(vec![0.0, 1.0, 0.0], TestValue("y-axis".to_string())).unwrap();
     index.add(vec![0.0, 0.0, 1.0], TestValue("z-axis".to_string())).unwrap();
 
-    // Search for vector similar to x-axis
     let query = vec![0.9, 0.1, 0.0];
     let results = similarity_search(&query, &index, 2).unwrap();
 
     assert_eq!(results.len(), 2);
-    // First result should be most similar (x-axis)
     assert!(results[0].similarity > results[1].similarity);
 }
 
@@ -63,19 +60,14 @@ fn test_similarity_search() {
 fn test_bulk_similarity_search() {
     let mut index = VectorIndex::new(2);
 
-    // Add test vectors
     index.add(vec![1.0, 0.0], TestValue("x".to_string())).unwrap();
     index.add(vec![0.0, 1.0], TestValue("y".to_string())).unwrap();
 
-    // Multiple queries
-    let queries = vec![
-        vec![1.0, 0.1], // Similar to x
-        vec![0.1, 1.0], // Similar to y
-    ];
+    let queries = vec![vec![1.0, 0.1], vec![0.1, 1.0]];
 
     let results = bulk_similarity_search(&queries, &index, 1).unwrap();
     assert_eq!(results.len(), 2);
-    assert_eq!(results[0].len(), 1); // Each query returns 1 result
+    assert_eq!(results[0].len(), 1);
     assert_eq!(results[1].len(), 1);
 
     let all = bulk_similarity_search(&queries, &index, usize::MAX).unwrap();
@@ -94,7 +86,7 @@ fn test_slice_based_search() {
     let results = slice_based_search(&query, &vector_slices, &data, 1).unwrap();
 
     assert_eq!(results.len(), 1);
-    assert!(results[0].similarity > 0.9); // Should find x-axis vector
+    assert!(results[0].similarity > 0.9);
 }
 
 #[test]
@@ -130,11 +122,9 @@ fn test_database_value_serialization() {
 
 #[test]
 fn test_iterator_optimization_patterns() {
-    // Test that our iterator patterns work correctly
     let data: Vec<f32> = (0..1000).map(|i| i as f32).collect();
     let chunks: Vec<&[f32]> = data.chunks(100).collect();
 
-    // This pattern should be auto-vectorized by LLVM
     let sum: f32 = chunks.iter().map(|chunk| chunk.iter().sum::<f32>()).sum();
 
     let expected: f32 = (0..1000).map(|i| i as f32).sum();

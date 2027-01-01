@@ -1303,3 +1303,135 @@ fn issue_91_depth_256_populated_boundary_and_explicit_tx_preservation() {
     assert_eq!(std::fs::read(&wal_path).unwrap_or_default(), wal_before);
     executor.execute_command(Command::CommitTransaction).unwrap();
 }
+
+#[test]
+fn iterative_predicate_pipeline_runs_depth_256_on_512kib_stack_and_multicolumn_hash_join() {
+    // 1. Depth-256 mixed AND/OR/NOT tree must execute cleanly even on a 512 KiB thread stack
+    //    (the default macOS pthread stack size).
+    let handle = std::thread::Builder::new()
+        .stack_size(512 * 1024)
+        .spawn(|| {
+            let dir = tempfile::tempdir().unwrap();
+            let store = SimpleFileKvStore::new(dir.path().join("kv.db")).unwrap();
+            let wal_writer = WalWriter::new(dir.path().join("wal.log"), WalWriterConfig::default());
+            let mut executor = QueryExecutor::new(
+                store,
+                dir.path().to_path_buf(),
+                wal_writer,
+                Arc::new(LogManager::new()),
+            )
+            .unwrap();
+
+            Command::CreateTable {
+                table_name: "t".into(),
+                columns: vec![ColumnDef {
+                    name: "id".into(),
+                    data_type: ColumnType::Integer,
+                    is_primary_key: true,
+                    is_unique: true,
+                    is_nullable: false,
+                    is_auto_increment: false,
+                    default_expr: None,
+                    check_expr: None,
+                    sequence: None,
+                }],
+                if_not_exists: false,
+            }
+            .process(&mut executor)
+            .unwrap();
+
+            let mut batch = kleio::core::query::row_batch::RowBatch::new();
+            batch.push_row([DataType::Integer(1)]);
+            batch.push_row([DataType::Integer(2)]);
+            executor
+                .execute_command(Command::SqlInsert {
+                    table_name: "t".into(),
+                    columns: None,
+                    values: batch,
+                })
+                .unwrap();
+
+            let leaf = SqlConditionTree::Comparison(SqlSimpleCondition {
+                column: "id".into(),
+                operator: "=".into(),
+                value: ConditionValue::Literal(DataType::Integer(1)),
+            });
+            let mut tree = leaf.clone();
+            for depth in 0..256 {
+                tree = match depth % 3 {
+                    0 => SqlConditionTree::Not(Box::new(tree)),
+                    1 => SqlConditionTree::And(
+                        Box::new(tree),
+                        Box::new(SqlConditionTree::BooleanLiteral(true)),
+                    ),
+                    _ => SqlConditionTree::Or(
+                        Box::new(SqlConditionTree::BooleanLiteral(false)),
+                        Box::new(tree),
+                    ),
+                };
+            }
+            // Depth 0..256 has 86 NOT layers (even -> same truth value as `id = 1`).
+            let res = Command::Select {
+                columns: SelectColumnSpec::All,
+                source: "t".into(),
+                condition: Some(tree),
+                order_by: None,
+                limit: None,
+            }
+            .process(&mut executor)
+            .unwrap();
+            let kleio::core::query::executor::ExecutionResult::Query { rows, .. } = res else {
+                panic!("expected Query result");
+            };
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].as_ref(), &[DataType::Integer(1)]);
+        })
+        .unwrap();
+    handle.join().unwrap();
+
+    // 2. Single-key and multi-key hash joins with duplicate keys and outer join kinds
+    //    must match CROSS JOIN + WHERE and preserve unmatched NULL rows.
+    let dir = tempfile::tempdir().unwrap();
+    let mut db = Connection::open_sql_transactional(dir.path().join("mjoin")).unwrap();
+    db.execute("CREATE TABLE a (id INTEGER PRIMARY KEY, k1 INTEGER, k2 TEXT, v INTEGER)").unwrap();
+    db.execute("CREATE TABLE b (id INTEGER PRIMARY KEY, k1 INTEGER, k2 TEXT, w INTEGER)").unwrap();
+    db.execute(
+        "INSERT INTO a VALUES (1, 10, 'x', 100), (2, 10, 'x', 200), (3, 20, 'y', 300), (4, NULL, 'z', 400)",
+    )
+    .unwrap();
+    db.execute(
+        "INSERT INTO b VALUES (10, 10, 'x', 1), (11, 10, 'x', 2), (12, 30, 'w', 3), (13, NULL, 'z', 4)",
+    )
+    .unwrap();
+
+    let inner_multi = data_rows(
+        db.query(
+            "SELECT a.id, b.id FROM a INNER JOIN b ON a.k1 = b.k1 AND a.k2 = b.k2 ORDER BY a.id, b.id",
+        )
+        .unwrap(),
+    );
+    let cross_multi = data_rows(
+        db.query(
+            "SELECT a.id, b.id FROM a CROSS JOIN b WHERE a.k1 = b.k1 AND a.k2 = b.k2 ORDER BY a.id, b.id",
+        )
+        .unwrap(),
+    );
+    assert_eq!(inner_multi, cross_multi);
+    assert_eq!(
+        inner_multi,
+        vec![
+            vec![Value::Integer(1), Value::Integer(10)],
+            vec![Value::Integer(1), Value::Integer(11)],
+            vec![Value::Integer(2), Value::Integer(10)],
+            vec![Value::Integer(2), Value::Integer(11)],
+        ]
+    );
+
+    let full_multi = data_rows(
+        db.query(
+            "SELECT a.id, b.id FROM a FULL OUTER JOIN b ON a.k1 = b.k1 AND a.k2 = b.k2 ORDER BY a.id, b.id",
+        )
+        .unwrap(),
+    );
+    assert_eq!(full_multi.len(), 8); // 4 matched + 2 left-only (a.3, a.4) + 2 right-only (b.12, b.13)
+}

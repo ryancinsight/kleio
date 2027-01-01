@@ -10,12 +10,18 @@
 //! - Interface Segregation: Focused interfaces for different vector operations
 //! - Dependency Inversion: Depends on abstractions, not concrete implementations
 
+pub mod search;
 pub mod similarity;
 pub mod storage;
 pub mod transaction; // Added ACID transaction support
 
 // Re-export key types and functions for convenience
-pub use similarity::{cosine_similarity, dot_product, SimilarityMetric};
+pub use search::{
+    batch_vector_operations, bulk_similarity_search, similarity_search, slice_based_search,
+    BulkSimilarityResults, DatabaseValue, OperationResult, SerializationError, SimilarityResult,
+    VectorError, VectorIndex, VectorOperation, VectorSlices,
+};
+pub use similarity::{cosine_similarity, dot_product, normalize_in_place, SimilarityMetric};
 pub use storage::{VectorEntry, VectorStore};
 pub use transaction::{TransactionId, VectorTransactionManager};
 
@@ -66,17 +72,7 @@ impl VectorOperations for VectorData {
     }
 
     fn normalize(&mut self) -> Result<(), OxidbError> {
-        let magnitude: f32 = self.data.iter().map(|x| x.powi(2)).sum::<f32>().sqrt();
-
-        if magnitude == 0.0 {
-            return Err(OxidbError::VectorMagnitudeZero);
-        }
-
-        for value in &mut self.data {
-            *value /= magnitude;
-        }
-
-        Ok(())
+        similarity::normalize_in_place(&mut self.data)
     }
 
     fn is_valid(&self) -> bool {

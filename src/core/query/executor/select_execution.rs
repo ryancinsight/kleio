@@ -309,49 +309,106 @@ pub(super) fn command_condition_tree_to_ast_condition_tree<
 ) -> Result<crate::core::query::sql::ast::ConditionTree, OxidbError> {
     use crate::core::query::commands::SqlConditionTree as Src;
     use crate::core::query::sql::ast::ConditionTree as Dst;
-    match sql_tree {
-        Src::Comparison(sql_simple_cond) => {
-            Ok(Dst::Comparison(crate::core::query::sql::ast::Condition {
-                column: sql_simple_cond.column.clone(),
-                operator: sql_simple_cond.operator.clone(),
-                value: condition_value_to_ast(&sql_simple_cond.value)?,
-            }))
-        }
-        Src::And(left_sql, right_sql) => Ok(Dst::And(
-            Box::new(command_condition_tree_to_ast_condition_tree(left_sql, _executor)?),
-            Box::new(command_condition_tree_to_ast_condition_tree(right_sql, _executor)?),
-        )),
-        Src::Or(left_sql, right_sql) => Ok(Dst::Or(
-            Box::new(command_condition_tree_to_ast_condition_tree(left_sql, _executor)?),
-            Box::new(command_condition_tree_to_ast_condition_tree(right_sql, _executor)?),
-        )),
-        Src::Not(sql_cond) => Ok(Dst::Not(Box::new(command_condition_tree_to_ast_condition_tree(
-            sql_cond, _executor,
-        )?))),
-        Src::InList { column, values, negated } => Ok(Dst::InList {
-            column: column.clone(),
-            values: values.iter().map(condition_value_to_ast).collect::<Result<Vec<_>, _>>()?,
-            negated: *negated,
-        }),
-        Src::Between { column, low, high, negated } => Ok(Dst::Between {
-            column: column.clone(),
-            low: condition_value_to_ast(low)?,
-            high: condition_value_to_ast(high)?,
-            negated: *negated,
-        }),
-        Src::Like { column, pattern, case_insensitive, negated } => Ok(Dst::Like {
-            column: column.clone(),
-            pattern: condition_value_to_ast(pattern)?,
-            case_insensitive: *case_insensitive,
-            negated: *negated,
-        }),
-        Src::IsDistinctFrom { left, right, negated } => Ok(Dst::IsDistinctFrom {
-            left: condition_value_to_ast(left)?,
-            right: condition_value_to_ast(right)?,
-            negated: *negated,
-        }),
-        Src::BooleanLiteral(value) => Ok(Dst::BooleanLiteral(*value)),
+
+    enum Frame<'a> {
+        Visit(&'a Src),
+        BuildAnd,
+        BuildOr,
+        BuildNot,
     }
+
+    let mut work = vec![Frame::Visit(sql_tree)];
+    let mut results: Vec<Dst> = Vec::new();
+
+    while let Some(frame) = work.pop() {
+        match frame {
+            Frame::Visit(node) => match node {
+                Src::Comparison(sql_simple_cond) => {
+                    results.push(Dst::Comparison(crate::core::query::sql::ast::Condition {
+                        column: sql_simple_cond.column.clone(),
+                        operator: sql_simple_cond.operator.clone(),
+                        value: condition_value_to_ast(&sql_simple_cond.value)?,
+                    }));
+                }
+                Src::And(left_sql, right_sql) => {
+                    work.push(Frame::BuildAnd);
+                    work.push(Frame::Visit(right_sql));
+                    work.push(Frame::Visit(left_sql));
+                }
+                Src::Or(left_sql, right_sql) => {
+                    work.push(Frame::BuildOr);
+                    work.push(Frame::Visit(right_sql));
+                    work.push(Frame::Visit(left_sql));
+                }
+                Src::Not(sql_cond) => {
+                    work.push(Frame::BuildNot);
+                    work.push(Frame::Visit(sql_cond));
+                }
+                Src::InList { column, values, negated } => {
+                    results.push(Dst::InList {
+                        column: column.clone(),
+                        values: values
+                            .iter()
+                            .map(condition_value_to_ast)
+                            .collect::<Result<Vec<_>, _>>()?,
+                        negated: *negated,
+                    });
+                }
+                Src::Between { column, low, high, negated } => {
+                    results.push(Dst::Between {
+                        column: column.clone(),
+                        low: condition_value_to_ast(low)?,
+                        high: condition_value_to_ast(high)?,
+                        negated: *negated,
+                    });
+                }
+                Src::Like { column, pattern, case_insensitive, negated } => {
+                    results.push(Dst::Like {
+                        column: column.clone(),
+                        pattern: condition_value_to_ast(pattern)?,
+                        case_insensitive: *case_insensitive,
+                        negated: *negated,
+                    });
+                }
+                Src::IsDistinctFrom { left, right, negated } => {
+                    results.push(Dst::IsDistinctFrom {
+                        left: condition_value_to_ast(left)?,
+                        right: condition_value_to_ast(right)?,
+                        negated: *negated,
+                    });
+                }
+                Src::BooleanLiteral(value) => results.push(Dst::BooleanLiteral(*value)),
+            },
+            Frame::BuildAnd => {
+                let right = results.pop().ok_or_else(|| {
+                    OxidbError::Internal("Condition conversion stack underflow".to_string())
+                })?;
+                let left = results.pop().ok_or_else(|| {
+                    OxidbError::Internal("Condition conversion stack underflow".to_string())
+                })?;
+                results.push(Dst::And(Box::new(left), Box::new(right)));
+            }
+            Frame::BuildOr => {
+                let right = results.pop().ok_or_else(|| {
+                    OxidbError::Internal("Condition conversion stack underflow".to_string())
+                })?;
+                let left = results.pop().ok_or_else(|| {
+                    OxidbError::Internal("Condition conversion stack underflow".to_string())
+                })?;
+                results.push(Dst::Or(Box::new(left), Box::new(right)));
+            }
+            Frame::BuildNot => {
+                let inner = results.pop().ok_or_else(|| {
+                    OxidbError::Internal("Condition conversion stack underflow".to_string())
+                })?;
+                results.push(Dst::Not(Box::new(inner)));
+            }
+        }
+    }
+
+    results
+        .pop()
+        .ok_or_else(|| OxidbError::Internal("Condition conversion produced no result".to_string()))
 }
 
 #[cfg(test)]

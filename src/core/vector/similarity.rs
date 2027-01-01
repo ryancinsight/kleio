@@ -217,6 +217,39 @@ pub fn euclidean_distance(v1: &[f32], v2: &[f32]) -> Result<f32, OxidbError> {
     Ok(sum_sq_f64.sqrt() as f32)
 }
 
+/// Normalizes `v` in place to unit L2 norm using `hermes-simd` for the fast path
+/// and falling back to `f64` scaling when intermediate squares overflow or underflow.
+///
+/// # Errors
+/// Returns `OxidbError::VectorMagnitudeZero` if `v` is empty or has zero magnitude.
+pub fn normalize_in_place(v: &mut [f32]) -> Result<(), OxidbError> {
+    if v.is_empty() {
+        return Err(OxidbError::VectorMagnitudeZero);
+    }
+
+    let norm_sq = hermes_simd::dot(v, v).unwrap_or(0.0);
+    if norm_sq.is_finite() && norm_sq >= f32::MIN_POSITIVE {
+        let inv_mag = 1.0_f32 / norm_sq.sqrt();
+        if inv_mag.is_finite() && inv_mag > 0.0 {
+            for x in v {
+                *x *= inv_mag;
+            }
+            return Ok(());
+        }
+    }
+
+    // Fallback to f64 for extreme magnitudes (e.g. ~1e20 or ~1e-25) or non-finite values.
+    let norm_sq_f64: f64 = v.iter().map(|&x| f64::from(x) * f64::from(x)).sum();
+    if norm_sq_f64 == 0.0 {
+        return Err(OxidbError::VectorMagnitudeZero);
+    }
+    let mag_f64 = norm_sq_f64.sqrt();
+    for x in v {
+        *x = (f64::from(*x) / mag_f64) as f32;
+    }
+    Ok(())
+}
+
 /// Computes similarity scores between `query` and each candidate vector in order.
 ///
 /// Uses Moirai's adaptive data-parallel runtime (`moirai-parallel`) over `hermes-simd`
@@ -423,5 +456,33 @@ mod tests {
             4.0e-22_f32,
             epsilon = 1e-27
         );
+    }
+
+    #[test]
+    fn test_normalize_in_place_normal_extreme_and_zero() {
+        assert!(matches!(normalize_in_place(&mut []), Err(OxidbError::VectorMagnitudeZero)));
+        assert!(matches!(
+            normalize_in_place(&mut [0.0, 0.0, 0.0]),
+            Err(OxidbError::VectorMagnitudeZero)
+        ));
+
+        let mut normal = vec![3.0_f32, 4.0];
+        normalize_in_place(&mut normal).unwrap();
+        assert_relative_eq!(normal[0], 0.6, epsilon = 1e-6);
+        assert_relative_eq!(normal[1], 0.8, epsilon = 1e-6);
+
+        // Large coordinates (~1e20) would overflow f32 squares; f64 fallback normalizes accurately.
+        let mut big = vec![1.0e20_f32; 16];
+        normalize_in_place(&mut big).unwrap();
+        for &x in &big {
+            assert_relative_eq!(x, 0.25, epsilon = 1e-6);
+        }
+
+        // Tiny coordinates (~1e-25) would underflow f32 squares; f64 fallback normalizes accurately.
+        let mut tiny = vec![1.0e-25_f32; 16];
+        normalize_in_place(&mut tiny).unwrap();
+        for &x in &tiny {
+            assert_relative_eq!(x, 0.25, epsilon = 1e-6);
+        }
     }
 }

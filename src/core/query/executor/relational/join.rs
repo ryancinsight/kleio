@@ -6,6 +6,7 @@ use super::eval::{eval_expr, eval_predicate, resolve_column_index, ColInfo, Eval
 use crate::core::common::types::Decimal;
 use crate::core::common::OxidbError;
 use crate::core::types::{DataType, HashableVectorData, JsonSafeMap};
+use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -23,8 +24,73 @@ pub(super) enum CanonicalJoinKey {
     Interval(i32, i32, i64),
     Uuid([u8; 16]),
     Json(String),
-    Vector(HashableVectorData),
-    Map(JsonSafeMap),
+    Vector(Box<HashableVectorData>),
+    Map(Box<JsonSafeMap>),
+}
+
+const _: () = assert!(std::mem::size_of::<CanonicalJoinKey>() <= 32);
+
+enum RowMatches {
+    One(usize),
+    Many(Vec<usize>),
+}
+
+const _: () = assert!(std::mem::size_of::<RowMatches>() <= 24);
+
+impl RowMatches {
+    #[inline]
+    fn push(&mut self, idx: usize) {
+        match self {
+            Self::One(first) => {
+                let prev = *first;
+                *self = Self::Many(vec![prev, idx]);
+            }
+            Self::Many(list) => list.push(idx),
+        }
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[usize] {
+        match self {
+            Self::One(idx) => std::slice::from_ref(idx),
+            Self::Many(list) => list.as_slice(),
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum KeySource<'a> {
+    Column(usize),
+    Expr(&'a ScalarExpr),
+}
+
+impl<'a> KeySource<'a> {
+    fn resolve(expr: &'a ScalarExpr, layout: &[ColInfo]) -> Self {
+        if let ScalarExpr::Column { table, name } = expr {
+            if let Ok(idx) = resolve_column_index(layout, table.as_deref(), name) {
+                return Self::Column(idx);
+            }
+        }
+        Self::Expr(expr)
+    }
+
+    #[inline]
+    fn eval(
+        self,
+        layout: &[ColInfo],
+        row: &[DataType],
+        params: &[DataType],
+    ) -> Result<Option<CanonicalJoinKey>, OxidbError> {
+        match self {
+            Self::Column(idx) => Ok(canonicalize_value(row.get(idx).unwrap_or(&DataType::Null))),
+            Self::Expr(expr) => {
+                let ctx = EvalCtx::new(layout, row, params);
+                let mut cursor = 0;
+                let val = eval_expr(expr, &ctx, &mut cursor)?;
+                Ok(canonicalize_value(&val))
+            }
+        }
+    }
 }
 
 fn canonicalize_decimal(d: Decimal) -> CanonicalJoinKey {
@@ -113,8 +179,8 @@ pub(super) fn canonicalize_value(val: &DataType) -> Option<CanonicalJoinKey> {
         DataType::Interval(iv) => Some(CanonicalJoinKey::Interval(iv.months, iv.days, iv.micros)),
         DataType::Uuid(u) => Some(CanonicalJoinKey::Uuid(*u)),
         DataType::JsonBlob(j) => Some(CanonicalJoinKey::Json(j.0.to_string())),
-        DataType::Vector(v) => Some(CanonicalJoinKey::Vector(v.clone())),
-        DataType::Map(m) => Some(CanonicalJoinKey::Map(m.clone())),
+        DataType::Vector(v) => Some(CanonicalJoinKey::Vector(Box::new(v.clone()))),
+        DataType::Map(m) => Some(CanonicalJoinKey::Map(Box::new(m.clone()))),
     }
 }
 
@@ -180,23 +246,21 @@ fn extract_equi_pairs<'a>(
     }
 }
 
-fn eval_key_tuple(
-    exprs: &[&ScalarExpr],
+fn eval_key_tuple_into(
+    sources: &[KeySource<'_>],
     layout: &[ColInfo],
     row: &[DataType],
     params: &[DataType],
-) -> Result<Option<Vec<CanonicalJoinKey>>, OxidbError> {
-    let ctx = EvalCtx::new(layout, row, params);
-    let mut keys = Vec::with_capacity(exprs.len());
-    for expr in exprs {
-        let mut cursor = 0;
-        let val = eval_expr(expr, &ctx, &mut cursor)?;
-        let Some(ck) = canonicalize_value(&val) else {
-            return Ok(None);
+    out: &mut Vec<CanonicalJoinKey>,
+) -> Result<bool, OxidbError> {
+    out.clear();
+    for &src in sources {
+        let Some(ck) = src.eval(layout, row, params)? else {
+            return Ok(false);
         };
-        keys.push(ck);
+        out.push(ck);
     }
-    Ok(Some(keys))
+    Ok(true)
 }
 
 pub(super) fn execute_join(
@@ -210,30 +274,49 @@ pub(super) fn execute_join(
         if let Some(cond) = on {
             let mut pairs = Vec::new();
             extract_equi_pairs(cond, &left.layout, &right.layout, &mut pairs);
+            if let &[(left_expr, right_expr)] = pairs.as_slice() {
+                return execute_hash_join_single(
+                    kind, left, right, cond, left_expr, right_expr, params,
+                );
+            }
             if !pairs.is_empty() {
-                return execute_hash_join(kind, left, right, cond, &pairs, params);
+                return execute_hash_join_multi(kind, left, right, cond, &pairs, params);
             }
         }
     }
     execute_nested_loop_join(kind, left, right, on, params)
 }
 
-fn execute_hash_join(
+#[inline]
+fn insert_match<K: Eq + std::hash::Hash>(
+    table: &mut HashMap<K, RowMatches>,
+    key: K,
+    row_idx: usize,
+) {
+    match table.entry(key) {
+        Entry::Vacant(v) => {
+            v.insert(RowMatches::One(row_idx));
+        }
+        Entry::Occupied(mut o) => o.get_mut().push(row_idx),
+    }
+}
+
+fn execute_hash_join_single(
     kind: JoinKind,
     left: TableData,
     right: TableData,
     cond: &ScalarExpr,
-    pairs: &[(&ScalarExpr, &ScalarExpr)],
+    left_expr: &ScalarExpr,
+    right_expr: &ScalarExpr,
     params: &[DataType],
 ) -> Result<TableData, OxidbError> {
-    let left_exprs: Vec<&ScalarExpr> = pairs.iter().map(|(l, _)| *l).collect();
-    let right_exprs: Vec<&ScalarExpr> = pairs.iter().map(|(_, r)| *r).collect();
+    let left_src = KeySource::resolve(left_expr, &left.layout);
+    let right_src = KeySource::resolve(right_expr, &right.layout);
 
-    let mut table: HashMap<Vec<CanonicalJoinKey>, Vec<usize>> =
-        HashMap::with_capacity(right.rows.len());
+    let mut table: HashMap<CanonicalJoinKey, RowMatches> = HashMap::with_capacity(right.rows.len());
     for (ri, rrow) in right.rows.iter().enumerate() {
-        if let Some(key) = eval_key_tuple(&right_exprs, &right.layout, rrow.cells(), params)? {
-            table.entry(key).or_default().push(ri);
+        if let Some(key) = right_src.eval(&right.layout, rrow.cells(), params)? {
+            insert_match(&mut table, key, ri);
         }
     }
 
@@ -242,13 +325,14 @@ fn execute_hash_join(
     let left_len = left.layout.len();
     let right_len = right.layout.len();
     let mut rows = Vec::new();
-    let mut right_matched = vec![false; right.rows.len()];
+    let track_right = matches!(kind, JoinKind::Right | JoinKind::Full);
+    let mut right_matched = if track_right { vec![false; right.rows.len()] } else { Vec::new() };
 
     for lrow in &left.rows {
         let mut l_matched = false;
-        if let Some(lkey) = eval_key_tuple(&left_exprs, &left.layout, lrow.cells(), params)? {
+        if let Some(lkey) = left_src.eval(&left.layout, lrow.cells(), params)? {
             if let Some(matches) = table.get(&lkey) {
-                for &ri in matches {
+                for &ri in matches.as_slice() {
                     let rrow = &right.rows[ri];
                     let mut combined = Vec::with_capacity(left_len + right_len);
                     combined.extend_from_slice(lrow.cells());
@@ -256,7 +340,9 @@ fn execute_hash_join(
                     let ctx = EvalCtx::new(&layout, &combined, params);
                     if eval_predicate(cond, &ctx)? {
                         l_matched = true;
-                        right_matched[ri] = true;
+                        if track_right {
+                            right_matched[ri] = true;
+                        }
                         rows.push(EvalRow::new(combined));
                     }
                 }
@@ -269,7 +355,81 @@ fn execute_hash_join(
             rows.push(EvalRow::new(combined));
         }
     }
-    if matches!(kind, JoinKind::Right | JoinKind::Full) {
+    if track_right {
+        for (ri, rrow) in right.rows.iter().enumerate() {
+            if !right_matched[ri] {
+                let mut combined = vec![DataType::Null; left_len];
+                combined.extend_from_slice(rrow.cells());
+                rows.push(EvalRow::new(combined));
+            }
+        }
+    }
+    Ok(TableData { layout, rows })
+}
+
+fn execute_hash_join_multi(
+    kind: JoinKind,
+    left: TableData,
+    right: TableData,
+    cond: &ScalarExpr,
+    pairs: &[(&ScalarExpr, &ScalarExpr)],
+    params: &[DataType],
+) -> Result<TableData, OxidbError> {
+    let left_sources: Vec<KeySource<'_>> =
+        pairs.iter().map(|(l, _)| KeySource::resolve(l, &left.layout)).collect();
+    let right_sources: Vec<KeySource<'_>> =
+        pairs.iter().map(|(_, r)| KeySource::resolve(r, &right.layout)).collect();
+
+    let mut table: HashMap<Box<[CanonicalJoinKey]>, RowMatches> =
+        HashMap::with_capacity(right.rows.len());
+    let mut key_buf = Vec::with_capacity(right_sources.len());
+    for (ri, rrow) in right.rows.iter().enumerate() {
+        if eval_key_tuple_into(&right_sources, &right.layout, rrow.cells(), params, &mut key_buf)? {
+            if let Some(matches) = table.get_mut(key_buf.as_slice()) {
+                matches.push(ri);
+            } else {
+                let key = key_buf.as_slice().to_vec().into_boxed_slice();
+                table.insert(key, RowMatches::One(ri));
+            }
+        }
+    }
+
+    let mut layout = left.layout.clone();
+    layout.extend(right.layout.clone());
+    let left_len = left.layout.len();
+    let right_len = right.layout.len();
+    let mut rows = Vec::new();
+    let track_right = matches!(kind, JoinKind::Right | JoinKind::Full);
+    let mut right_matched = if track_right { vec![false; right.rows.len()] } else { Vec::new() };
+
+    for lrow in &left.rows {
+        let mut l_matched = false;
+        if eval_key_tuple_into(&left_sources, &left.layout, lrow.cells(), params, &mut key_buf)? {
+            if let Some(matches) = table.get(key_buf.as_slice()) {
+                for &ri in matches.as_slice() {
+                    let rrow = &right.rows[ri];
+                    let mut combined = Vec::with_capacity(left_len + right_len);
+                    combined.extend_from_slice(lrow.cells());
+                    combined.extend_from_slice(rrow.cells());
+                    let ctx = EvalCtx::new(&layout, &combined, params);
+                    if eval_predicate(cond, &ctx)? {
+                        l_matched = true;
+                        if track_right {
+                            right_matched[ri] = true;
+                        }
+                        rows.push(EvalRow::new(combined));
+                    }
+                }
+            }
+        }
+        if !l_matched && matches!(kind, JoinKind::Left | JoinKind::Full) {
+            let mut combined = Vec::with_capacity(left_len + right_len);
+            combined.extend_from_slice(lrow.cells());
+            combined.resize(left_len + right_len, DataType::Null);
+            rows.push(EvalRow::new(combined));
+        }
+    }
+    if track_right {
         for (ri, rrow) in right.rows.iter().enumerate() {
             if !right_matched[ri] {
                 let mut combined = vec![DataType::Null; left_len];
@@ -293,7 +453,8 @@ fn execute_nested_loop_join(
     let left_len = left.layout.len();
     let right_len = right.layout.len();
     let mut rows = Vec::new();
-    let mut right_matched = vec![false; right.rows.len()];
+    let track_right = matches!(kind, JoinKind::Right | JoinKind::Full);
+    let mut right_matched = if track_right { vec![false; right.rows.len()] } else { Vec::new() };
 
     for lrow in &left.rows {
         let mut l_matched = false;
@@ -311,7 +472,9 @@ fn execute_nested_loop_join(
             };
             if matches {
                 l_matched = true;
-                right_matched[ri] = true;
+                if track_right {
+                    right_matched[ri] = true;
+                }
                 rows.push(EvalRow::new(combined));
             }
         }
@@ -322,7 +485,7 @@ fn execute_nested_loop_join(
             rows.push(EvalRow::new(combined));
         }
     }
-    if matches!(kind, JoinKind::Right | JoinKind::Full) {
+    if track_right {
         for (ri, rrow) in right.rows.iter().enumerate() {
             if !right_matched[ri] {
                 let mut combined = vec![DataType::Null; left_len];

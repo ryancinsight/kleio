@@ -51,23 +51,23 @@ pub(super) fn expr_has_subquery(expr: &ScalarExpr) -> bool {
     }
 }
 
-pub(super) fn eval_exists(
-    query: &ExtQuery,
+pub(super) fn eval_exists<'q>(
+    query: &'q ExtQuery,
     negated: bool,
-    run_subquery: &dyn Fn(&ExtQuery) -> Result<super::engine::TableData, OxidbError>,
+    run_subquery: impl FnOnce(&'q ExtQuery) -> Result<super::engine::TableData, OxidbError>,
 ) -> Result<DataType, OxidbError> {
     let data = run_subquery(query)?;
     let exists = !data.rows.is_empty();
     Ok(DataType::Boolean(if negated { !exists } else { exists }))
 }
 
-pub(super) fn eval_in_subquery(
+pub(super) fn eval_in_subquery<'q>(
     expr: &ScalarExpr,
-    query: &ExtQuery,
+    query: &'q ExtQuery,
     negated: bool,
     ctx: &EvalCtx<'_>,
     agg_cursor: &mut usize,
-    run_subquery: &dyn Fn(&ExtQuery) -> Result<super::engine::TableData, OxidbError>,
+    run_subquery: impl FnOnce(&'q ExtQuery) -> Result<super::engine::TableData, OxidbError>,
 ) -> Result<DataType, OxidbError> {
     let lhs = eval_expr(expr, ctx, agg_cursor)?;
     let data = run_subquery(query)?;
@@ -102,9 +102,9 @@ pub(super) fn eval_in_subquery(
     })
 }
 
-pub(super) fn eval_scalar_subquery(
-    query: &ExtQuery,
-    run_subquery: &dyn Fn(&ExtQuery) -> Result<super::engine::TableData, OxidbError>,
+pub(super) fn eval_scalar_subquery<'q>(
+    query: &'q ExtQuery,
+    run_subquery: impl FnOnce(&'q ExtQuery) -> Result<super::engine::TableData, OxidbError>,
 ) -> Result<DataType, OxidbError> {
     let data = run_subquery(query)?;
     if data.layout.len() != 1 {
