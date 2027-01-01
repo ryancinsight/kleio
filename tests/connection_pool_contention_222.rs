@@ -48,7 +48,7 @@ impl PoolableConnection for Connection {
 }
 
 // Both roles use one identical workload. The optional rendezvous forces two
-// leases to coexist during setup, leaving the other workers waiting for slots.
+// leases to coexist during setup; the other workers also attempt contention.
 fn cycle(pool: &adapter::Pool, active: &AtomicUsize, rendezvous: Option<&Barrier>) {
     let lease = pool.get_connection().unwrap();
     let id = lease.as_ref().unwrap().connection_id().as_u128();

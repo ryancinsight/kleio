@@ -11,8 +11,9 @@ from unittest.mock import patch
 from compare import cargo_inputs
 from records import (
     ORDER, TEST, CASE, HARNESS, HOSTS, PROFILE, artifact, binary_proof,
-    parse_samples, summarize, validate_toolchain,
+    parse_samples, parse_warm, summarize, validate_toolchain,
 )
+from evidence import Evidence
 
 
 def stdout():
@@ -105,6 +106,9 @@ class ComparatorTests(unittest.TestCase):
             root = Path(tmp).resolve()
             source = root / "source"
             source.mkdir()
+            (source / "Cargo.toml").write_text("fixture")
+            (source / HARNESS).parent.mkdir(parents=True)
+            (source / HARNESS).write_text("fixture")
             name = TEST + "-0123456789abcdef" + (".exe" if os.name == "nt" else "")
             path = root / "intermediate" / "release" / "deps" / name
             path.parent.mkdir(parents=True)
@@ -132,7 +136,7 @@ class ComparatorTests(unittest.TestCase):
             finished = '\n{"reason":"build-finished","success":true}'
             self.assertEqual(artifact(json.dumps(record) + finished, source, env, host)[0], path)
             strict = load_strict()
-            proof = binary_proof(path, host, strict)
+            proof = binary_proof(path, host, strict, root)
             self.assertEqual(proof["sha256"], hashlib.sha256(header).hexdigest())
             for changed in (dict(record, fresh=True), dict(record, features=["default"]),
                             dict(record, profile=dict(PROFILE, debug_assertions=True, overflow_checks=True, debuginfo=2)),
@@ -148,9 +152,82 @@ class ComparatorTests(unittest.TestCase):
                     artifact(changed, source, env, host)
             path.write_bytes(bytes(64))
             with self.assertRaises(ValueError):
-                binary_proof(path, host, strict)
+                binary_proof(path, host, strict, root)
+            # Metadata must use the exact path, not merely a resolving alias.
+            lexical_alias = source / ".." / "source"
+            for changed in (dict(record, manifest_path=str(lexical_alias / "Cargo.toml")),
+                            dict(record, target=dict(record["target"], src_path=str(lexical_alias / HARNESS)))):
+                with self.assertRaises(ValueError):
+                    artifact(json.dumps(changed) + finished, source, env, host)
+            if os.name != "nt":
+                alias = root / "foreign"
+                alias.symlink_to(source, target_is_directory=True)
+                for changed in (dict(record, manifest_path=str(alias / "Cargo.toml")),
+                                dict(record, target=dict(record["target"], src_path=str(alias / HARNESS)))):
+                    with self.assertRaises(ValueError):
+                        artifact(json.dumps(changed) + finished, source, env, host)
+
+    def test_warm_parser_rejects_foreign_or_contradictory_results(self):
+        cold = ("test cold_factory_grant_and_warm_checkout_have_no_calling_thread_allocations "
+                "... initial metadata lock: (1, 64)\nok\n")
+        shrink = "test thread_alloc::nested_shrink_charges_the_full_target_once ... ok\n"
+        summary = ("\ntest result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; "
+                   "0 filtered out; finished in 0.00s\n\n")
+        out = "\nrunning 2 tests\n" + cold + shrink + summary
+        parse_warm(out)
+        parse_warm("\nrunning 2 tests\n" + shrink + cold + summary)
+        for changed in (out.replace(shrink, "test foreign ... FAILED\n"),
+                        out.replace(shrink, "test foreign ... ok\n"),
+                        out.replace("running 2", "running 0"), out + out,
+                        out + "test result: FAILED. 0 passed; 2 failed",
+                        out.replace("2 passed", "0 passed")):
             with self.assertRaises(ValueError):
-                artifact(json.dumps(record) + finished, source, env, host)
+                parse_warm(changed)
+
+    def test_retained_evidence_rejects_same_byte_replacement_rebind_and_aliases(self):
+        strict = load_strict()
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            evidence = Evidence(strict, root)
+            first = root / "first.json"
+            second = root / "second.log"
+            first_receipt = evidence.write(first, b"equal")
+            second_receipt = evidence.write(second, b"equal")
+            self.assertNotEqual(first_receipt["file_identity"], second_receipt["file_identity"])
+            self.assertEqual(evidence.read(first), b"equal")
+            # Identical content under the wrong retained role cannot substitute.
+            first.rename(root / "old")
+            second.rename(first)
+            with self.assertRaises(ValueError):
+                evidence.read(first)
+            evidence2 = Evidence(strict, root)
+            third = root / "third.log"
+            evidence2.write(third, b"exact")
+            third.rename(root / "old-third")
+            third.write_bytes(b"exact")
+            with self.assertRaises(ValueError):
+                evidence2.verify_all()
+            evidence3 = Evidence(strict, root)
+            fourth = root / "fourth.log"
+            evidence3.write(fourth, b"exact")
+            os.link(fourth, root / "extra-hardlink")
+            with self.assertRaises(ValueError):
+                evidence3.read(fourth)
+            with self.assertRaises(ValueError):
+                evidence3.write(root / ".." / "unsafe-fixture", b"do not create")
+            if os.name != "nt":
+                evidence4 = Evidence(strict, root)
+                fifth = root / "fifth.log"
+                evidence4.write(fifth, b"exact")
+                fifth.rename(root / "old-fifth")
+                fifth.symlink_to(root / "old-fifth")
+                with self.assertRaises(ValueError):
+                    evidence4.read(fifth)
+                directory = root / "aliased-dir"
+                directory.symlink_to(root, target_is_directory=True)
+                with self.assertRaises(ValueError):
+                    evidence4.write(directory / "never-create", b"unsafe")
+                self.assertFalse((root / "never-create").exists())
 
     def test_native_host_declaration(self):
         version = "rustc 1.97.0 (2d8144b78 2026-07-07)\nhost: " + HOSTS[0] + "\nrelease: 1.97.0\n"

@@ -126,14 +126,17 @@ def binary_host(stream, host):
     return False
 
 
-def binary_proof(executable, host, strict):
-    # Same reviewed no-follow/ordinary file provider as historical #225.
+def binary_proof(executable, host, strict, root=None):
+    # Anchor ancestor handles at the private run root, not a mutable output parent.
+    root = executable.parent if root is None else Path(root)
+    require(executable.is_absolute() and executable.is_relative_to(root)
+            and executable.resolve(strict=True) == executable, "artifact path alias")
     info = executable.lstat()
     require(strict._ordinary(info, False)
             and (host == HOSTS[2] or os.access(executable, os.X_OK)),
             "artifact is not an ordinary executable")
     identity = list(strict._snapshot_identity(info))
-    with strict._safe_file(executable.parent, executable.name) as stream:
+    with strict._safe_file(root, executable.relative_to(root).as_posix()) as stream:
         opened = os.fstat(stream.fileno())
         require(strict._ordinary(opened, False) and os.path.samestat(info, opened)
                 and list(strict._snapshot_identity(opened)) == identity,
@@ -186,8 +189,8 @@ def artifact(lines, source, env, host):
             and target["doc"] is False and target["doctest"] is False and target["test"] is True,
             "unexpected executable profile/freshness")
     require(record["package_id"] == "path+" + source.as_uri() + "#kleio-db@0.1.0"
-            and Path(record["manifest_path"]).resolve() == source / "Cargo.toml"
-            and Path(target["src_path"]).resolve() == source / HARNESS, "artifact source mismatch")
+            and str(Path(record["manifest_path"])) == str(source / "Cargo.toml")
+            and str(Path(target["src_path"])) == str(source / HARNESS), "artifact source mismatch")
     executable = Path(record["executable"])
     suffix = r"\.exe" if host == HOSTS[2] else ""
     require(re.fullmatch(TEST + r"-[0-9a-f]{16}" + suffix, executable.name) is not None
@@ -199,6 +202,19 @@ def artifact(lines, source, env, host):
             and not (getattr(info, "st_file_attributes", 0) & 0x400)
             and (host == HOSTS[2] or os.access(executable, os.X_OK)),
             "artifact is not an ordinary native executable")
-    with executable.open("rb") as stream:
-        require(binary_host(stream, host), "artifact machine does not match declared native target")
     return executable, record
+
+WARM_CASE = "cold_factory_grant_and_warm_checkout_have_no_calling_thread_allocations"
+SHRINK_CASE = "thread_alloc::nested_shrink_charges_the_full_target_once"
+WARM_LINE = r"test " + WARM_CASE + r" \.\.\. initial metadata lock: \([0-9]+, [0-9]+\)\nok\n"
+SHRINK_LINE = r"test " + SHRINK_CASE + r" \.\.\. ok\n"
+WARM_OUTPUT = re.compile(
+    r"\nrunning 2 tests\n(?:" + WARM_LINE + SHRINK_LINE + "|" + SHRINK_LINE + WARM_LINE
+    + r")\ntest result: ok\. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; "
+    r"finished in [0-9]+\.[0-9]{2}s\n\n"
+)
+
+
+def parse_warm(stdout):
+    require(WARM_OUTPUT.fullmatch(stdout) is not None,
+            "expected two exact warm/cold allocation tests and no other result")
