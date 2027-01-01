@@ -187,17 +187,23 @@ impl<T: PoolableConnection> PoolInner<T> {
     }
 }
 
-// The condition variable and its metadata share exactly one allocation and
-// lifetime. Leases can return through a single weak upgrade, and a detached
-// maintenance callback keeps the matching condition variable alive as needed.
+// The condition variable and its metadata have one shared Arc ownership
+// allocation and lifetime. Leases return through a single weak upgrade, and
+// a detached maintenance callback keeps the matching condition variable alive as needed.
 struct PoolShared<T: PoolableConnection> {
     metadata: Mutex<PoolInner<T>>,
     connection_available: Condvar,
 }
 
 impl<T: PoolableConnection> PoolShared<T> {
-    const fn new(inner: PoolInner<T>) -> Self {
-        Self { metadata: Mutex::new(inner), connection_available: Condvar::new() }
+    fn new(inner: PoolInner<T>) -> Self {
+        let shared = Self { metadata: Mutex::new(inner), connection_available: Condvar::new() };
+        // Darwin's pthread-backed Condvar lazily allocates on its first wait
+        // or notification. Initialize its fixed storage before exposing the pool
+        // so a later first contended checkout does not allocate.
+        #[cfg(target_vendor = "apple")]
+        shared.connection_available.notify_one();
+        shared
     }
 }
 

@@ -1,5 +1,53 @@
 use super::*;
 
+#[cfg(target_vendor = "apple")]
+#[path = "../../../../../tests/support/thread_alloc.rs"]
+mod thread_alloc;
+
+#[cfg(target_vendor = "apple")]
+#[test]
+fn first_actual_condition_wait_uses_constructor_owned_storage() {
+    let pool = test_pool_without_cleanup();
+    pool.add_connection(MockConnection::new()).unwrap();
+    let held = pool.get_connection().unwrap();
+    let id = held.as_ref().unwrap().connection_id();
+    let announced = AtomicBool::new(false);
+    let timeout = Duration::from_secs(5);
+    thread::scope(|scope| {
+        let waiter = scope.spawn(|| {
+            let started = Instant::now();
+            thread_alloc::measure(|| {
+                pool.checkout_with_elapsed(started, || {
+                    // The observation runs under metadata, before entering
+                    // the first wait. A release flag avoids allocating a channel.
+                    announced.store(true, Ordering::Release);
+                    started.elapsed()
+                })
+            })
+        });
+        let start = Instant::now();
+        while !announced.load(Ordering::Acquire) {
+            assert!(start.elapsed() < timeout, "waiter did not reach metadata");
+            thread::yield_now();
+        }
+        {
+            // The waiter held this guard when it announced. Reacquiring it
+            // with the slot still held establishes a real registered wait;
+            // uncontended execution cannot accidentally satisfy the budget.
+            let state = pool.inner.lock().unwrap();
+            assert_eq!((state.available.len(), state.in_use, state.waiters), (0, 1, 1));
+        }
+        drop(held);
+        let (result, measured) = waiter.join().unwrap();
+        let lease = result.unwrap();
+        assert_eq!(lease.as_ref().unwrap().connection_id(), id);
+        assert_eq!(measured, (0, 0), "first condition wait allocated after construction");
+        drop(lease);
+    });
+    let state = pool.inner.lock().unwrap();
+    assert_eq!((state.available.len(), state.in_use, state.waiters), (1, 0, 0));
+}
+
 fn notifications() -> usize {
     super::super::wait::READY_NOTIFICATIONS.with(|count| count.get())
 }
