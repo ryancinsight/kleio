@@ -7,7 +7,7 @@
 pub mod pool; // New connection pool implementation
 
 use crate::core::common::OxidbError;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 /// Represents a unique connection identifier
@@ -82,22 +82,65 @@ impl ConnectionInfo {
     }
 }
 
-/// Connection factory trait for dependency injection (Dependency Inversion Principle)
-pub trait ConnectionFactory: Send + Sync {
-    type Connection: DatabaseConnection;
-
-    fn create_connection(&self) -> Result<Self::Connection, OxidbError>;
-    fn validate_connection(&self, connection: &Self::Connection) -> bool;
+/// Reason a cooperative creation request must stop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CreationCancellation {
+    PoolClosed,
+    DeadlineExpired,
 }
 
-/// Database connection trait (Interface Segregation Principle)
-pub trait DatabaseConnection: Send + Sync {
-    fn id(&self) -> ConnectionId;
-    fn info(&self) -> &ConnectionInfo;
-    fn info_mut(&mut self) -> &mut ConnectionInfo;
-    fn is_active(&self) -> bool;
-    fn close(&mut self) -> Result<(), OxidbError>;
-    fn reset(&mut self) -> Result<(), OxidbError>;
+/// Borrowed, cooperative factory request. No task or cancellation token is
+/// allocated per checkout. Synchronous factories must poll this request or
+/// translate its remaining budget into their own bounded I/O operations.
+#[derive(Clone, Copy)]
+pub struct CreationRequest<'a> {
+    shutdown: &'a AtomicBool,
+    budget: Option<(Instant, Duration)>,
+}
+
+impl CreationRequest<'_> {
+    /// Whether the owning pool has been closed.
+    #[must_use]
+    pub fn shutdown_requested(&self) -> bool {
+        self.shutdown.load(Ordering::Acquire)
+    }
+
+    /// Remaining logical checkout budget; initialization and maintenance have
+    /// no caller deadline. A saturated zero is expired, not unlimited.
+    #[must_use]
+    pub fn remaining(&self) -> Option<Duration> {
+        self.budget.map(|(started, timeout)| timeout.saturating_sub(started.elapsed()))
+    }
+
+    /// Cancellation cause from one observation. Shutdown takes precedence
+    /// if observed; a deadline result always requires actual budget exhaustion.
+    #[must_use]
+    pub fn cancellation(&self) -> Option<CreationCancellation> {
+        if self.shutdown_requested() {
+            Some(CreationCancellation::PoolClosed)
+        } else if self.remaining().is_some_and(|remaining| remaining.is_zero()) {
+            Some(CreationCancellation::DeadlineExpired)
+        } else {
+            None
+        }
+    }
+
+    /// Whether the owning pool closed or this logical request expired.
+    #[must_use]
+    pub fn is_cancelled(&self) -> bool {
+        self.cancellation().is_some()
+    }
+}
+
+/// Creates a clean, unpooled database connection. The pool owns validation,
+/// leasing, reset and capacity accounting; factories execute outside its metadata lock.
+pub trait ConnectionFactory: Send + Sync {
+    type Connection: pool::PoolableConnection;
+
+    fn create_connection(
+        &self,
+        request: CreationRequest<'_>,
+    ) -> Result<Self::Connection, OxidbError>;
 }
 
 /// Statistics for connection pool monitoring
@@ -114,170 +157,132 @@ pub struct PoolStatistics {
     pub connections_destroyed: u64,
 }
 
-/// Connection pool configuration
-#[derive(Debug, Clone)]
+/// Validated connection-pool settings shared by builders and the pool.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PoolConfig {
+    /// Initial connection count and maintenance target for total connections.
+    /// Invalid connections are always discarded, even below this target.
     pub min_connections: usize,
+    /// Maximum ready, checked-out and reserved connections combined.
     pub max_connections: usize,
-    pub acquire_timeout: Duration,
+    /// Maximum time spent waiting/retrying for a ready connection; zero permits
+    /// immediate ready checkout without waiting or creating a connection.
+    /// Synchronous validation of an already reserved ready connection is not
+    /// forcibly interrupted. Factory callbacks receive a cooperative budget;
+    /// a late creation result is not granted to the expired caller.
+    pub connection_timeout: Duration,
+    /// Idle expiry, except valid connections retained at the minimum floor.
     pub max_idle_time: Duration,
-    pub validation_interval: Duration,
-    pub enable_metrics: bool,
+    /// How often to check for expired idle connections, clamped to at least five milliseconds.
+    pub cleanup_interval: Duration,
 }
 
 impl Default for PoolConfig {
     fn default() -> Self {
-        Self {
-            min_connections: 5,
-            max_connections: 50,
-            acquire_timeout: Duration::from_secs(30),
-            max_idle_time: Duration::from_secs(300), // 5 minutes
-            validation_interval: Duration::from_secs(60),
-            enable_metrics: true,
-        }
+        Self::DEFAULT
     }
 }
 
 impl PoolConfig {
-    /// Creates a new `PoolConfig` builder
+    const DEFAULT: Self = Self {
+        min_connections: 1,
+        max_connections: 10,
+        connection_timeout: Duration::from_secs(30),
+        max_idle_time: Duration::from_secs(300),
+        cleanup_interval: Duration::from_secs(60),
+    };
+
+    /// Creates a builder with the same defaults as the running pool.
     #[must_use]
     pub const fn builder() -> PoolConfigBuilder {
-        PoolConfigBuilder::new()
+        PoolConfigBuilder(Self::DEFAULT)
     }
 
-    /// Validates the configuration
+    /// Validates capacity before the pool starts background maintenance.
     ///
     /// # Errors
-    /// Returns `OxidbError::Configuration` if:
-    /// - `min_connections` is greater than `max_connections`
-    /// - `max_connections` is zero
-    /// - `acquire_timeout` is zero
+    /// Returns `OxidbError::Configuration` for a zero maximum or a minimum above it.
     pub fn validate(&self) -> Result<(), OxidbError> {
-        if self.min_connections > self.max_connections {
-            return Err(OxidbError::Configuration(
-                "min_connections cannot be greater than max_connections".to_string(),
-            ));
-        }
-
         if self.max_connections == 0 {
             return Err(OxidbError::Configuration(
                 "max_connections must be greater than 0".to_string(),
             ));
         }
-
-        if self.acquire_timeout.is_zero() {
+        if self.min_connections > self.max_connections {
             return Err(OxidbError::Configuration(
-                "acquire_timeout must be greater than 0".to_string(),
+                "min_connections cannot be greater than max_connections".to_string(),
             ));
         }
-
         Ok(())
     }
 
-    /// Creates a configuration for high-throughput scenarios
+    /// Creates a configuration for high-throughput scenarios.
     #[must_use]
     pub const fn for_high_throughput() -> Self {
         Self {
             min_connections: 20,
             max_connections: 200,
-            acquire_timeout: Duration::from_secs(10),
+            connection_timeout: Duration::from_secs(10),
             max_idle_time: Duration::from_secs(120),
-            validation_interval: Duration::from_secs(30),
-            enable_metrics: true,
+            cleanup_interval: Duration::from_secs(30),
         }
     }
 
-    /// Creates a configuration for low-resource scenarios
+    /// Creates a configuration for low-resource scenarios.
     #[must_use]
     pub const fn for_low_resource() -> Self {
         Self {
             min_connections: 2,
             max_connections: 10,
-            acquire_timeout: Duration::from_secs(60),
+            connection_timeout: Duration::from_secs(60),
             max_idle_time: Duration::from_secs(600),
-            validation_interval: Duration::from_secs(120),
-            enable_metrics: false,
+            cleanup_interval: Duration::from_secs(120),
         }
     }
 }
 
-/// Builder for `PoolConfig` (Builder Pattern)
+/// Builder for the connection pool's authoritative configuration.
 #[derive(Debug)]
-pub struct PoolConfigBuilder {
-    min_connections: Option<usize>,
-    max_connections: Option<usize>,
-    acquire_timeout: Option<Duration>,
-    max_idle_time: Option<Duration>,
-    validation_interval: Option<Duration>,
-    enable_metrics: Option<bool>,
-}
+pub struct PoolConfigBuilder(PoolConfig);
 
 impl PoolConfigBuilder {
-    const fn new() -> Self {
-        Self {
-            min_connections: None,
-            max_connections: None,
-            acquire_timeout: None,
-            max_idle_time: None,
-            validation_interval: None,
-            enable_metrics: None,
-        }
-    }
-
     #[must_use]
     pub const fn min_connections(mut self, min: usize) -> Self {
-        self.min_connections = Some(min);
+        self.0.min_connections = min;
         self
     }
 
     #[must_use]
     pub const fn max_connections(mut self, max: usize) -> Self {
-        self.max_connections = Some(max);
+        self.0.max_connections = max;
         self
     }
 
     #[must_use]
-    pub const fn acquire_timeout(mut self, timeout: Duration) -> Self {
-        self.acquire_timeout = Some(timeout);
+    pub const fn connection_timeout(mut self, timeout: Duration) -> Self {
+        self.0.connection_timeout = timeout;
         self
     }
 
     #[must_use]
     pub const fn max_idle_time(mut self, idle_time: Duration) -> Self {
-        self.max_idle_time = Some(idle_time);
+        self.0.max_idle_time = idle_time;
         self
     }
 
     #[must_use]
-    pub const fn validation_interval(mut self, interval: Duration) -> Self {
-        self.validation_interval = Some(interval);
+    pub const fn cleanup_interval(mut self, interval: Duration) -> Self {
+        self.0.cleanup_interval = interval;
         self
     }
 
-    #[must_use]
-    pub const fn enable_metrics(mut self, enable: bool) -> Self {
-        self.enable_metrics = Some(enable);
-        self
-    }
-
-    /// Builds the `PoolConfig` from the builder
+    /// Builds and validates the configuration.
     ///
     /// # Errors
-    /// Returns `OxidbError::Configuration` if the configuration validation fails
+    /// Returns `OxidbError::Configuration` if capacity is invalid.
     pub fn build(self) -> Result<PoolConfig, OxidbError> {
-        let config = PoolConfig {
-            min_connections: self.min_connections.unwrap_or(5),
-            max_connections: self.max_connections.unwrap_or(50),
-            acquire_timeout: self.acquire_timeout.unwrap_or_else(|| Duration::from_secs(30)),
-            max_idle_time: self.max_idle_time.unwrap_or_else(|| Duration::from_secs(300)),
-            validation_interval: self
-                .validation_interval
-                .unwrap_or_else(|| Duration::from_secs(60)),
-            enable_metrics: self.enable_metrics.unwrap_or(true),
-        };
-
-        config.validate()?;
-        Ok(config)
+        self.0.validate()?;
+        Ok(self.0)
     }
 }
 
@@ -306,77 +311,4 @@ impl Default for ConnectionIdGenerator {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_connection_id_generation() {
-        let generator = ConnectionIdGenerator::new();
-        let id1 = generator.next_id();
-        let id2 = generator.next_id();
-
-        assert_ne!(id1, id2);
-        assert_eq!(id1.as_u64(), 1);
-        assert_eq!(id2.as_u64(), 2);
-    }
-
-    #[test]
-    fn test_connection_info_lifecycle() {
-        let id = ConnectionId::new(1);
-        let mut info = ConnectionInfo::new(id);
-
-        assert_eq!(info.id, id);
-        assert_eq!(info.state, ConnectionState::Idle);
-        assert_eq!(info.transaction_count, 0);
-        assert_eq!(info.query_count, 0);
-
-        info.mark_used();
-        assert_eq!(info.query_count, 1);
-
-        info.start_transaction();
-        assert_eq!(info.state, ConnectionState::Active);
-        assert_eq!(info.transaction_count, 1);
-
-        info.end_transaction();
-        assert_eq!(info.state, ConnectionState::Idle);
-    }
-
-    #[test]
-    fn test_pool_config_validation() {
-        // Valid configuration
-        let config = PoolConfig::builder().min_connections(5).max_connections(10).build();
-        assert!(config.is_ok());
-
-        // Invalid: min > max
-        let config = PoolConfig::builder().min_connections(10).max_connections(5).build();
-        assert!(config.is_err());
-
-        // Invalid: max = 0
-        let config = PoolConfig::builder().max_connections(0).build();
-        assert!(config.is_err());
-    }
-
-    #[test]
-    fn test_specialized_pool_configs() {
-        let high_throughput = PoolConfig::for_high_throughput();
-        assert_eq!(high_throughput.min_connections, 20);
-        assert_eq!(high_throughput.max_connections, 200);
-
-        let low_resource = PoolConfig::for_low_resource();
-        assert_eq!(low_resource.min_connections, 2);
-        assert_eq!(low_resource.max_connections, 10);
-    }
-
-    #[test]
-    fn test_connection_expiration() {
-        let id = ConnectionId::new(1);
-        let info = ConnectionInfo::new(id);
-
-        // Not expired immediately
-        assert!(!info.is_expired(Duration::from_secs(1)));
-
-        // Simulate time passage
-        std::thread::sleep(Duration::from_millis(10));
-        assert!(info.is_expired(Duration::from_millis(5)));
-    }
-}
+mod tests;
