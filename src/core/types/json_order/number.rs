@@ -6,7 +6,7 @@ use std::sync::OnceLock;
 // Cargo can unify serde_json's features through another downstream dependency.
 // Detect the provider's representation once, rather than assuming a feature
 // declared by this crate describes the actual compiled provider.
-fn arbitrary_precision() -> bool {
+pub(super) fn arbitrary_precision() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| Number::from_u128(u128::MAX).is_some())
 }

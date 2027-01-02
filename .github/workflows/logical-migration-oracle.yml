@@ -12,6 +12,7 @@ on:
       - "tests/fixtures/logical-migration/v1/**"
       - "tests/fixtures/savepoint-205/**"
       - "tests/fixtures/window209/**"
+      - "tests/fixtures/json226/**"
       - "tests/fixtures/sql196/**"
       - "tests/sql_frontend_196*.rs"
       - "tests/fixtures/frames196/**"
@@ -28,6 +29,7 @@ on:
       - "tests/fixtures/logical-migration/v1/**"
       - "tests/fixtures/savepoint-205/**"
       - "tests/fixtures/window209/**"
+      - "tests/fixtures/json226/**"
       - "tests/fixtures/sql196/**"
       - "tests/sql_frontend_196*.rs"
       - "tests/fixtures/frames196/**"
@@ -178,6 +180,23 @@ jobs:
             [[ "$source_version" == 11.4.*MariaDB* ]]
             source_namespace=kleio_migration
           fi
+          # Run the separate JSON equality oracle only against the verified
+          # synthetic vendor service. Retain observations even on mismatch.
+          json_fixture=../../json226
+          evidence="$RUNNER_TEMP/json226-vendor-evidence"
+          mkdir "$evidence"
+          git rev-parse HEAD > "$evidence/checkout.txt"
+          printf '%s\n' "$source_version" > "$evidence/version.txt"
+          docker image inspect --format '{{.Id}} {{json .RepoDigests}}' "$image_id" > "$evidence/image.txt"
+          python3 -B "$json_fixture/test_oracle.py"
+          python3 -B "$json_fixture/oracle.py" "$VENDOR" sql > "$evidence/queries.sql"
+          python3 -B "$json_fixture/oracle.py" "$VENDOR" expected > "$evidence/expected.tsv"
+          if [[ "$VENDOR" == postgresql ]]; then
+            "${client[@]}" -A -t -F $'\t' -P null=NULL < "$evidence/queries.sql" > "$evidence/actual.tsv"
+          else
+            "${client[@]}" < "$evidence/queries.sql" > "$evidence/actual.tsv"
+          fi
+          python3 -B "$json_fixture/oracle.py" "$VENDOR" verify < "$evidence/actual.tsv"
           SOURCE_VERSION="$source_version" SOURCE_NAMESPACE="$source_namespace" python3 - <<'PY'
           import json, os
           from pathlib import Path
@@ -189,3 +208,10 @@ jobs:
           PY
           staging_root=$(mktemp -d)
           cargo run --locked --manifest-path ../../../../Cargo.toml --example vendor_logical_import -- runtime-import-manifest.json projection.tsv "$staging_root/import"
+      - name: Retain JSON equality observations
+        if: ${{ always() }}
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: json226-vendor-${{ matrix.vendor }}
+          path: ${{ runner.temp }}/json226-vendor-evidence
+          if-no-files-found: error

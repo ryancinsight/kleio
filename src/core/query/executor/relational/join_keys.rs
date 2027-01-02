@@ -9,6 +9,14 @@ use crate::core::common::OxidbError;
 use crate::core::types::DataType;
 use std::collections::HashMap;
 
+fn using_key<'a>(
+    row: &'a EvalRow,
+    pairs: &[(usize, usize)],
+    lhs: bool,
+) -> Option<Vec<CanonicalJoinKey<'a>>> {
+    pairs.iter().map(|&(a, b)| canonicalize_value(&row.cells()[if lhs { a } else { b }])).collect()
+}
+
 pub(super) fn using(
     mut left: TableData,
     mut right: TableData,
@@ -53,15 +61,9 @@ pub(super) fn using(
     let right_len = right.layout.len();
     layout.extend(left.layout);
     layout.extend(right.layout);
-    let key = |row: &EvalRow, lhs: bool| -> Option<Vec<CanonicalJoinKey>> {
-        pairs
-            .iter()
-            .map(|&(a, b)| canonicalize_value(&row.cells()[if lhs { a } else { b }]))
-            .collect()
-    };
     let mut map = HashMap::<_, Vec<usize>>::with_capacity(right.rows.len());
     for (i, row) in right.rows.iter().enumerate() {
-        if let Some(k) = key(row, false) {
+        if let Some(k) = using_key(row, &pairs, false) {
             map.entry(k).or_default().push(i);
         }
     }
@@ -83,7 +85,7 @@ pub(super) fn using(
         rows.push(EvalRow::new(cells));
     };
     for l in &left.rows {
-        if let Some(hits) = key(l, true).and_then(|k| map.get(&k)) {
+        if let Some(hits) = using_key(l, &pairs, true).and_then(|k| map.get(&k)) {
             for &i in hits {
                 matched[i] = true;
                 emit(Some(l), Some(&right.rows[i]));
