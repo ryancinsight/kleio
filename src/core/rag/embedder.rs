@@ -40,29 +40,29 @@ impl TfIdfEmbedder {
     /// Create a new TF-IDF embedder with the given vocabulary
     pub fn new(documents: &[Document]) -> Self {
         let mut vocabulary = HashMap::new();
-        let mut document_frequencies = HashMap::new();
+        let mut document_frequencies: HashMap<String, usize> = HashMap::new();
         let total_documents = documents.len() as f32;
 
-        // Build vocabulary and document frequencies
+        // Build vocabulary and document frequencies with borrowed per-document dedup.
         for doc in documents {
-            let words: std::collections::HashSet<String> = doc
-                .content
-                .to_lowercase()
-                .split(|c: char| !c.is_alphanumeric())
-                .filter(|s| s.len() > 2)
-                .map(String::from)
-                .collect();
-
-            for word in words {
-                *document_frequencies.entry(word.clone()).or_insert(0) += 1;
-                if !vocabulary.contains_key(&word) {
-                    vocabulary.insert(word, vocabulary.len());
+            let lowered = doc.content.to_lowercase();
+            let mut seen = std::collections::HashSet::new();
+            for word in lowered.split(|c: char| !c.is_alphanumeric()).filter(|s| s.len() > 2) {
+                if seen.insert(word) {
+                    if let Some(df) = document_frequencies.get_mut(word) {
+                        *df += 1;
+                    } else {
+                        let owned = word.to_owned();
+                        document_frequencies.insert(owned.clone(), 1);
+                        let next_idx = vocabulary.len();
+                        vocabulary.entry(owned).or_insert(next_idx);
+                    }
                 }
             }
         }
 
         // Calculate IDF scores
-        let mut idf_scores = HashMap::new();
+        let mut idf_scores = HashMap::with_capacity(document_frequencies.len());
         for (word, df) in document_frequencies {
             let idf = (total_documents / df as f32).ln();
             idf_scores.insert(word, idf);
@@ -73,63 +73,46 @@ impl TfIdfEmbedder {
         Self { vocabulary, idf_scores, dimension }
     }
 
-    /// Calculate term frequency for a document
-    fn calculate_tf(&self, document: &Document) -> HashMap<String, f32> {
-        let mut tf_map = HashMap::new();
-        let words: Vec<String> = document
-            .content
-            .to_lowercase()
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|s| s.len() > 2)
-            .map(String::from)
-            .collect();
+    /// Accumulate term frequencies for a text slice into the embedding buffer without
+    /// per-word heap allocations.
+    fn fill_embedding(&self, text: &str, embedding: &mut [f32]) {
+        let lowered = text.to_lowercase();
+        let mut tf_map: HashMap<&str, f32> = HashMap::new();
+        let mut total_words = 0usize;
 
-        let total_words = words.len() as f32;
-
-        for word in words {
+        for word in lowered.split(|c: char| !c.is_alphanumeric()).filter(|s| s.len() > 2) {
+            total_words += 1;
             *tf_map.entry(word).or_insert(0.0) += 1.0;
         }
 
-        // Normalize by document length
-        for tf in tf_map.values_mut() {
-            *tf /= total_words;
+        if total_words == 0 {
+            return;
         }
 
-        tf_map
+        let inv_total = 1.0 / total_words as f32;
+        for (word, count) in tf_map {
+            if let (Some(&vocab_idx), Some(&idf)) =
+                (self.vocabulary.get(word), self.idf_scores.get(word))
+            {
+                if vocab_idx < self.dimension {
+                    embedding[vocab_idx] = (count * inv_total) * idf;
+                }
+            }
+        }
     }
 }
 
 #[async_trait]
 impl EmbeddingModel for TfIdfEmbedder {
     async fn embed_document(&self, document: &Document) -> Result<Embedding, OxidbError> {
-        let tf_map = self.calculate_tf(document);
-        let mut embedding = vec![0.0; self.dimension];
-
-        for (word, tf) in tf_map {
-            if let (Some(&vocab_idx), Some(&idf)) =
-                (self.vocabulary.get(&word), self.idf_scores.get(&word))
-            {
-                if vocab_idx < self.dimension {
-                    embedding[vocab_idx] = tf * idf;
-                }
-            }
-        }
-
-        // Normalize the embedding vector
-        let magnitude: f32 = embedding.iter().map(|x| x * x).sum::<f32>().sqrt();
-        if magnitude > 0.0 {
-            for val in &mut embedding {
-                *val /= magnitude;
-            }
-        }
-
-        Ok(Embedding::from(embedding))
+        self.embed(&document.content).await
     }
 
     async fn embed(&self, text: &str) -> Result<Embedding, OxidbError> {
-        // Create a temporary document to embed the text
-        let doc = Document::new("temp".to_string(), text.to_string());
-        self.embed_document(&doc).await
+        let mut embedding = vec![0.0; self.dimension];
+        self.fill_embedding(text, &mut embedding);
+        normalize_l2_in_place(&mut embedding);
+        Ok(Embedding::from(embedding))
     }
 
     fn embedding_dimension(&self) -> usize {
@@ -238,43 +221,48 @@ pub struct ContentFeatureExtractor;
 
 impl FeatureExtractor for ContentFeatureExtractor {
     fn extract_features(&self, text: &str) -> Vec<f32> {
-        let mut features = Vec::new();
+        let mut word_count = 0usize;
+        let mut total_word_len = 0usize;
+        let mut unique_words = std::collections::HashSet::new();
+        for word in text.split_whitespace() {
+            word_count += 1;
+            total_word_len += word.len();
+            unique_words.insert(word);
+        }
 
-        // Document length features
-        let word_count = text.split_whitespace().count() as f32;
-        let char_count = text.len() as f32;
-        let sentence_count = text.matches('.').count() as f32;
+        let word_count_f = word_count as f32;
+        let char_count_f = text.len() as f32;
+        let sentence_count_f = text.bytes().filter(|&b| b == b'.').count() as f32;
+        let punctuation_count_f = text.bytes().filter(u8::is_ascii_punctuation).count() as f32;
 
-        // Normalize features
-        features.push((word_count / 1000.0).min(1.0)); // Words per 1000
-        features.push((char_count / 5000.0).min(1.0)); // Chars per 5000
-        features.push((sentence_count / 50.0).min(1.0)); // Sentences per 50
-
-        // Lexical diversity
-        let unique_words: std::collections::HashSet<&str> = text.split_whitespace().collect();
         let lexical_diversity =
-            if word_count > 0.0 { unique_words.len() as f32 / word_count } else { 0.0 };
-        features.push(lexical_diversity);
-
-        // Punctuation density
-        let punctuation_count = text.chars().filter(|c| c.is_ascii_punctuation()).count() as f32;
+            if word_count > 0 { unique_words.len() as f32 / word_count_f } else { 0.0 };
         let punctuation_density =
-            if char_count > 0.0 { punctuation_count / char_count } else { 0.0 };
-        features.push(punctuation_density);
+            if !text.is_empty() { punctuation_count_f / char_count_f } else { 0.0 };
+        let avg_word_length =
+            if word_count > 0 { total_word_len as f32 / word_count_f } else { 0.0 };
 
-        // Average word length
-        let avg_word_length = if word_count > 0.0 {
-            text.split_whitespace().map(|w| w.len()).sum::<usize>() as f32 / word_count
-        } else {
-            0.0
-        };
-        features.push((avg_word_length / 10.0).min(1.0)); // Normalize by max length 10
-
-        features
+        vec![
+            (word_count_f / 1000.0).min(1.0),
+            (char_count_f / 5000.0).min(1.0),
+            (sentence_count_f / 50.0).min(1.0),
+            lexical_diversity,
+            punctuation_density,
+            (avg_word_length / 10.0).min(1.0),
+        ]
     }
 
     fn feature_count(&self) -> usize {
         6 // Number of features extracted
+    }
+}
+
+fn normalize_l2_in_place(features: &mut [f32]) {
+    let magnitude = features.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if magnitude > 0.0 {
+        for x in features {
+            *x /= magnitude;
+        }
     }
 }
 
@@ -294,11 +282,12 @@ impl SemanticEmbedder {
 
     /// Extract all features from text
     fn extract_all_features(&self, text: &str) -> Vec<f32> {
-        let mut all_features = Vec::new();
+        let estimated: usize = self.feature_extractors.iter().map(|e| e.feature_count()).sum();
+        let mut all_features = Vec::with_capacity(self.dimension.max(estimated));
 
         for extractor in &self.feature_extractors {
-            let mut features = extractor.extract_features(text);
-            all_features.append(&mut features);
+            let features = extractor.extract_features(text);
+            all_features.extend(features);
         }
 
         // Pad or truncate to desired dimension
@@ -311,31 +300,13 @@ impl SemanticEmbedder {
 #[async_trait]
 impl EmbeddingModel for SemanticEmbedder {
     async fn embed_document(&self, document: &Document) -> Result<Embedding, OxidbError> {
-        let features = self.extract_all_features(&document.content);
-
-        // Normalize the feature vector
-        let magnitude: f32 = features.iter().map(|x| x * x).sum::<f32>().sqrt();
-        let normalized_features = if magnitude > 0.0 {
-            features.iter().map(|x| x / magnitude).collect()
-        } else {
-            features
-        };
-
-        Ok(Embedding::from(normalized_features))
+        self.embed(&document.content).await
     }
 
     async fn embed(&self, text: &str) -> Result<Embedding, OxidbError> {
-        let features = self.extract_all_features(text);
-
-        // Normalize the feature vector
-        let magnitude: f32 = features.iter().map(|x| x * x).sum::<f32>().sqrt();
-        let normalized_features = if magnitude > 0.0 {
-            features.iter().map(|x| x / magnitude).collect()
-        } else {
-            features
-        };
-
-        Ok(Embedding::from(normalized_features))
+        let mut features = self.extract_all_features(text);
+        normalize_l2_in_place(&mut features);
+        Ok(Embedding::from(features))
     }
 
     fn embedding_dimension(&self) -> usize {

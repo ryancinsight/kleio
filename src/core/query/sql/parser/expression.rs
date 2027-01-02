@@ -195,8 +195,10 @@ impl SqlParser {
             }
             Some(Token::Identifier(ident)) => {
                 // Check if it's NULL, TRUE, or FALSE (which parse_literal_value handles)
-                let upper_ident = ident.to_uppercase();
-                if upper_ident == "NULL" || upper_ident == "TRUE" || upper_ident == "FALSE" {
+                if ident.eq_ignore_ascii_case("NULL")
+                    || ident.eq_ignore_ascii_case("TRUE")
+                    || ident.eq_ignore_ascii_case("FALSE")
+                {
                     self.parse_literal_value("literal value (NULL, TRUE, FALSE)").map(Some)
                 } else {
                     Ok(None) // It's an identifier, but not a literal keyword
@@ -251,12 +253,11 @@ impl SqlParser {
                 Some(Token::NumericLiteral(n)) => Ok(AstLiteralValue::Number(n)),
                 Some(Token::BooleanLiteral(b)) => Ok(AstLiteralValue::Boolean(b)),
                 Some(Token::Identifier(ident)) => {
-                    let upper_ident = ident.to_uppercase();
-                    if upper_ident == "NULL" {
+                    if ident.eq_ignore_ascii_case("NULL") {
                         Ok(AstLiteralValue::Null)
-                    } else if upper_ident == "TRUE" {
+                    } else if ident.eq_ignore_ascii_case("TRUE") {
                         Ok(AstLiteralValue::Boolean(true)) // Allow TRUE/FALSE as identifiers to become literals
-                    } else if upper_ident == "FALSE" {
+                    } else if ident.eq_ignore_ascii_case("FALSE") {
                         Ok(AstLiteralValue::Boolean(false))
                     } else {
                         Err(SqlParseError::UnexpectedToken {
@@ -278,8 +279,22 @@ impl SqlParser {
 
     /// Parse an aggregate function like COUNT(*), SUM(column), etc.
     fn parse_aggregate_function(&mut self) -> Result<SelectColumn, SqlParseError> {
-        let func_name = match self.peek() {
-            Some(Token::Identifier(name)) => name.to_uppercase(),
+        let function = match self.peek() {
+            Some(Token::Identifier(name)) => {
+                if name.eq_ignore_ascii_case("COUNT") {
+                    Ok(AggregateFunction::Count)
+                } else if name.eq_ignore_ascii_case("SUM") {
+                    Ok(AggregateFunction::Sum)
+                } else if name.eq_ignore_ascii_case("AVG") {
+                    Ok(AggregateFunction::Avg)
+                } else if name.eq_ignore_ascii_case("MIN") {
+                    Ok(AggregateFunction::Min)
+                } else if name.eq_ignore_ascii_case("MAX") {
+                    Ok(AggregateFunction::Max)
+                } else {
+                    Err(name.to_uppercase())
+                }
+            }
             _ => {
                 return Err(SqlParseError::UnexpectedToken {
                     expected: "aggregate function name".to_string(),
@@ -292,13 +307,9 @@ impl SqlParser {
         self.consume_any().ok_or(SqlParseError::UnexpectedEOF)?; // Consume function name
         self.consume(Token::LParen)?;
 
-        let function = match func_name.as_str() {
-            "COUNT" => AggregateFunction::Count,
-            "SUM" => AggregateFunction::Sum,
-            "AVG" => AggregateFunction::Avg,
-            "MIN" => AggregateFunction::Min,
-            "MAX" => AggregateFunction::Max,
-            _ => {
+        let function = match function {
+            Ok(func) => func,
+            Err(func_name) => {
                 return Err(SqlParseError::UnexpectedToken {
                     expected: "aggregate function".to_string(),
                     found: func_name,

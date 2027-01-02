@@ -6,6 +6,38 @@ use crate::core::query::sql::ast::{
 use crate::core::query::sql::errors::SqlParseError;
 use crate::core::query::sql::tokenizer::Token; // For matching specific tokens like Token::Where
 
+fn is_alias_terminating_keyword(ident: &str) -> bool {
+    const KEYWORDS: &[&str] = &[
+        "JOIN",
+        "INNER",
+        "LEFT",
+        "RIGHT",
+        "FULL",
+        "CROSS",
+        "WHERE",
+        "ORDER",
+        "LIMIT",
+        "OFFSET",
+        "UNION",
+        "INTERSECT",
+        "EXCEPT",
+        "ON",
+        "GROUP",
+        "BY",
+        "HAVING",
+        "SET",
+        "VALUES",
+        "TABLE",
+        "INTO",
+        "ASC",
+        "DESC",
+        "AND",
+        "OR",
+        "NOT",
+    ];
+    KEYWORDS.iter().any(|kw| ident.eq_ignore_ascii_case(kw))
+}
+
 impl SqlParser {
     // Adding the new method here
     fn parse_data_type_definition(&mut self) -> Result<ast::AstDataType, SqlParseError> {
@@ -490,40 +522,12 @@ impl SqlParser {
         if self.match_token(Token::As) {
             self.consume(Token::As)?;
             from_alias = Some(self.expect_identifier("Expected alias after AS")?);
-        } else if let Some(Token::Identifier(ident_str)) = self.peek().cloned() {
-            // Cloned to avoid double borrow
-            // Check if ident_str is not a keyword that starts the next clause
-            let uc_ident_str = ident_str.to_uppercase();
-            if !matches!(
-                uc_ident_str.as_str(),
-                "JOIN"
-                    | "INNER"
-                    | "LEFT"
-                    | "RIGHT"
-                    | "FULL"
-                    | "CROSS"
-                    | "WHERE"
-                    | "ORDER"
-                    | "LIMIT"
-                    | "OFFSET"
-                    | "UNION"
-                    | "INTERSECT"
-                    | "EXCEPT"
-                    | "ON"
-                    | "GROUP"
-                    | "BY"
-                    | "HAVING"
-                    | "SET"
-                    | "VALUES"
-                    | "TABLE"
-                    | "INTO"
-                    | "ASC"
-                    | "DESC"
-            ) && !self.match_token(Token::Semicolon)
+        } else if let Some(Token::Identifier(ident_str)) = self.peek() {
+            if !is_alias_terminating_keyword(ident_str)
+                && !self.match_token(Token::Semicolon)
                 && self.peek() != Some(&Token::EOF)
             {
                 // It's likely an alias, consume it.
-                // We need to be careful not to consume keywords. A simple identifier here is taken as an alias.
                 from_alias = Some(self.expect_identifier("Expected alias identifier")?);
             }
         }
@@ -585,27 +589,9 @@ impl SqlParser {
                 self.consume(Token::As)?;
                 right_alias =
                     Some(self.expect_identifier("Expected alias after AS for joined table")?);
-            } else if let Some(Token::Identifier(ident_str)) = self.peek().cloned() {
-                let uc_ident_str = ident_str.to_uppercase();
-                // Keywords that can follow a JOIN table [alias] are ON, WHERE, another JOIN, ORDER, LIMIT, etc.
-                if !matches!(
-                    uc_ident_str.as_str(),
-                    "ON" | "WHERE"
-                        | "JOIN"
-                        | "INNER"
-                        | "LEFT"
-                        | "RIGHT"
-                        | "FULL"
-                        | "CROSS"
-                        | "ORDER"
-                        | "LIMIT"
-                        | "OFFSET"
-                        | "UNION"
-                        | "INTERSECT"
-                        | "EXCEPT"
-                        | "GROUP"
-                        | "HAVING"
-                ) && !self.match_token(Token::Semicolon)
+            } else if let Some(Token::Identifier(ident_str)) = self.peek() {
+                if !is_alias_terminating_keyword(ident_str)
+                    && !self.match_token(Token::Semicolon)
                     && self.peek() != Some(&Token::EOF)
                 {
                     right_alias = Some(self.expect_identifier("Expected alias for joined table")?);

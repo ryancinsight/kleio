@@ -1,3 +1,5 @@
+use std::collections::HashSet;
+
 use super::BlinkTreeIndex;
 use crate::core::indexing::blink_tree::error::BlinkTreeError;
 use crate::core::indexing::blink_tree::node::{
@@ -31,8 +33,10 @@ impl BlinkTreeIndex {
         path: &mut Vec<PageId>,
     ) -> Result<PageId, BlinkTreeError> {
         let mut current_page_id = self.root_page_id;
+        let mut visited = HashSet::new();
 
         loop {
+            Self::visit_page(&mut visited, current_page_id)?;
             path.push(current_page_id);
             let current_node = self.read_node(current_page_id)?;
 
@@ -50,22 +54,35 @@ impl BlinkTreeIndex {
         internal_node: &BlinkTreeNode,
         key: &KeyType,
     ) -> Result<PageId, BlinkTreeError> {
-        match internal_node {
-            BlinkTreeNode::Internal { children, right_link, .. } => {
-                // Check if this node is safe for our key
-                if !internal_node.is_safe_for_key(key) {
-                    // Key might belong in right sibling due to concurrent split
-                    if let Some(right_page_id) = right_link {
-                        let right_node = self.read_node(*right_page_id)?;
-                        return self.find_child_for_insertion(&right_node, key);
-                    }
-                }
+        let mut visited = HashSet::new();
+        let mut owned_node;
+        let mut node = internal_node;
 
-                // Find the appropriate child
-                let child_index = internal_node.find_child_index(key)?;
-                Ok(children[child_index])
+        loop {
+            match node {
+                BlinkTreeNode::Internal { page_id, children, right_link, .. } => {
+                    Self::visit_page(&mut visited, *page_id)?;
+                    // Check if this node is safe for our key
+                    if !node.is_safe_for_key(key) {
+                        // Key might belong in right sibling due to concurrent split
+                        if let Some(right_page_id) = right_link {
+                            owned_node = self.read_node(*right_page_id)?;
+                            node = &owned_node;
+                            continue;
+                        }
+                    }
+
+                    // Find the appropriate child
+                    let child_index = node.find_child_index(key)?;
+                    return children.get(child_index).copied().ok_or_else(|| {
+                        BlinkTreeError::TreeLogicError(format!(
+                            "Child index {child_index} out of bounds for internal node {page_id} (len {})",
+                            children.len()
+                        ))
+                    });
+                }
+                _ => return Err(BlinkTreeError::UnexpectedNodeType),
             }
-            _ => Err(BlinkTreeError::UnexpectedNodeType),
         }
     }
 
@@ -79,10 +96,13 @@ impl BlinkTreeIndex {
     ) -> Result<(), BlinkTreeError> {
         let mut current_leaf_id = leaf_page_id;
         let mut leaf_node = self.read_node(current_leaf_id)?;
+        let mut visited = HashSet::new();
+        Self::visit_page(&mut visited, current_leaf_id)?;
 
         // Follow right links if this leaf is no longer safe for key (concurrent split).
         while !leaf_node.is_safe_for_key(&key) {
             if let Some(right_page_id) = leaf_node.get_right_link() {
+                Self::visit_page(&mut visited, right_page_id)?;
                 current_leaf_id = right_page_id;
                 leaf_node = self.read_node(current_leaf_id)?;
             } else {
@@ -91,10 +111,13 @@ impl BlinkTreeIndex {
         }
         if current_leaf_id != leaf_page_id {
             path.clear();
+            let mut parent_visited = HashSet::new();
             let mut cursor_pid = current_leaf_id;
+            Self::visit_page(&mut parent_visited, cursor_pid)?;
             let mut parent_opt = leaf_node.get_parent_page_id();
             path.push(cursor_pid);
             while let Some(parent_pid) = parent_opt {
+                Self::visit_page(&mut parent_visited, parent_pid)?;
                 path.push(parent_pid);
                 cursor_pid = parent_pid;
                 parent_opt = self.read_node(cursor_pid)?.get_parent_page_id();
@@ -115,24 +138,16 @@ impl BlinkTreeIndex {
             }
         }
 
-        // Try to insert the new key
-        let insert_result = leaf_node.insert_key_value(
-            key.clone(),
-            InsertValue::PrimaryKeys(vec![value.clone()]),
-            self.order,
-        );
-
-        match insert_result {
-            Ok(()) => {
-                // Insertion successful, just write the updated node
-                self.write_node(&leaf_node)?;
-                Ok(())
-            }
-            Err(_) => {
-                // Node is full, need to split
-                self.split_leaf_and_propagate(leaf_node, key, value, path)
-            }
+        if leaf_node.is_full(self.order) {
+            return self.split_leaf_and_propagate(leaf_node, key, value, path);
         }
+
+        // Insert the new key without allocating a clone when the node is already full.
+        leaf_node
+            .insert_key_value(key, InsertValue::PrimaryKeys(vec![value]), self.order)
+            .map_err(|msg| BlinkTreeError::TreeLogicError(msg.to_string()))?;
+        self.write_node(&leaf_node)?;
+        Ok(())
     }
 
     /// Split a full leaf node and propagate splits up the tree if necessary
@@ -243,24 +258,15 @@ impl BlinkTreeIndex {
         let parent_page_id = path[path.len() - 1];
         let mut parent_node = self.read_node(parent_page_id)?;
 
-        // Try to insert the split key into the parent
-        let insert_result = parent_node.insert_key_value(
-            split_key.clone(),
-            InsertValue::Page(new_page_id),
-            self.order,
-        );
-
-        match insert_result {
-            Ok(()) => {
-                // Insertion successful
-                self.write_node(&parent_node)?;
-                Ok(())
-            }
-            Err(_) => {
-                // Parent is also full, need to split it too
-                self.split_internal_and_propagate(parent_node, split_key, new_page_id, path)
-            }
+        if parent_node.is_full(self.order) {
+            return self.split_internal_and_propagate(parent_node, split_key, new_page_id, path);
         }
+
+        parent_node
+            .insert_key_value(split_key, InsertValue::Page(new_page_id), self.order)
+            .map_err(|msg| BlinkTreeError::TreeLogicError(msg.to_string()))?;
+        self.write_node(&parent_node)?;
+        Ok(())
     }
 
     /// Split a full internal node and continue propagating splits up
@@ -476,5 +482,37 @@ mod tests {
         let _root_node = tree.read_node(tree.root_page_id).unwrap();
         // Depending on implementation, root might still be leaf if only one split occurred
         // The important thing is that structure is valid
+    }
+
+    #[test]
+    fn test_find_child_for_insertion_detects_right_link_cycle() {
+        let (mut tree, _test_dir) = setup_tree("test_insert_cycle");
+        let root_id = tree.root_page_id;
+        let cyclic = BlinkTreeNode::Internal {
+            page_id: root_id,
+            parent_page_id: None,
+            keys: vec![k("a")],
+            children: vec![1, 2],
+            right_link: Some(root_id),
+            high_key: Some(k("a")),
+        };
+        tree.write_node(&cyclic).unwrap();
+        let err = tree.find_child_for_insertion(&cyclic, &k("z")).unwrap_err();
+        assert!(err.to_string().contains("Cycle detected"), "unexpected error: {err}");
+    }
+
+    #[test]
+    fn test_find_child_for_insertion_rejects_out_of_bounds_child_index() {
+        let (tree, _test_dir) = setup_tree("test_insert_oob_child");
+        let malformed = BlinkTreeNode::Internal {
+            page_id: tree.root_page_id,
+            parent_page_id: None,
+            keys: vec![k("m")],
+            children: vec![1], // missing right child for key >= "m"
+            right_link: None,
+            high_key: None,
+        };
+        let err = tree.find_child_for_insertion(&malformed, &k("z")).unwrap_err();
+        assert!(err.to_string().contains("out of bounds"), "unexpected error: {err}");
     }
 }
